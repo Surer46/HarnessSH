@@ -922,6 +922,13 @@ async def main():
             await pilot.resize_terminal(ancho, 44); await pilot.pause(0.4)
             texto = app.query_one("#ej0 #banner-ej").render()
             assert max(len(x) for x in texto.plain.splitlines()) <= ancho, (ancho, texto.plain)
+        # Barra de teclas contextual: en Ejecutores se ven [ ] d e; v (veredicto) solo en Auditorías.
+        assert app.check_action("ejecutor", (1,)) and app.check_action("detener", ())
+        assert not app.check_action("veredicto", ())
+        await pilot.press("question_mark"); await pilot.pause(0.3)
+        assert type(app.screen).__name__ == "Ayuda"
+        await pilot.press("escape"); await pilot.pause(0.2)
+        assert type(app.screen).__name__ != "Ayuda"
         # Cambiar de ejecutor sin clics: ] y [ recorren la lista (y dan la vuelta), sin salir de la pestaña.
         await pilot.press("right_square_bracket"); await pilot.pause(0.2)
         assert app.sel == 1 and app.query_one("#ej-switch").current == "ej1"
@@ -960,6 +967,7 @@ async def main():
         await pilot.press("4"); await pilot.pause(1.0)
         lista = app.query_one("#aud-lista", DataTable)
         assert app.query_one(TabbedContent).active == "p-aud" and lista.row_count >= 5, lista.row_count
+        assert app.check_action("veredicto", ()) and not app.check_action("ejecutor", (1,))
         tid = lista.get_row_at(0)[0]
         await pilot.press("v"); await pilot.pause(0.3)
         await pilot.press(*"bien"); await pilot.press("enter"); await pilot.pause(0.2)

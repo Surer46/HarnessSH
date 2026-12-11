@@ -566,6 +566,58 @@ class Reasignar(ModalScreen):
         self.dismiss(None)
 
 
+AYUDA = """\
+# Teclas
+
+**En todas las pestañas**
+
+| Tecla | Qué hace |
+|---|---|
+| `1` `2` `3` `4` · `tab` | Tablero · Ejecutores · Cola · Auditorías · pestaña siguiente |
+| `a` | agregar una tarea |
+| `n` | sumar un ejecutor (rige en segundos) |
+| `p` | pausar o reanudar (lo que corre termina) |
+| `s` | detener todo |
+| `?` | esta ayuda |
+| `q` | salir (las tareas en curso vuelven a la cola) |
+
+**Ejecutores**
+
+| Tecla | Qué hace |
+|---|---|
+| `[` `]` · rueda · clic | ejecutor anterior · siguiente |
+| `d` | detener su tarea (queda en Para ti) |
+| `e` | reasignar su tarea a otro ejecutor (su avance pasa con ella) |
+
+**Cola**
+
+| Tecla | Qué hace |
+|---|---|
+| `e` | reasignar la tarea elegida |
+| `r` | reintentar una tarea bloqueada |
+
+**Auditorías**
+
+| Tecla | Qué hace |
+|---|---|
+| `v` | veredicto: acepta, corrige o descarta (se escribe en su auditoría) |
+| `r` | reintentar una tarea bloqueada |
+
+`Esc` cierra esta ayuda.
+"""
+
+
+class Ayuda(ModalScreen):
+    BINDINGS = [Binding("escape", "cerrar", "cerrar"), Binding("question_mark", "cerrar", "cerrar")]
+
+    def compose(self):
+        with VerticalScroll(id="dialogo"):
+            yield Markdown(AYUDA)
+
+    def action_cerrar(self):
+        self.dismiss(None)
+
+
 class Confirmar(ModalScreen):
     BINDINGS = [Binding("escape", "no", "Cancelar")]
 
@@ -621,7 +673,12 @@ class FlujoApp(App):
     #parati { width: 1fr; margin: 0 0 0 1; border-left: tall #F59E0B; }
     #eventos { height: 9; margin: 1 0 1 0; border-left: tall $apagado; }
     DataTable { height: 1fr; margin: 1; background: $panel; }
-    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor { align: center middle; background: #0B1220 70%; }
+    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, Ayuda { align: center middle; background: #0B1220 70%; }
+    Ayuda #dialogo { max-height: 90%; }
+    Ayuda Markdown { background: $panel; }
+    Footer { background: $panel; }
+    FooterKey .footer-key--key { color: #FBBF24; background: $panel; text-style: bold; }
+    FooterKey .footer-key--description { color: #94A3B8; }
     PanelEjecutores { height: 1fr; }
     #ej-lista { width: 36; height: 100%; margin: 1 0 1 1; padding: 1 1; background: $panel; border-left: tall $acento;
                 overflow-y: auto; }
@@ -657,21 +714,43 @@ class FlujoApp(App):
     .botones Button.-error { background: #7F1D1D; color: #FEE2E2; }
     """
     BINDINGS = [
-        Binding("a", "agregar", "Agregar tarea"),
-        Binding("p", "pausa", "Pausar/reanudar"),
-        Binding("d", "detener", "Detener tarea"),
-        Binding("s", "detener_todo", "Detener todo"),
-        Binding("e", "reasignar", "Reasignar"),
-        Binding("r", "reintentar", "Reintentar"),
-        Binding("v", "veredicto", "Veredicto"),
-        Binding("n", "nuevo_ejecutor", "Nuevo ejecutor"),
-        Binding("left_square_bracket", "ejecutor(-1)", "Ejecutor anterior", show=False),
-        Binding("right_square_bracket", "ejecutor(1)", "Ejecutor siguiente", show=False),
-        Binding("q", "salir", "Salir"),
+        # La barra de abajo muestra solo las de la pestaña abierta (check_action); «?» las muestra todas.
+        Binding("left_square_bracket", "ejecutor(-1)", "anterior", key_display="["),
+        Binding("right_square_bracket", "ejecutor(1)", "siguiente", key_display="]"),
+        Binding("d", "detener", "detener"),
+        Binding("e", "reasignar", "reasignar"),
+        Binding("r", "reintentar", "reintentar"),
+        Binding("v", "veredicto", "veredicto"),
+        Binding("a", "agregar", "tarea"),
+        Binding("n", "nuevo_ejecutor", "ejecutor"),
+        Binding("p", "pausa", "pausa"),
+        Binding("s", "detener_todo", "detener todo", show=False),
+        Binding("question_mark", "ayuda", "ayuda", key_display="?"),
+        Binding("q", "salir", "salir"),
         *[Binding(str(i), f"pestana({i})", show=False) for i in range(1, 10)],
         Binding("tab", "siguiente", show=False, priority=True),
         Binding("shift+tab", "anterior", show=False, priority=True),
     ]
+
+    # Teclas que solo tienen sentido en ciertas pestañas: fuera de ellas no se muestran ni se ejecutan.
+    POR_PESTANA = {"ejecutor": {"p-ej"}, "detener": {"p-ej"}, "reasignar": {"p-ej", "p-cola"},
+                   "reintentar": {"p-cola", "p-aud"}, "veredicto": {"p-aud"}}
+
+    def check_action(self, action, parameters):
+        if action in self.POR_PESTANA:
+            if isinstance(self.screen, ModalScreen):  # con un diálogo abierto no se usan
+                return False
+            try:
+                return self.query_one(TabbedContent).active in self.POR_PESTANA[action] or False
+            except NoMatches:
+                return False
+        return True
+
+    def on_tabbed_content_tab_activated(self, ev):
+        self.refresh_bindings()  # la barra de abajo cambia con la pestaña
+
+    def action_ayuda(self):
+        self.push_screen(Ayuda())
 
     def __init__(self, supervisor=None, salir_al_terminar=False, banner_animado=True, vigilar_codigo=True):
         super().__init__()
@@ -872,7 +951,7 @@ class FlujoApp(App):
         lista = self.query_one("#ej-lista", ListaEjecutores)
         if lista.display:
             ancho = max(10, lista.content_region.width)
-            filas = ["\033[1m" + estilo.pinta("texto", "Ejecutores") + estilo.pinta("tenue", "  [ ] o rueda"), ""]
+            filas = ["\033[1m" + estilo.pinta("texto", "Ejecutores") + estilo.pinta("tenue", "  [ ] o rueda · n nuevo"), ""]
             for i, seg in enumerate(self.seguidores):
                 s = seg.slot
                 elegido = i == self.sel
@@ -1233,7 +1312,8 @@ class FlujoApp(App):
             filas.append(f"{estilo.pinta(col, sym)}   {estilo.pinta('tenue', time.strftime('%H:%M:%S', time.localtime(e['ts'])))}"
                          f"  {estilo.pinta('texto', e['texto'])}")
         ver = sum(1 for s in self.sup.slots if s.fase == "verificando")
-        caja.poner(filas, "Lo que hace el harness" + (f" · {ver} verificando" if ver else ""))
+        caja.poner(filas, "Lo que hace el harness · " + (f"{ver} verificando · " if ver else "")
+                   + "v veredicto sobre la tarea elegida")
 
     def action_veredicto(self):
         if self.query_one(TabbedContent).active != "p-aud":
