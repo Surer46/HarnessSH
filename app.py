@@ -8,7 +8,8 @@ en vivo el registro de su turno (logs/*.jsonl) con la misma pantalla de ejecutor
 diffs, el renglón de estado con brillo y el panel «En segundo plano».
 
 Teclas: 1-9 pestañas · tab/shift+tab siguiente/anterior · a agregar tarea · p pausar/reanudar
-        d detener la tarea del ejecutor visible · s detener todo · r reintentar una tarea bloqueada · q salir
+        d detener la tarea del ejecutor visible · e reasignar (emergencia: su avance pasa al otro ejecutor)
+        s detener todo · r reintentar una tarea bloqueada · q salir
 """
 import json
 import os
@@ -20,7 +21,8 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Footer, Input, Label, Static, TabbedContent, TabPane
+from textual.widgets import Button, DataTable, Footer, Input, Label, OptionList, Static, TabbedContent, TabPane
+from textual.widgets.option_list import Option
 
 import ejecutor
 import estilo
@@ -265,6 +267,37 @@ class NuevaTarea(ModalScreen):
                       "ejecutor": self.query_one("#ejecutor", Input).value.strip() or None})
 
 
+class Reasignar(ModalScreen):
+    """Reasignación de emergencia: a qué ejecutor pasa la tarea (Enter elige) y, si quieres, por qué."""
+    BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
+
+    def __init__(self, tarea, actual, ejecutores):
+        super().__init__()
+        self.tarea, self.actual, self.ejecutores = tarea, actual, ejecutores
+
+    def compose(self):
+        with Vertical(id="dialogo"):
+            yield Label(f"Reasignar {self.tarea['id']} · {self.tarea['titulo']}", classes="titulo")
+            yield Label(f"Ahora: {self.actual or 'sin ejecutor fijo'}. Si está corriendo, se detiene y su avance pasa "
+                        "al elegido (no gasta un intento).")
+            yield Input(placeholder="Motivo (opcional): va lento, se trabó, mal camino…", id="motivo")
+            yield OptionList(*[Option(n, id=n) for n in self.ejecutores if n != self.actual],
+                             Option("Cualquiera (el que convenga)", id="*"), id="opciones")
+
+    def on_mount(self):
+        self.query_one("#opciones", OptionList).focus()
+
+    def on_option_list_option_selected(self, ev):
+        motivo = self.query_one("#motivo", Input).value.strip() or "pedido del usuario"
+        self.dismiss({"ejecutor": None if ev.option.id == "*" else ev.option.id, "motivo": motivo})
+
+    def on_input_submitted(self, ev):
+        self.query_one("#opciones", OptionList).focus()
+
+    def action_cancelar(self):
+        self.dismiss(None)
+
+
 class Confirmar(ModalScreen):
     BINDINGS = [Binding("escape", "no", "Cancelar")]
 
@@ -304,7 +337,8 @@ class FlujoApp(App):
     .vivo { height: auto; max-height: 14; padding: 1 0 0 0; border-top: hkey #1E293B; }
     #ejecutores, #resumen, #parati, #eventos { height: auto; padding: 1 0 0 0; }
     DataTable { height: 1fr; background: #0B1220; }
-    NuevaTarea, Confirmar { align: center middle; }
+    NuevaTarea, Confirmar, Reasignar { align: center middle; }
+    #opciones { height: auto; max-height: 12; margin: 1 0 0 0; background: #0B1220; }
     #dialogo { width: 90; height: auto; padding: 1 2; background: #0F1A2E; border: round #3B82F6; }
     #dialogo Input { margin: 1 0 0 0; }
     .titulo { text-style: bold; color: #93C5FD; }
@@ -316,6 +350,7 @@ class FlujoApp(App):
         Binding("p", "pausa", "Pausar/reanudar"),
         Binding("d", "detener", "Detener tarea"),
         Binding("s", "detener_todo", "Detener todo"),
+        Binding("e", "reasignar", "Reasignar"),
         Binding("r", "reintentar", "Reintentar"),
         Binding("q", "salir", "Salir"),
         *[Binding(str(i), f"pestana({i})", show=False) for i in range(1, 10)],
@@ -587,6 +622,33 @@ class FlujoApp(App):
                 self.sup.detener_todo("pedido por el usuario desde la interfaz")
         self.push_screen(Confirmar("¿Detener todo? Se pausa el harness y se detiene lo que corre.", "Detener todo"),
                          listo)
+
+    def action_reasignar(self):
+        """En la pestaña de un ejecutor: su tarea en curso. En Cola: la tarea elegida."""
+        s = self._slot_visible()
+        tarea = s.tarea if s and s.tarea else None
+        if tarea is None and self.query_one(TabbedContent).active == "p-cola":
+            tabla = self.query_one("#cola", DataTable)
+            if tabla.row_count:
+                tarea = self.sup.db.tarea(tabla.get_row_at(tabla.cursor_row)[0])
+        if tarea is None:
+            self.notify("Abre la pestaña de un ejecutor que trabaja, o elige una tarea en Cola", severity="warning")
+            return
+        actual = s.nombre if s and s.tarea else (self.sup.db.tarea(tarea["id"]) or {}).get("ejecutor")
+
+        def listo(r):
+            if not r:
+                return
+            try:
+                self.notify(self.sup.reasignar(tarea["id"], r["ejecutor"], r["motivo"]))
+            except (ValueError, RuntimeError) as e:
+                self.notify(str(e), severity="error")
+                return
+            if self.sup.terminado:
+                self.sup.terminado = False
+                self.sup.iniciar()
+            self._db_cada = 0
+        self.push_screen(Reasignar(tarea, actual, [x.nombre for x in self.sup.slots]), listo)
 
     def action_reintentar(self):
         tabla = self.query_one("#cola", DataTable)

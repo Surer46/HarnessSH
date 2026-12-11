@@ -884,6 +884,19 @@ async def main():
         estados = {t["id"]: t["estado"] for t in app.sup.db.tareas()}
         assert list(estados.values()).count("por_revisar") == 4, estados
         assert estados["T005"] == estados["T006"] == "bloqueada", estados
+        # Reasignar desde la interfaz (tecla e) una tarea bloqueada elegida en Cola.
+        await pilot.press("5"); await pilot.pause(0.3)
+        from textual.widgets import DataTable
+        tabla = app.query_one("#cola", DataTable)
+        fila = [tabla.get_row_at(i)[0] for i in range(tabla.row_count)].index("T005")
+        tabla.move_cursor(row=fila)
+        await pilot.press("e"); await pilot.pause(0.3)
+        await pilot.press("down", "down", "enter"); await pilot.pause(0.3)
+        t5 = app.sup.db.tarea("T005")
+        assert t5["ejecutor"] == "Falso C" and t5["estado"] in ("pendiente", "corriendo"), t5
+        app.sup.detener(next((x for x in app.sup.slots if x.tarea and x.tarea["id"] == "T005"), app.sup.slots[0]),
+                        "fin de la prueba", "salida")
+        app.sup.db.actualizar("T005", estado="bloqueada")
         await pilot.press("a"); await pilot.pause(0.3)
         await pilot.press(*"Desde la interfaz"); await pilot.press("enter")
         t0 = time.time()
@@ -964,6 +977,65 @@ def prueba_escribir_la_tarea_la_asigna_y_emergencia_por_cuota():
         cod, out = correr(base, "supervisor.py", "tarea", "x", "--ejecutor", "Nadie")
         assert cod != 0 and "no hay un ejecutor" in out, out
     finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_reasignar_en_emergencia_con_la_tarea_corriendo():
+    """El orquestador pide con un comando que una tarea en curso pase a otro ejecutor: se detiene limpio, su avance va
+    a un commit provisional, el otro la termina, no gasta un intento y el primero sigue disponible."""
+    base = copia()
+    proc = None
+    try:
+        repo = os.path.join(base, "repo")
+        open(os.path.join(repo, "check.py"), "w").write("print('1 passed')\n")
+        for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                     ["-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "inicio"]):
+            subprocess.run(["git", "-C", repo] + args, check=True, capture_output=True)
+
+        def ajustar(c):
+            c["repo"] = repo
+            c["verificacion"].update(pruebas=[sys.executable, "check.py"], compilar=[], variantes=[], candado="",
+                                     interfaz=[])
+            c["supervisor"] = {"ejecutores": [{"nombre": "Falso A", "cli": "falso"}, {"nombre": "Falso B", "cli": "falso"}],
+                               "worktrees": os.path.join(base, "wt")}
+        config(base, ajustar)
+        os.makedirs(os.path.join(base, "entrada"))
+        open(os.path.join(base, "entrada", "t.md"), "w", encoding="utf-8").write(
+            "# Larga\n- Ejecutor: Falso A\n- Archivos: falso/T001.md\n```text\nFALSO: lento 40 Falso A\nhaz algo\n```\n")
+        proc = subprocess.Popen([sys.executable, "supervisor.py", "correr"], cwd=base, env=ENV, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        t0 = time.time()
+        while True:  # espera a que Falso A haya editado y esté en su «proceso largo»
+            assert time.time() - t0 < 60, "Falso A no llegó a trabajar"
+            logs = [x for x in os.listdir(os.path.join(base, "logs")) if x.startswith("falso-T001-1")] \
+                if os.path.isdir(os.path.join(base, "logs")) else []
+            if logs and "proceso largo" in open(os.path.join(base, "logs", logs[0]), encoding="utf-8").read():
+                break
+            time.sleep(0.3)
+        cod, out = correr(base, "supervisor.py", "asignar", "T001", "falso b", "va lento")
+        assert cod == 0 and "emergencia pedida" in out, out
+        salida, _ = proc.communicate(timeout=120)
+        assert "pasa a Falso B con el avance de Falso A" in salida and "No queda trabajo" in salida, salida[-1500:]
+        import sqlite3
+        cx = sqlite3.connect(os.path.join(base, "flujo.db"))
+        cx.row_factory = sqlite3.Row
+        t = dict(cx.execute("SELECT * FROM tareas WHERE id='T001'").fetchone())
+        assert t["estado"] == "por_revisar" and t["ejecutor"] == "Falso B" and t["max_intentos"] == 4, t
+        it = [(r["ejecutor"], r["estado"]) for r in cx.execute("SELECT * FROM intentos ORDER BY id")]
+        assert it == [("Falso A", "DETENIDO"), ("Falso B", "SUCCESS")], it
+        assert cx.execute("SELECT valor FROM meta WHERE clave LIKE 'sin_cuota:%'").fetchone() is None
+        assert cx.execute("SELECT valor FROM meta WHERE clave LIKE 'pedido_reasignar:%'").fetchone() is None
+        cx.close()
+        r = subprocess.run(["git", "-C", repo, "log", "tarea/T001", "--format=%s"], capture_output=True, text=True)
+        assert "WIP T001: avance de Falso A antes de reasignarla (va lento)" in r.stdout, r.stdout
+        r = subprocess.run(["git", "-C", repo, "show", "tarea/T001:falso/T001.md"], capture_output=True, text=True)
+        assert r.stdout.count("T001: cambio") == 2, r.stdout
+        cod, out = correr(base, "supervisor.py", "asignar", "T001", "Falso A")
+        assert cod != 0 and "ya está por revisar" in out, out
+    finally:
+        if proc and proc.poll() is None:
+            proc.kill()
         subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
         shutil.rmtree(base, ignore_errors=True)
 

@@ -11,6 +11,8 @@ Instrucciones dentro del prompt (un renglón cada una, opcionales):
   FALSO: sin-cuota [nombre]   a mitad del turno se queda «sin cuota» (429), solo si es ese ejecutor
                           (FLUJO_EJECUTOR, lo pone el supervisor); sin nombre, cualquiera
   FALSO: segundos <n>     duración aproximada del turno (por omisión 6)
+  FALSO: lento <n> [nombre]   tras la primera edición espera n segundos de verdad (aunque FLUJO_FALSO_VEL sea 0);
+                          con nombre, solo ese ejecutor
   TAREA: <id>             nombre de la tarea (lo pone el supervisor)
 Variable FLUJO_FALSO_VEL: multiplica las esperas (0 = sin esperas, para las pruebas).
 """
@@ -69,6 +71,11 @@ def main():
             f.write(f"- {tarea}: cambio del ejecutor falso\n" if ruta == destino else "ROTO\n")
         pausa(0.05)
         e(tipo="tool_fin", id=f"w{i}")
+        lento = (ins.get("lento") or "").split(None, 1)
+        if i == 0 and lento and (len(lento) == 1 or lento[1].lower() == os.environ.get("FLUJO_EJECUTOR", "").lower()):
+            e(tipo="tool", id="lento", nombre="Bash", params={"command": "proceso largo"})
+            time.sleep(float(lento[0]))
+            e(tipo="tool_fin", id="lento")
         cuota = ins.get("sin-cuota")
         if "sin-cuota" in ins and (not cuota or cuota.lower() == os.environ.get("FLUJO_EJECUTOR", "").lower()):
             e(tipo="texto", texto="Error: Quota exceeded for this model (429 RESOURCE_EXHAUSTED).")

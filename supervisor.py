@@ -22,6 +22,12 @@ Emergencia por cuota: si un ejecutor se queda sin cuota a mitad de una tarea, su
 tarea (commit provisional), el ejecutor queda fuera «espera_cuota_min» y la tarea pasa a otro ejecutor («respaldo» de
 config.json, o cualquier otro), sin contar como intento fallido. Es la única reasignación que hace el harness solo.
 
+Emergencia a mano (mismo mecanismo, el ejecutor anterior sigue disponible):
+  flujo.cmd asignar T003 Claude ["motivo"]    el orquestador: un comando, una línea de respuesta
+  tecla e en la interfaz                      el usuario: sobre la pestaña del ejecutor o la tarea en Cola
+Si la tarea corre, se detiene limpio, su avance va a un commit provisional y la sigue el otro ejecutor; si no corre,
+solo cambia de ejecutor. Desde la línea de comandos queda como pedido en la base y el supervisor lo atiende en segundos.
+
 config.json -> "supervisor" (todo opcional):
   "ejecutores": [{"nombre": "Gemini", "cli": "gemini", "modelo": "...", "esfuerzo": "..."}, ...]
                 (por omisión, uno por cada CLI de "ejecutores")
@@ -33,6 +39,7 @@ config.json -> "supervisor" (todo opcional):
   "espera_cuota_min": 60     cuánto queda fuera un ejecutor sin cuota (flujo.cmd reactivar <ejecutor> lo adelanta)
   "respaldo": {"Gemini": ["Claude"], ...}   a quién pasa la tarea en una emergencia (por omisión, a cualquier otro)
 """
+import argparse
 import datetime
 import glob
 import hashlib
@@ -153,7 +160,8 @@ class Slot:
         self.worktree = ""
         self.verif = None        # proceso de verificación
         self.verif_nombre = ""
-        self.parada = None       # None | ("usuario"|"tiempo"|"salida", motivo)
+        self.parada = None       # None | ("usuario"|"tiempo"|"salida"|"reasignar", motivo)
+        self.reasignar_a = None  # ejecutor que sigue la tarea tras una reasignación de emergencia
 
     @property
     def ocupado(self):
@@ -250,6 +258,7 @@ class Supervisor:
         """Una vuelta: revisa lo que corre y reparte lo pendiente. Se puede llamar a mano (pruebas)."""
         with self.lock:
             self._importar_entrada()
+            self._atender_pedidos()
             for s in self.slots:
                 if s.fase in ("trabajando", "deteniendo"):
                     self._vigilar_turno(s)
@@ -294,10 +303,27 @@ class Supervisor:
         self._git(wt, "clean", "-qfd")
         existe = self._git(wt, "rev-parse", "--verify", "-q", f"refs/heads/{rama}", check=False).returncode == 0
         if reintento and existe:
+            self._soltar_rama(rama, wt)
             self._git(wt, "checkout", "-q", rama)
         else:
             self._git(wt, "checkout", "-q", "-B", rama, self.rama_base)
         return wt, rama
+
+    def _soltar_rama(self, rama, wt_nuevo):
+        """Si la rama de la tarea sigue abierta en otro worktree (la tuvo otro ejecutor), lo que quedó sin guardar va a
+        un commit provisional y ese worktree la suelta, para que el nuevo la abra con todo el avance."""
+        lista = self._git(self.repo, "worktree", "list", "--porcelain", check=False).stdout
+        actual = None
+        for linea in lista.splitlines():
+            if linea.startswith("worktree "):
+                actual = linea[len("worktree "):].strip()
+            elif linea.strip() == f"branch refs/heads/{rama}" and actual:
+                if os.path.normcase(os.path.abspath(actual)) == os.path.normcase(os.path.abspath(wt_nuevo)):
+                    continue
+                self._git(actual, "add", "-A", check=False)
+                self._git(actual, *self._identidad(actual), "commit", "-q", "-m",
+                          f"WIP {rama.split('/')[-1]}: avance que quedó en {os.path.basename(actual)}", check=False)
+                self._git(actual, "checkout", "-q", "--detach", check=False)
 
     def _componer_prompt(self, s, tarea, n):
         partes = [f"TAREA: {tarea['id']}", f"# {tarea['titulo']}"]
@@ -396,6 +422,9 @@ class Supervisor:
             if tipo == "tiempo":
                 self._fallo(s, f"detenido por {motivo}")
                 return
+            if tipo == "reasignar":
+                self._pasar_a(s, s.reasignar_a, motivo)
+                return
             self.db.actualizar(tid, estado="pendiente" if tipo == "salida" else "bloqueada", asignada=None,
                                nota=f"detenido: {motivo}")
             self._ev("detenido", f"{s.nombre}: {tid} detenido ({motivo})"
@@ -434,6 +463,10 @@ class Supervisor:
 
     def _vigilar_verificacion(self, s):
         if s.verif.poll() is None:
+            return
+        if s.parada and s.parada[0] == "reasignar":
+            self.db.poner_verificacion(s.intento, f"verificación detenida: reasignada ({s.parada[1]})")
+            self._pasar_a(s, s.reasignar_a, s.parada[1])
             return
         if s.parada:
             tipo, motivo = s.parada
@@ -501,11 +534,7 @@ class Supervisor:
         t = self.db.tarea(s.tarea["id"])
         hasta = time.time() + self.espera_cuota
         self.db.poner_sin_cuota(s.nombre, hasta)
-        # El avance queda en la rama de la tarea y la rama se suelta de este worktree para que otro la tome.
-        self._git(s.worktree, "add", "-A", check=False)
-        self._git(s.worktree, *self._identidad(s.worktree), "commit", "-q", "-m",
-                  f"WIP {t['id']}: avance de {s.nombre} antes de quedarse sin cuota", check=False)
-        self._git(s.worktree, "checkout", "-q", "--detach", check=False)
+        self._guardar_avance(s, "antes de quedarse sin cuota")
         nuevo = self._elegir_respaldo(s)
         aviso = (f"{s.nombre} se quedó sin cuota ({status}) a mitad de {t['id']}; queda fuera hasta "
                  f"{time.strftime('%H:%M', time.localtime(hasta))}")
@@ -520,6 +549,64 @@ class Supervisor:
                                nota="sin cuota en todos los ejecutores; el avance está en la rama de la tarea")
             self._ev("bloqueo", f"{aviso}. No hay otro ejecutor con cuota: pasa a «Para ti».", t["id"], s.nombre)
         self._liberar(s)
+
+    def _guardar_avance(self, s, por):
+        """El avance queda en la rama de la tarea (commit provisional) y la rama se suelta de este worktree, para
+        que otro ejecutor la tome desde ahí."""
+        self._git(s.worktree, "add", "-A", check=False)
+        self._git(s.worktree, *self._identidad(s.worktree), "commit", "-q", "-m",
+                  f"WIP {s.tarea['id']}: avance de {s.nombre} {por}", check=False)
+        self._git(s.worktree, "checkout", "-q", "--detach", check=False)
+
+    def reasignar(self, tid, ejecutor=None, motivo="emergencia"):
+        """Reasignación de emergencia (orquestador o usuario). `ejecutor`: nombre o CLI; None = el que convenga.
+        Devuelve un texto corto con lo que pasó. Si la tarea corre, se detiene limpio y su avance pasa al otro."""
+        with self.lock:
+            t = self.db.tarea(tid)
+            if not t:
+                raise ValueError(f"no existe la tarea {tid}")
+            if t["estado"] in ("por_revisar", "aceptada", "cancelada"):
+                raise ValueError(f"{tid} ya está {t['estado'].replace('_', ' ')}: no hay nada que reasignar")
+            nombre = resolver_ejecutor(self.cfg, ejecutor) if ejecutor else None
+            s = next((x for x in self.slots if x.tarea and x.tarea["id"] == tid), None)
+            if s is None:  # no corre: solo cambia de ejecutor
+                destino = nombre  # sin nombre: la toma el primer ejecutor libre
+                self.db.actualizar(tid, ejecutor=destino,
+                                   **({"estado": "pendiente"} if t["estado"] in ("bloqueada", "fallida") else {}))
+                self._ev("emergencia", f"{tid} reasignada a {destino or 'cualquier ejecutor'} ({motivo})", tid)
+                return f"{tid} → {destino or 'cualquier ejecutor'}"
+            if nombre == s.nombre:
+                raise ValueError(f"{tid} ya la tiene {s.nombre}")
+            destino = next((x for x in self.slots if x.nombre == nombre), None) if nombre else self._elegir_respaldo(s)
+            if destino is None:
+                raise ValueError("no hay otro ejecutor disponible")
+            s.reasignar_a = destino.nombre
+            self.detener(s, motivo, "reasignar")
+            self._ev("emergencia", f"{tid}: {s.nombre} se detiene para pasarla a {destino.nombre} ({motivo})", tid,
+                     s.nombre)
+            return f"{tid}: {s.nombre} → {destino.nombre} (se guarda su avance)"
+
+    def _pasar_a(self, s, nombre, motivo):
+        """Cierra la reasignación de una tarea que estaba corriendo: guarda el avance y la deja al otro ejecutor."""
+        t = self.db.tarea(s.tarea["id"])
+        self._guardar_avance(s, f"antes de reasignarla ({motivo})")
+        self.db.actualizar(t["id"], estado="pendiente", ejecutor=nombre, asignada=None,
+                           max_intentos=(t.get("max_intentos") or self.max_intentos) + 1,  # no cuenta como fallo
+                           nota=f"reasignada de {s.nombre} a {nombre} por emergencia ({motivo}); el avance de "
+                                f"{s.nombre} está en la rama {t.get('rama')} (commit provisional)")
+        self._ev("emergencia", f"{t['id']} pasa a {nombre} con el avance de {s.nombre}", t["id"], s.nombre)
+        self._liberar(s)
+
+    def _atender_pedidos(self):
+        """Pedidos que dejó «flujo.cmd asignar» mientras la interfaz o «correr» tienen el supervisor."""
+        for p in self.db.metas("pedido_reasignar:"):
+            self.db.borrar_meta(p["clave"])
+            tid = p["clave"].split(":", 1)[1]
+            try:
+                d = json.loads(p["valor"] or "{}")
+                self.reasignar(tid, d.get("ejecutor"), d.get("motivo") or "pedido del orquestador")
+            except (ValueError, RuntimeError) as e:
+                self._ev("bloqueo", f"{tid}: no se pudo reasignar ({e})", tid)
 
     def _tareas_de_ejecutores_sin_cuota(self):
         """Una tarea pendiente asignada a un ejecutor sin cuota no espera: pasa a otro (misma regla de emergencia)."""
@@ -553,7 +640,7 @@ class Supervisor:
         except (OSError, TypeError):
             pass
         s.proc = s.verif = None
-        s.tarea, s.intento, s.fase, s.detalle, s.parada = None, None, "libre", "", None
+        s.tarea, s.intento, s.fase, s.detalle, s.parada, s.reasignar_a = None, None, "libre", "", None, None
 
     # ------------------------------------------------------------------------------------------- auxiliares
     def _identidad(self, wt):
@@ -618,7 +705,6 @@ def correr_sin_interfaz():
 
 
 def main(argv=None):
-    import argparse
     argv = sys.argv[1:] if argv is None else argv
     ui.init_terminal()
     if not argv or argv[0] in ("correr", "--sin-interfaz"):
@@ -635,9 +721,12 @@ def main(argv=None):
     t.add_argument("--prioridad", type=int, default=0)
     e = sub.add_parser("entrada", help="encola una tarea escrita en Markdown (lo mismo que dejarla en entrada/)")
     e.add_argument("archivo")
-    g = sub.add_parser("asignar", help="cambia el ejecutor de una tarea que no está corriendo")
+    g = sub.add_parser("asignar", help="cambia el ejecutor de una tarea; si corre, emergencia: se detiene y su avance "
+                                       "pasa al otro")
     g.add_argument("tarea")
-    g.add_argument("ejecutor", help="nombre o CLI; «cualquiera» para el primero libre")
+    g.add_argument("ejecutor", help="nombre o CLI; «cualquiera» para el que convenga")
+    g.add_argument("motivo", nargs="?", default="pedido del orquestador")
+    g.add_argument("--ya", action="store_true", help=argparse.SUPPRESS)  # aceptado; ya es el comportamiento
     c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
     c.add_argument("ejecutor")
     sub.add_parser("cola", help="lista las tareas")
@@ -660,12 +749,19 @@ def main(argv=None):
             t = base.tarea(a.tarea)
             if not t:
                 raise ValueError(f"no existe la tarea {a.tarea}")
-            if t["estado"] in dbmod.ACTIVOS:
-                raise ValueError(f"{a.tarea} está corriendo: solo se reasigna sola si su ejecutor se queda sin cuota")
             nuevo = None if a.ejecutor.lower() == "cualquiera" else resolver_ejecutor(cfg, a.ejecutor)
-            base.actualizar(a.tarea, ejecutor=nuevo, **({"estado": "pendiente"} if t["estado"] == "bloqueada" else {}))
-            base.evento("tarea", f"{a.tarea} reasignada a {nuevo or 'cualquier ejecutor'}", a.tarea)
-            print(f"{a.tarea} → {nuevo or 'cualquier ejecutor'}")
+            if t["estado"] in dbmod.ACTIVOS:  # la tiene el supervisor (interfaz o «correr»): se le deja el pedido
+                base.poner_meta(f"pedido_reasignar:{a.tarea}", json.dumps({"ejecutor": nuevo, "motivo": a.motivo},
+                                                                          ensure_ascii=False))
+                print(f"{a.tarea}: emergencia pedida → {nuevo or 'el que convenga'}; se guarda su avance")
+            else:
+                if t["estado"] in ("por_revisar", "aceptada", "cancelada"):
+                    raise ValueError(f"{a.tarea} ya está {t['estado'].replace('_', ' ')}")
+                base.actualizar(a.tarea, ejecutor=nuevo,
+                                **({"estado": "pendiente"} if t["estado"] in ("bloqueada", "fallida") else {}))
+                base.evento("emergencia", f"{a.tarea} reasignada a {nuevo or 'cualquier ejecutor'} ({a.motivo})",
+                            a.tarea)
+                print(f"{a.tarea} → {nuevo or 'cualquier ejecutor'}")
         elif a.cmd == "reactivar":
             n = resolver_ejecutor(cfg, a.ejecutor)
             base.poner_sin_cuota(n, 0)

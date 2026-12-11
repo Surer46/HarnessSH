@@ -75,6 +75,22 @@ Desde PowerShell: `& '<proyecto>\flujo\flujo.cmd' <comando>`. Desde Bash:
 | Diagnóstico y consumo | `tablero revisar`, `tablero uso` |
 | Estado en vivo de una sesión de Claude Code | `flujo.cmd hook --instalar <Nombre> --carpeta <carpeta de la sesión>`: deja los hooks y la compactación al 45 % de 300 k en su `.claude/settings.local.json`, lo saca de git y la registra para `tablero revisar`. Cuenta sus tokens en `uso-<nombre>.csv` |
 
+## Con el supervisor (desde 2026-12-10): escribir es lanzar
+
+`flujo.cmd` abre la interfaz y el supervisor reparte, lanza, verifica y reintenta solo. El orquestador ya no lanza
+ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Cada comando responde en una línea.
+
+| Para | Comando |
+|---|---|
+| Crear y asignar una tarea (un solo paso) | dejar un `.md` en `<datos>\entrada\`: `# Título`, `- Ejecutor:`, `- Modelo:`, `- Esfuerzo:`, `- Archivos:` y el prompt en un bloque ```text. Sin `Ejecutor`, el primero libre |
+| Lo mismo desde la terminal | `flujo.cmd entrada <archivo.md>` o `flujo.cmd tarea "título" --desc "..." --ejecutor Gemini --archivos src/a.py` |
+| Emergencia: pasar una tarea a otro ejecutor | `flujo.cmd asignar T003 Claude "motivo"`. Si corre, se detiene limpio y su avance (commit provisional en `tarea/T003`) pasa al otro; no gasta intento. `cualquiera` en lugar del nombre: el que convenga |
+| Ejecutor sin cuota | automático: su avance pasa a otro (`respaldo` en config.json) y él queda fuera `espera_cuota_min`; `flujo.cmd reactivar <ejecutor>` lo regresa antes |
+| Ver la cola | `flujo.cmd cola` |
+
+El usuario hace lo mismo en la interfaz: `a` agrega, `e` reasigna (en la pestaña del ejecutor o sobre la tarea en
+Cola), `d` detiene, `p` pausa, `q` sale (las tareas en curso vuelven a la cola).
+
 ## Reglas que el orquestador no puede saltarse
 
 - **Permisos:** nunca `--dangerously-skip-permissions` ni `bypassPermissions`; nunca aprobar permisos en nombre del

@@ -98,6 +98,13 @@ class Base:
         self.x("INSERT INTO meta(clave, valor) VALUES(?, ?) ON CONFLICT(clave) DO UPDATE SET valor=excluded.valor",
                (clave, None if valor is None else str(valor)))
 
+    def metas(self, prefijo):
+        """Valores sueltos cuya clave empieza por `prefijo` (pedidos que deja la línea de comandos)."""
+        return self.q("SELECT clave, valor FROM meta WHERE clave LIKE ? ORDER BY clave", (prefijo + "%",))
+
+    def borrar_meta(self, clave):
+        self.x("DELETE FROM meta WHERE clave=?", (clave,))
+
     def rel(self, p):
         if not p:
             return p
