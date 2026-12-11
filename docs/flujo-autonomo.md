@@ -223,6 +223,36 @@ Los comandos son los del propio proyecto. Por ejemplo, solo como referencia: `ca
 7. **Siguiente.** Al aceptar, el orquestador redacta el siguiente bloque para ese ejecutor. Una ronda es un B (Claude
    Terminal) y un T (Gemini) en paralelo sobre archivos distintos. Se sigue hasta que el usuario diga que se para.
 
+## Ahorro de tokens: vía opcional del orquestador
+
+El harness puede quitarle a los ejecutores de IA el trabajo mecánico (compilar, correr pruebas, juntar contexto,
+formatear) con el **ejecutor mecánico**, que no gasta tokens. **Es una herramienta a criterio del orquestador, no una
+regla:** se usa cuando conviene y se deja de lado cuando la tarea pide precisión.
+
+**Cuándo conviene:**
+- Comandos de salida larga cuyo resultado se resume bien: compilaciones completas, la batería entera, regenerar
+  archivos, empaquetar.
+- Datos que la IA tendría que juntar al empezar: el historial de git, la lista de pruebas, el estado del árbol.
+- Formato y lint, que no deberían costar un reintento de IA.
+
+**Cuándo no:** cuando la salida completa importa o el detalle es fino. Por ejemplo, el motor de Godot de Sonic XG
+Classic, donde un recorte puede esconder la causa. Ahí el ejecutor de IA corre sus comandos y ve todo, como siempre.
+
+**Cómo, escribiendo la tarea (ver «El mecánico» en `INSTALAR.md`):**
+- `- Tipo: comando` + bloque ```bash: lo corre el mecánico.
+- `- Depende de: T012`: la tarea de IA recibe el extracto (causa raíz primero) y la ruta de la salida completa.
+- `- Contexto: git log -5 --oneline; ...`: el mecánico lo corre antes del turno.
+- `- Receta: <nombre>` o `flujo.cmd receta <nombre>`: secuencias de `config.json`. La caché va solo si la receta la
+  declara.
+- `verificacion.arreglos` en `config.json`: formateadores antes de verificar. Es una decisión por proyecto.
+
+**Reglas:**
+- Nada de esto se activa solo: si la tarea no lo pide, el ejecutor trabaja como siempre.
+- La salida completa queda siempre en `logs/`. Si el extracto no alcanza, se le da la ruta al ejecutor o se le pide que
+  corra el comando él mismo.
+- El orquestador no obliga a los ejecutores a delegar comandos a mitad de su turno. Si algún día hace falta, va por
+  opción en la tarea, nunca por regla general.
+
 ## Cuándo se detiene y pasa a «Para ti»
 
 - Instalar herramientas, descargar archivos o agregar repositorios.
