@@ -1,7 +1,12 @@
 r"""Punto de entrada único del harness. Lo llama el flujo.cmd del proyecto.
 
-  flujo.cmd                          tablero
-  flujo.cmd tablero|dispatch [...]   tablero o sus comandos (evento, ejecutor, esperar, revisar, uso, ...)
+  flujo.cmd                          interfaz: arranca, muestra y detiene a los ejecutores (app.py + supervisor.py)
+  flujo.cmd demo                     la interfaz con ejecutores falsos y un repo de juguete (sin cuota)
+  flujo.cmd correr                   el supervisor sin interfaz (imprime eventos; termina sin trabajo)
+  flujo.cmd tarea "título" [--desc ...] [--archivos ...] [--ejecutor ...]   agrega una tarea a la cola
+  flujo.cmd cola                     lista la cola
+  flujo.cmd respaldar <destino.db>   copia consistente de la base (flujo.db), aunque el harness corra
+  flujo.cmd tablero|dispatch [...]   tablero anterior o sus comandos (evento, ejecutor, esperar, revisar, uso, ...)
   flujo.cmd ejecutor [...]           un turno de un ejecutor de IA
   flujo.cmd verificar [...]          una batería de verificación
   flujo.cmd pruebas [...]            pruebas del propio harness
@@ -17,9 +22,11 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = {"tablero": "dispatch.py", "dispatch": "dispatch.py", "ejecutor": "ejecutor.py",
-           "verificar": "verificar.py", "pruebas": "pruebas.py", "hook": "sesion.py"}
+           "verificar": "verificar.py", "pruebas": "pruebas.py", "hook": "sesion.py", "app": "app.py"}
+SUPERVISOR = ("correr", "tarea", "cola", "respaldar")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan).
-CONTENIDO = ("flujo.py", "ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "pruebas.py", "sesion.py", "estilo.py", "falso_cli.py",
+CONTENIDO = ("flujo.py", "ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "pruebas.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py",
+             "supervisor.py", "app.py",
              "INSTALAR.md", "flujo-autonomo.md",
              # Hooks del orquestador (aviso de fin y ciclo sin pausas) y reglas de comandos para el ejecutor Claude.
              "avisar_fin.py", "no_parar.py", "reglas_claude.md",
@@ -52,6 +59,53 @@ def empaquetar(args):
     print("Se extrae dentro de la carpeta del proyecto (queda <proyecto>\\flujo\\) y se abre con flujo\\flujo.cmd.")
 
 
+def preparar_demo(d=None):
+    """Carpeta temporal con un repo de juguete, tres ejecutores falsos y tareas de ejemplo (una falla las pruebas
+    y otra el ejecutor, para ver reintentos y «Para ti»). Devuelve la carpeta de datos."""
+    import json
+    import tempfile
+    d = d or tempfile.mkdtemp(prefix="flujo-demo-")
+    os.makedirs(d, exist_ok=True)
+    repo = os.path.join(d, "repo")
+    os.makedirs(os.path.join(repo, "src"))
+    archivos = {"README.md": "# Proyecto de demostración\n", "src/caja.py": "def total(xs):\n    return sum(xs)\n",
+                "src/ticket.py": "def linea(p, c):\n    return f'{p} x{c}'\n",
+                "check.py": ("import os, sys\nfor r, ds, fs in os.walk('.'):\n    ds[:] = [x for x in ds if x != '.git']\n"
+                             "    for f in fs:\n        if open(os.path.join(r, f), errors='replace').read().startswith('ROTO'):\n"
+                             "            print('FAILED', f); sys.exit(1)\nprint('12 passed')\n")}
+    for nombre, texto in archivos.items():
+        with open(os.path.join(repo, nombre), "w", encoding="utf-8") as f:
+            f.write(texto)
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                 ["-c", "user.name=demo", "-c", "user.email=demo@localhost", "commit", "-qm", "inicio"]):
+        subprocess.run(["git", "-C", repo] + args, check=True, capture_output=True)
+    cfg = {"proyecto": "Demostración", "subtitulo": "ejecutores falsos", "repo": repo, "cli_por_omision": "falso",
+           "ejecutores": {"falso": {"nombre": "Falso"}},
+           "verificacion": {"pruebas": [sys.executable, "check.py"], "compilar": [], "variantes": [], "interfaz": [],
+                            "candado": "", "ocupado": [], "path_extra": []},
+           "supervisor": {"ejecutores": [{"nombre": "Falso A", "cli": "falso"}, {"nombre": "Falso B", "cli": "falso"},
+                                         {"nombre": "Falso C", "cli": "falso"}],
+                          "max_intentos": 3, "worktrees": os.path.join(d, "wt"), "detener_si_vacio": True},
+           "estilo_ejecutores": ""}
+    with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.environ["FLUJO_DATOS"] = d
+    sys.path.insert(0, HERE)
+    import db
+    base = db.abrir(d)
+    for titulo, desc, arch in [
+        ("Redondeo del total", "FALSO: segundos 16", ["src/caja.py"]),
+        ("Formato de la línea del ticket", "FALSO: segundos 12", ["src/ticket.py"]),
+        ("Documentar la caja", "FALSO: segundos 10", ["README.md"]),
+        ("Impuestos en el total", "FALSO: segundos 14", ["src/caja.py"]),
+        ("Cambio que rompe las pruebas", "FALSO: segundos 8\nFALSO: rompe src/roto.py", ["src/roto.py"]),
+        ("CLI que falla y no informa consumo", "FALSO: segundos 6\nFALSO: falla\nFALSO: sin-uso", ["docs/"]),
+    ]:
+        base.agregar(titulo, desc, arch)
+    base.cerrar()
+    return d
+
+
 def main():
     # Con la salida redirigida (pipe, archivo), Windows usa cp1252 y los símbolos del tablero (▌ ✔) la romperían.
     for flujo in (sys.stdout, sys.stderr):
@@ -60,13 +114,22 @@ def main():
         except (AttributeError, ValueError):
             pass
     args = sys.argv[1:]
-    nombre = args[0].lower() if args else "tablero"
+    nombre = args[0].lower() if args else "app"
     if nombre in ("-h", "--help", "ayuda"):
         print(__doc__)
         return
     if nombre == "empaquetar":
         empaquetar(args[1:])
         return
+    if nombre == "demo":
+        print("Demostración en", preparar_demo())
+        nombre, args = "app", ["app"]
+    if not args:
+        nombre, args = "app", ["app"]
+    if nombre in SUPERVISOR:
+        sys.path.insert(0, HERE)
+        import supervisor
+        sys.exit(supervisor.main(args))
     if nombre not in SCRIPTS:
         sys.exit(f"«{nombre}» no es un comando del harness. Usa: {', '.join(sorted(set(SCRIPTS)))} o empaquetar.")
     script = os.path.join(HERE, SCRIPTS[nombre])

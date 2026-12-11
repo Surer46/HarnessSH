@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS intentos (
     id INTEGER PRIMARY KEY AUTOINCREMENT, tarea TEXT NOT NULL, n INTEGER NOT NULL, ejecutor TEXT, cli TEXT,
     modelo TEXT, esfuerzo TEXT, inicio REAL, fin REAL, estado TEXT, log TEXT, prompt TEXT, prompt_hash TEXT,
     entrada INTEGER, salida INTEGER, razonamiento INTEGER, cache INTEGER, total INTEGER,
-    duracion_s REAL, verificacion TEXT, cambios TEXT);
+    duracion_s REAL, verificacion TEXT, cambios TEXT, entrega TEXT);
 CREATE TABLE IF NOT EXISTS eventos (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, tipo TEXT, texto TEXT, tarea TEXT, ejecutor TEXT);
 CREATE INDEX IF NOT EXISTS i_tareas_estado ON tareas(estado);
@@ -180,6 +180,10 @@ class Base:
                (time.time(), estado, val("input_tokens"), val("output_tokens"), val("thinking_tokens"),
                 val("cache_read_tokens"), val("total_tokens"), duracion_s,
                 json.dumps(cambios, ensure_ascii=False) if cambios is not None else None, verificacion, id))
+
+    def poner_entrega(self, id, entrega):
+        """DECISIÓN, DUDA y PENDIENTE que dejó el ejecutor (una línea cada una)."""
+        self.x("UPDATE intentos SET entrega=? WHERE id=?", (json.dumps(entrega, ensure_ascii=False), id))
 
     def poner_verificacion(self, id, verificacion):
         self.x("UPDATE intentos SET verificacion=? WHERE id=?", (verificacion, id))

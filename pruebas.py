@@ -20,7 +20,7 @@ import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py", "supervisor.py")
+CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py", "supervisor.py", "app.py")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ENV = {k: v for k, v in os.environ.items() if k != "FLUJO_DATOS"}  # cada prueba usa los datos de su copia
 ENV["PYTHONIOENCODING"] = "utf-8"
@@ -847,6 +847,54 @@ def prueba_supervisor_reparte_verifica_reintenta_y_termina():
         assert "Traspaso del intento 1" in texto and "```text" in texto and "FALLÓ" in texto, texto
     finally:
         subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_interfaz_con_ejecutores_falsos():
+    """La interfaz (Textual, sin pantalla): reparte con 3 ejecutores falsos, cambia de pestaña con el teclado, agrega
+    una tarea desde el diálogo (el supervisor vuelve a arrancar), y al salir no deja ejecutores corriendo."""
+    base = copia()
+    try:
+        driver = os.path.join(base, "pilot.py")
+        open(driver, "w", encoding="utf-8").write(r"""
+import asyncio, os, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import flujo
+datos = flujo.preparar_demo(os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo"))
+from app import FlujoApp
+from textual.widgets import TabbedContent
+
+async def main():
+    app = FlujoApp(banner_animado=False)
+    async with app.run_test(size=(140, 44)) as pilot:
+        t0 = time.time()
+        while not app.sup.terminado and time.time() - t0 < 150:
+            await pilot.pause(0.3)
+        assert app.sup.terminado, "el supervisor no terminó"
+        await pilot.press("2"); await pilot.pause(0.3)
+        assert app.query_one(TabbedContent).active == "p-ej0"
+        texto = "\n".join(app.seguidores[0].pant.renglones)
+        assert "Edita" in texto and "SUCCESS" in texto, texto[-800:]
+        await pilot.press("tab"); await pilot.pause(0.2)
+        assert app.query_one(TabbedContent).active == "p-ej1"
+        estados = {t["id"]: t["estado"] for t in app.sup.db.tareas()}
+        assert list(estados.values()).count("por_revisar") == 4, estados
+        assert estados["T005"] == estados["T006"] == "bloqueada", estados
+        await pilot.press("a"); await pilot.pause(0.3)
+        await pilot.press(*"Desde la interfaz"); await pilot.press("enter")
+        t0 = time.time()
+        while app.sup.db.tarea("T007") is None or app.sup.db.tarea("T007")["estado"] != "por_revisar":
+            assert time.time() - t0 < 60, app.sup.db.tarea("T007")
+            await pilot.pause(0.3)
+        await pilot.press("q"); await pilot.pause(0.5)
+    assert not app.sup.ocupados()
+    print("interfaz ok", datos)
+
+asyncio.run(main())
+""")
+        cod, out = correr(base, "pilot.py", timeout=300)
+        assert cod == 0 and "interfaz ok" in out, out[-2500:]
+    finally:
         shutil.rmtree(base, ignore_errors=True)
 
 

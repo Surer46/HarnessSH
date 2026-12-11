@@ -40,7 +40,7 @@ def main():
     conv = "falso-" + uuid.uuid4().hex[:8]
     e(tipo="init", conv=conv, modelo="falso-1")
 
-    archivos = sorted(f for f in os.listdir(".") if os.path.isfile(f))[:3]
+    archivos = sorted(f for f in os.listdir(".") if os.path.isfile(f) and not f.startswith("."))[:3]
     for i, f in enumerate(archivos):
         e(tipo="tool", id=f"r{i}", nombre="Read", params={"file_path": os.path.abspath(f)})
         pausa(0.03)

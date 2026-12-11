@@ -297,14 +297,14 @@ class Supervisor:
         tid = s.tarea["id"]
         entrega = entrega_de(self._leer(est.get("respuesta")))
         if entrega:
-            self.db.actualizar(tid, nota=json.dumps(entrega, ensure_ascii=False))
+            self.db.poner_entrega(s.intento, entrega)
         if s.parada:
             tipo, motivo = s.parada
             if tipo == "tiempo":
                 self._fallo(s, f"detenido por {motivo}")
                 return
             self.db.actualizar(tid, estado="pendiente" if tipo == "salida" else "bloqueada", asignada=None,
-                               nota=f"Detenido: {motivo}")
+                               nota=f"detenido: {motivo}")
             self._ev("detenido", f"{s.nombre}: {tid} detenido ({motivo})"
                      + ("; vuelve a la cola" if tipo == "salida" else "; queda para que decidas"), tid, s.nombre)
             self._liberar(s)
@@ -371,7 +371,10 @@ class Supervisor:
             self.db.actualizar(t["id"], estado="pendiente", asignada=None)
             self._ev("reintento", f"{t['id']}: {motivo}; vuelve a la cola para otro intento", t["id"], s.nombre)
         else:
-            self.db.actualizar(t["id"], estado="bloqueada", asignada=None)
+            ult = (self.db.intentos(t["id"]) or [{}])[-1]
+            detalle = (ult.get("verificacion") or "").splitlines()
+            nota = motivo + (f" · {detalle[1].lstrip('- ')}" if len(detalle) > 1 else "")
+            self.db.actualizar(t["id"], estado="bloqueada", asignada=None, nota=nota)
             self._ev("bloqueo", f"{t['id']}: {motivo} y ya no quedan intentos ({t.get('intentos')}); pasa a «Para ti»",
                      t["id"], s.nombre)
         self._liberar(s)
