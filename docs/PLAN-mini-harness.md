@@ -31,7 +31,7 @@ limpio. Llevan solo archivos de datos:
 
 ```
 flujo/coord/principal   principal.json         quién es el principal (uno solo por repositorio)
-                        tareas/T014.md         la tarea asignada a un satélite con nombre
+                        tareas/Ana/T014.md     la tarea, en la carpeta del satélite registrado al que va
 flujo/coord/ana         satelite.json          nombre, CLIs, versión del harness
                         estado/T014.json       tomada, en curso, terminada
                         resultados/T014.json   estado, consumo, entrega, verificación, rama, commit
@@ -45,10 +45,28 @@ igual que la publicación actual.
 bajar nada. Solo si algo cambió hace `git fetch` de lo necesario. Un ciclo sin novedades cuesta una consulta y cero
 tokens.
 
+## Satélites registrados de antemano
+
+Cada satélite se registra una vez en el `config.json` del principal, con el nombre que se quiera: el de la persona, un
+apodo o un modelo de IA. Además puede tener alias:
+
+```json
+"satelites": [
+  {"nombre": "Ana", "alias": ["ana", "Claude de Ana"]},
+  {"nombre": "Luis", "alias": ["GPT-Luis"]}
+]
+```
+
+Para el orquestador son ejecutores como cualquier otro: la tarea usa el mismo campo de siempre, `- Ejecutor: Ana`.
+Ese nombre decide si la tarea corre en esta máquina o viaja por GitHub a ese satélite. Un nombre no registrado se
+rechaza al escribir la tarea, con la lista de los válidos, igual que hoy. **El modelo lo pone el satélite:** cada
+máquina usa su propia configuración de CLI y modelo, y un `- Modelo:` en una tarea para un satélite queda solo como
+sugerencia.
+
 ## El flujo de una tarea
 
-1. **El orquestador asigna** con `- Ejecutor: ana@satelite`. El principal escribe `tareas/T014.md` en la rama de
-   coordinación y la sube.
+1. **El orquestador asigna** con `- Ejecutor: Ana` (nombre o alias registrado). El principal escribe la tarea en su
+   rama de coordinación (`tareas/Ana/T014.md`) y la sube.
 2. **El satélite la detecta** y la corre con su propio pipeline: su agente de IA (con sus adaptadores y topes), su
    mecánico, su verificación y su auditoría.
 3. **El satélite sube** la rama `tarea/T014@ana` con los registros, más `resultados/T014@ana.json` (consumo, entrega,
@@ -70,7 +88,7 @@ emergencia que ya existe.
 | Riesgo | Cómo se evita |
 |---|---|
 | Dos máquinas suben a la misma rama de coordinación y GitHub rechaza la segunda | Una rama por máquina: nadie sube a la rama de otro |
-| Dos satélites toman la misma tarea | Solo el principal asigna, y siempre a un satélite con nombre; «cualquiera» lo resuelve el principal. Si algún día los satélites toman tareas solos: candado atómico con la referencia `refs/flujo/reclamos/<tarea>`, que solo se puede crear una vez |
+| Dos satélites toman la misma tarea | Cada tarea va a un satélite registrado por su nombre (campo `Ejecutor`), en su propia carpeta; ningún otro la ve como suya. Si algún día se permite «cualquiera»: candado atómico con la referencia `refs/flujo/reclamos/<tarea>`, que solo se puede crear una vez |
 | Dos máquinas tocan los mismos archivos | El principal aplica su regla de archivos declarados a todas las máquinas. El trabajo propio se anuncia al empezar (`propio/`) y el principal no asigna nada que lo pise. Si igual chocan, la integración lo detecta y va a «Para ti», sin forzar |
 | Dos «principales» con los mismos números de tarea | Uno solo por repositorio, registrado en `principal.json`. Un segundo queda rechazado y solo puede unirse como satélite |
 | Alguien sube a `main` a mano mientras el principal publica | La publicación reintenta hasta 3 veces con espera (trae, integra, sube) y nunca fuerza; si sigue chocando, va a «Para ti» |
