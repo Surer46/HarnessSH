@@ -1,4 +1,7 @@
-# Plan: mecanizar lo que no necesita IA (Fase 7, propuesta)
+# Plan: mecanizar lo que no necesita IA (Fase 7, implementada el 2026-12-10)
+
+_Cómo se usa: «El mecánico» en `INSTALAR.md`. La pieza 7 mide corridas y tiempo; los tokens ahorrados no se
+estiman todavía._
 
 _Revisado el 2026-12-10 con observaciones de Gemini: el extracto toma primero la causa raíz, el orden entre los
 arreglos y la caché queda fijo, y la caché se activa solo donde se declara (con dependencias fuera de git)._

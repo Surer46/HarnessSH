@@ -232,6 +232,7 @@ BANNERS = {
     "CLAUDE": ("Claude Code", ["#C2410C", "#EA580C", "#F59E0B", "#FCD34D"]),
     "OPENCODE": ("OpenCode", ["#64748B", "#94A3B8", "#CBD5E1", "#F1F5F9"]),
     "FALSO": ("ejecutor falso · pruebas", ["#475569", "#64748B", "#94A3B8"]),
+    "MECANICO": ("ejecutor mecánico · sin IA, sin tokens", ["#0F766E", "#14B8A6", "#5EEAD4", "#CCFBF1"]),
 }
 
 

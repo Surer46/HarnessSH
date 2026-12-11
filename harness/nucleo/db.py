@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 
-VERSION = 3
+VERSION = 4
 ESTADOS = ("pendiente", "corriendo", "verificando", "por_revisar", "aceptada", "bloqueada", "fallida", "cancelada")
 ACTIVOS = ("corriendo", "verificando")
 
@@ -24,12 +24,13 @@ CREATE TABLE IF NOT EXISTS tareas (
     id TEXT PRIMARY KEY, titulo TEXT NOT NULL, descripcion TEXT DEFAULT '', archivos TEXT DEFAULT '[]',
     estado TEXT NOT NULL DEFAULT 'pendiente', prioridad INTEGER DEFAULT 0, intentos INTEGER DEFAULT 0,
     max_intentos INTEGER DEFAULT 3, ejecutor TEXT, asignada TEXT, rama TEXT, nota TEXT DEFAULT '',
-    creada REAL, actualizada REAL, modelo TEXT, esfuerzo TEXT);
+    creada REAL, actualizada REAL, modelo TEXT, esfuerzo TEXT, tipo TEXT DEFAULT 'ia', depende TEXT DEFAULT '[]',
+    pasos TEXT, cache TEXT, verificar INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS intentos (
     id INTEGER PRIMARY KEY AUTOINCREMENT, tarea TEXT NOT NULL, n INTEGER NOT NULL, ejecutor TEXT, cli TEXT,
     modelo TEXT, esfuerzo TEXT, inicio REAL, fin REAL, estado TEXT, log TEXT, prompt TEXT, prompt_hash TEXT,
     entrada INTEGER, salida INTEGER, razonamiento INTEGER, cache INTEGER, total INTEGER,
-    duracion_s REAL, verificacion TEXT, cambios TEXT, entrega TEXT, negados TEXT);
+    duracion_s REAL, verificacion TEXT, cambios TEXT, entrega TEXT, negados TEXT, resultado TEXT);
 CREATE TABLE IF NOT EXISTS eventos (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, tipo TEXT, texto TEXT, tarea TEXT, ejecutor TEXT);
 CREATE INDEX IF NOT EXISTS i_tareas_estado ON tareas(estado);
@@ -72,11 +73,14 @@ class Base:
         v = int(self.meta("version") or 0)
         if v > VERSION:
             raise RuntimeError(f"{self.ruta}: esquema versión {v}, este harness entiende hasta {VERSION}.")
-        if v < 3:  # 2026-12-10: modelo y esfuerzo por tarea; entrega y permisos negados por intento
-            for tabla, col in (("tareas", "modelo"), ("tareas", "esfuerzo"), ("intentos", "entrega"),
-                               ("intentos", "negados")):
+        if v < 4:  # 2026-12-10: modelo y esfuerzo por tarea; entrega, negados y resultado por intento; mecánico
+            for tabla, col, tipo in (("tareas", "modelo", "TEXT"), ("tareas", "esfuerzo", "TEXT"),
+                                     ("intentos", "entrega", "TEXT"), ("intentos", "negados", "TEXT"),
+                                     ("tareas", "tipo", "TEXT DEFAULT 'ia'"), ("tareas", "depende", "TEXT DEFAULT '[]'"),
+                                     ("tareas", "pasos", "TEXT"), ("tareas", "cache", "TEXT"),
+                                     ("tareas", "verificar", "INTEGER DEFAULT 1"), ("intentos", "resultado", "TEXT")):
                 if col not in {r["name"] for r in self.q(f"PRAGMA table_info({tabla})")}:
-                    self.x(f"ALTER TABLE {tabla} ADD COLUMN {col} TEXT")
+                    self.x(f"ALTER TABLE {tabla} ADD COLUMN {col} {tipo}")
         self.poner_meta("version", VERSION)
 
     def q(self, sql, args=()):
@@ -120,6 +124,10 @@ class Base:
     # ------------------------------------------------------------------------------------------- tareas
     def _tarea(self, r):
         r["archivos"] = json.loads(r.get("archivos") or "[]")
+        r["depende"] = json.loads(r.get("depende") or "[]")
+        r["pasos"] = json.loads(r["pasos"]) if r.get("pasos") else []
+        r["cache"] = json.loads(r["cache"]) if r.get("cache") else None
+        r["tipo"] = r.get("tipo") or "ia"
         return r
 
     def nuevo_id(self):
@@ -128,14 +136,18 @@ class Base:
         return f"T{n:03d}"
 
     def agregar(self, titulo, descripcion="", archivos=(), prioridad=0, ejecutor=None, max_intentos=3, id=None,
-                modelo=None, esfuerzo=None):
+                modelo=None, esfuerzo=None, tipo="ia", depende=(), pasos=None, cache=None, verificar=True):
+        """tipo: «ia» (un ejecutor de IA) o «comando» (el mecánico corre `pasos`, sin IA). `depende`: tareas que tienen
+        que terminar antes; su resultado llega al prompt de esta."""
         with self.lock:
             id = id or self.nuevo_id()
             ahora = time.time()
             self.x("INSERT INTO tareas(id, titulo, descripcion, archivos, prioridad, ejecutor, max_intentos, creada, "
-                   "actualizada, modelo, esfuerzo) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   "actualizada, modelo, esfuerzo, tipo, depende, pasos, cache, verificar) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (id, titulo, descripcion, json.dumps(list(archivos)), prioridad, ejecutor, max_intentos, ahora, ahora,
-                    modelo, esfuerzo))
+                    modelo, esfuerzo, tipo, json.dumps(list(depende)), json.dumps(pasos) if pasos else None,
+                    json.dumps(cache) if cache else None, 1 if verificar else 0))
             self.evento("tarea", f"Nueva tarea {id}: {titulo}" + (f" → {ejecutor}" if ejecutor else ""), tarea=id)
             return id
 
@@ -160,13 +172,30 @@ class Base:
         sets = ", ".join(f"{k}=?" for k in campos)
         self.x(f"UPDATE tareas SET {sets} WHERE id=?", (*campos.values(), id))
 
+    def dependencias_listas(self, t):
+        """¿Terminaron las tareas de las que depende? Una de IA, cuando quedó por revisar o aceptada; una de comando,
+        también si falló (su resultado, con el error, es justo lo que necesita la que espera)."""
+        for dep in t.get("depende") or []:
+            d = self.tarea(dep)
+            if not d:
+                return False
+            listas = ("por_revisar", "aceptada") + (("fallida",) if d["tipo"] == "comando" else ())
+            if d["estado"] not in listas:
+                return False
+        return True
+
     def siguiente(self, ejecutor, cli=None):
         """La tarea pendiente de mayor prioridad que puede tomar ese ejecutor sin pisar archivos de las que corren.
-        Una tarea con «ejecutor» solo la toma ese ejecutor (por nombre o por CLI)."""
+        Una tarea con «ejecutor» solo la toma ese ejecutor (por nombre o por CLI). El mecánico solo toma tareas de
+        comando y los ejecutores de IA solo tareas de IA; ninguna sale antes que sus dependencias."""
         with self.lock:
             activas = self.tareas(*ACTIVOS)
             for t in self.tareas("pendiente"):
+                if (t["tipo"] == "comando") != (cli == "mecanico"):
+                    continue
                 if t["ejecutor"] and t["ejecutor"] not in (ejecutor, cli):
+                    continue
+                if not self.dependencias_listas(t):
                     continue
                 if any(conflicto(t["archivos"], a["archivos"]) for a in activas):
                     continue
@@ -209,6 +238,16 @@ class Base:
     def poner_entrega(self, id, entrega):
         """DECISIÓN, DUDA y PENDIENTE que dejó el ejecutor (una línea cada una)."""
         self.x("UPDATE intentos SET entrega=? WHERE id=?", (json.dumps(entrega, ensure_ascii=False), id))
+
+    def poner_resultado(self, id, resultado):
+        """El extracto de la salida de un intento del mecánico (lo que reciben las tareas que dependen de él)."""
+        self.x("UPDATE intentos SET resultado=? WHERE id=?", (resultado, id))
+
+    def resultado(self, tarea):
+        """El último resultado del mecánico para esa tarea, o None."""
+        r = self.q("SELECT resultado FROM intentos WHERE tarea=? AND resultado IS NOT NULL ORDER BY id DESC LIMIT 1",
+                   (tarea,))
+        return r[0]["resultado"] if r else None
 
     def poner_verificacion(self, id, verificacion):
         self.x("UPDATE intentos SET verificacion=? WHERE id=?", (verificacion, id))

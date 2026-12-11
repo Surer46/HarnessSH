@@ -93,16 +93,23 @@ def es_sin_cuota(status, texto=""):
 
 
 CLAVES_MD = {"ejecutor": "ejecutor", "modelo": "modelo", "esfuerzo": "esfuerzo", "archivos": "archivos",
-             "prioridad": "prioridad", "intentos": "max_intentos", "titulo": "titulo", "título": "titulo"}
+             "prioridad": "prioridad", "intentos": "max_intentos", "titulo": "titulo", "título": "titulo",
+             "tipo": "tipo", "depende de": "depende", "depende": "depende", "contexto": "contexto",
+             "receta": "receta", "verificar": "verificar"}
+BLOQUE_COMANDOS = r"```(?:bash|sh|shell|powershell|ps1|cmd|bat)\s*\n(.*?)\n```"
 
 
 def leer_tarea_md(texto):
-    """Tarea escrita por el orquestador: título (# ...), datos (- Clave: valor) y el prompt en un bloque ```text."""
+    """Tarea escrita por el orquestador: título (# ...), datos (- Clave: valor) y el prompt en un bloque ```text.
+    Una tarea de «- Tipo: comando» la corre el mecánico (sin IA): sus pasos van en un bloque ```bash (uno por
+    renglón) o salen de una «- Receta:» de config.json."""
     m = re.search(r"```text\s*\n(.*?)\n```", texto, re.S)
-    if not m or not m.group(1).strip():
-        raise ValueError("falta el bloque ```text con el prompt")
-    cab = texto[:m.start()]
-    t = {"descripcion": m.group(1).strip(), "archivos": [], "prioridad": 0}
+    c = re.search(BLOQUE_COMANDOS, texto, re.S)
+    marca = min((x.start() for x in (m, c) if x), default=len(texto))
+    cab = texto[:marca]
+    t = {"descripcion": m.group(1).strip() if m else "", "archivos": [], "prioridad": 0, "tipo": "ia"}
+    if c:
+        t["pasos"] = [x.strip() for x in c.group(1).splitlines() if x.strip() and not x.strip().startswith("#")]
     tit = re.search(r"^#\s+(.+)$", cab, re.M)
     if tit:
         t["titulo"] = tit.group(1).strip()
@@ -110,15 +117,92 @@ def leer_tarea_md(texto):
         clave = CLAVES_MD.get(k.strip().lower())
         if not clave or not v.strip():
             continue
-        if clave == "archivos":
+        if clave in ("archivos", "depende"):
             t[clave] = [x.strip() for x in re.split(r"[,\s]+", v) if x.strip()]
         elif clave in ("prioridad", "max_intentos"):
             t[clave] = int(v.strip())
+        elif clave == "contexto":
+            t[clave] = [x.strip() for x in v.split(";") if x.strip()]
+        elif clave == "verificar":
+            t[clave] = v.strip().lower() not in ("no", "false", "0")
+        elif clave == "tipo":
+            t[clave] = "comando" if v.strip().lower() in ("comando", "mecanico", "mecánico") else "ia"
         else:
             t[clave] = v.strip()
     if not t.get("titulo"):
         raise ValueError("falta el título (# ...)")
+    if t["tipo"] == "comando":
+        if not t.get("pasos") and not t.get("receta"):
+            raise ValueError("una tarea de comando necesita un bloque ```bash con los pasos o una «- Receta:»")
+    elif not t["descripcion"]:
+        raise ValueError("falta el bloque ```text con el prompt")
     return t
+
+
+# ----------------------------------------------------------------------------------------------- mecánico
+PROHIBIDOS_MECANICO = ("*git push*", "*rm -rf /*", "*pip install*", "*npm install*", "*curl *", "*wget *",
+                       "*invoke-webrequest*", "*shutdown*", "*format c:*", "*del /s*c:\\*")
+
+
+def receta(cfg, nombre):
+    """(pasos, cache, verificar) de una receta de config.json. Acepta la forma corta: una lista de pasos."""
+    r = (cfg.get("recetas") or {}).get(nombre)
+    if r is None:
+        raise ValueError(f"no hay una receta «{nombre}» (hay: {', '.join(cfg.get('recetas') or {}) or 'ninguna'})")
+    if isinstance(r, list):
+        return list(r), None, False
+    return list(r.get("pasos") or []), r.get("cache"), bool(r.get("verificar", False))
+
+
+def revisar_pasos(cfg, pasos):
+    """Los comandos del mecánico solo salen del orquestador o de config.json, nunca de un ejecutor de IA; aun así,
+    se revisan contra «mecanico.prohibidos» (y «mecanico.permitidos», si la hay). Devuelve el primer paso no permitido."""
+    import fnmatch
+    mec = cfg.get("mecanico") or {}
+    prohibidos = [x.lower() for x in (mec.get("prohibidos") or PROHIBIDOS_MECANICO)]
+    permitidos = [x.lower() for x in (mec.get("permitidos") or [])]
+    for paso in pasos:
+        p = paso.lower()
+        if any(fnmatch.fnmatch(p, x) for x in prohibidos):
+            return paso
+        if permitidos and not any(fnmatch.fnmatch(p, x) for x in permitidos):
+            return paso
+    return None
+
+
+def encolar(base, cfg, t, max_intentos=3):
+    """Encola una tarea leída de entrada/ (o armada por un comando): resuelve recetas, revisa los pasos del mecánico y
+    convierte el «Contexto» en una tarea de comando previa de la que depende. Devuelve el id."""
+    t = dict(t)
+    if t.get("receta"):
+        pasos, cache, verificar = receta(cfg, t["receta"])
+        t.setdefault("pasos", pasos)
+        t.setdefault("cache", cache)
+        t.setdefault("verificar", verificar)
+    depende = list(t.get("depende") or [])
+    for d in depende:
+        if not base.tarea(d):
+            raise ValueError(f"depende de {d}, que no existe")
+    if t.get("contexto"):  # comandos (o recetas) que el mecánico corre antes; el resultado llega al prompt
+        pasos = []
+        for x in t["contexto"]:
+            pasos += receta(cfg, x)[0] if x in (cfg.get("recetas") or {}) else [x]
+        malo = revisar_pasos(cfg, pasos)
+        if malo:
+            raise ValueError(f"comando no permitido para el mecánico: «{malo}»")
+        ctx = base.agregar(f"Contexto para: {t['titulo']}", "", [f".contexto/{time.time_ns()}"], t.get("prioridad", 0),
+                           max_intentos=1, tipo="comando", pasos=pasos, verificar=False)
+        depende.append(ctx)
+    if t.get("tipo") == "comando":
+        malo = revisar_pasos(cfg, t.get("pasos") or [])
+        if malo:
+            raise ValueError(f"comando no permitido para el mecánico: «{malo}»")
+        return base.agregar(t["titulo"], t.get("descripcion", ""), t.get("archivos") or [], t.get("prioridad", 0),
+                            max_intentos=1, tipo="comando", depende=depende, pasos=t["pasos"], cache=t.get("cache"),
+                            verificar=t.get("verificar", True))
+    return base.agregar(t["titulo"], t["descripcion"], t.get("archivos") or [], t.get("prioridad", 0),
+                        t.get("ejecutor"), t.get("max_intentos", max_intentos), modelo=t.get("modelo"),
+                        esfuerzo=t.get("esfuerzo"), depende=depende)
 
 
 def nombres_ejecutores(cfg):
@@ -273,6 +357,8 @@ class Supervisor:
         self.racha_max = int(lim.get("intentos_sin_avance", 4) or 0)
         confs = sup.get("ejecutores") or [{"nombre": c.get("nombre", k), "cli": k}
                                           for k, c in (self.cfg.get("ejecutores") or {}).items()]
+        if (self.cfg.get("mecanico") or {}).get("activo", True) and not any(c["cli"] == "mecanico" for c in confs):
+            confs = list(confs) + [{"nombre": "Mecánico", "cli": "mecanico"}]  # corre comandos sin IA ni tokens
         self.slots = [Slot(c) for c in confs]
         self.lock = threading.RLock()
         self.terminado = False
@@ -369,6 +455,66 @@ class Supervisor:
             self._ev("limite", f"Tope diario alcanzado ({sum(hoy.values()):,} de {self.tope_dia:,} tokens): no se lanza "
                                "nada nuevo hasta mañana; lo que corre termina".replace(",", " "))
 
+    # ------------------------------------------------------------------------------------------- mecánico
+    def _fin_mecanico(self, s, est, status):
+        """El mecánico terminó: su extracto queda como resultado (lo reciben las tareas que dependen de esta). Si
+        cambió archivos y la tarea lo pide, se verifica como cualquier otra; si no, queda hecha (o fallida, con el
+        error como resultado). No reintenta ni cuenta para la pausa sin avance: correrlo igual daría lo mismo."""
+        tid = s.tarea["id"]
+        resultado = self._leer(est.get("respuesta")).strip() or f"sin salida ({status})"
+        self.db.poner_resultado(s.intento, resultado)
+        primera = resultado.splitlines()[0]
+        if status == "SUCCESS" and est.get("cambios") and s.tarea.get("verificar", 1):
+            self._verificar(s)
+            return
+        ok = status == "SUCCESS"
+        self.db.actualizar(tid, estado="aceptada" if ok else "fallida", asignada=None, nota=primera)
+        if getattr(s, "clave_cache", None) and not est.get("cambios"):
+            self.db.poner_meta(f"cache:{s.clave_cache}", json.dumps({"ok": ok, "resultado": resultado},
+                                                                    ensure_ascii=False))
+        self._ev("mecanico", f"{tid}: el mecánico terminó · {primera}", tid, s.nombre)
+        self._liberar(s)
+
+    def _clave_cache(self, s, t):
+        """Clave de la caché: pasos + árbol de la rama base + lo que la receta declare fuera de git («incluye»:
+        carpetas por tamaño y fecha de sus archivos, aunque git las ignore; «env:VAR» por su valor). None si la tarea
+        no pidió caché (va desactivada por omisión: un «pasó» falso es peor que correr dos veces)."""
+        cache = t.get("cache")
+        if not cache:
+            return None
+        arbol = self._git(self.repo, "rev-parse", f"{self.rama_base}^{{tree}}", check=False).stdout.strip()
+        partes = [json.dumps(t["pasos"]), arbol]
+        wt = os.path.join(self.wt_dir, slug(s.nombre))
+        for x in (cache.get("incluye") if isinstance(cache, dict) else None) or []:
+            if x.startswith("env:"):
+                partes.append(f"{x}={os.environ.get(x[4:], '')}")
+                continue
+            for raiz, _, archivos in os.walk(os.path.join(wt, x)):
+                for f in sorted(archivos):
+                    p = os.path.join(raiz, f)
+                    try:
+                        st = os.stat(p)
+                    except OSError:
+                        continue
+                    partes.append(f"{os.path.relpath(p, wt)}:{st.st_size}:{st.st_mtime_ns}")
+        return hashlib.sha256("\n".join(partes).encode("utf-8")).hexdigest()[:24]
+
+    def _desde_cache(self, s, t):
+        clave = self._clave_cache(s, t)
+        s.clave_cache = clave
+        guardado = self.db.meta(f"cache:{clave}") if clave else None
+        if not guardado:
+            return False
+        d = json.loads(guardado)
+        intento = self.db.nuevo_intento(t["id"], s.nombre, "mecanico", "sin IA", "—")
+        self.db.cerrar_intento(intento, "CACHE", {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
+                                                  "cache_read_tokens": 0, "total_tokens": 0}, 0, {})
+        self.db.poner_resultado(intento, d["resultado"])
+        self.db.actualizar(t["id"], estado="aceptada" if d["ok"] else "fallida", asignada=None,
+                           nota="resultado de la caché · " + d["resultado"].splitlines()[0])
+        self._ev("mecanico", f"{t['id']}: resultado de la caché (mismo comando sobre el mismo árbol)", t["id"], s.nombre)
+        return True
+
     def _sin_avance(self, ok):
         """Cuenta intentos seguidos sin avance verificado; al llegar al máximo, pausa y pasa a «Para ti»."""
         if ok:
@@ -457,6 +603,8 @@ class Supervisor:
                                                .replace(",", " "))
                             self._ev("limite", f"{t['id']}: llegó al tope de tokens por tarea; pasa a «Para ti»",
                                      t["id"])
+                        elif t and t["tipo"] == "comando" and self._desde_cache(s, t):
+                            pass  # mismo comando sobre el mismo árbol: el resultado guardado basta
                         elif t:
                             self._lanzar(s, t)
             if self.detener_si_vacio and not self.ocupados():
@@ -498,11 +646,17 @@ class Supervisor:
         self._git(wt, "reset", "-q", "--hard")
         self._git(wt, "clean", "-qfd")
         existe = self._git(wt, "rev-parse", "--verify", "-q", f"refs/heads/{rama}", check=False).returncode == 0
+        desde = self.rama_base
+        ramas_dep = [d["rama"] for d in (self.db.tarea(x) for x in tarea.get("depende") or [])
+                     if d and d.get("rama") and d["estado"] in ("por_revisar", "aceptada") and d["tipo"] == "ia"]
+        if len(ramas_dep) == 1:  # depende de una tarea de IA: parte de su rama, con sus cambios
+            self._soltar_rama(ramas_dep[0], wt)
+            desde = ramas_dep[0]
         if reintento and existe:
             self._soltar_rama(rama, wt)
             self._git(wt, "checkout", "-q", rama)
         else:
-            self._git(wt, "checkout", "-q", "-B", rama, self.rama_base)
+            self._git(wt, "checkout", "-q", "-B", rama, desde)
         return wt, rama
 
     def _soltar_rama(self, rama, wt_nuevo):
@@ -522,7 +676,16 @@ class Supervisor:
                 self._git(actual, "checkout", "-q", "--detach", check=False)
 
     def _componer_prompt(self, s, tarea, n):
+        if tarea["tipo"] == "comando":  # el mecánico no lee instrucciones: recibe los pasos
+            return json.dumps({"tarea": tarea["id"], "pasos": tarea["pasos"], "timeout_s": self.max_seg},
+                              ensure_ascii=False)
         partes = [f"TAREA: {tarea['id']}", f"# {tarea['titulo']}"]
+        for dep in tarea.get("depende") or []:  # lo que ya corrió el mecánico, resumido: la IA no repite comandos
+            d = self.db.tarea(dep) or {"titulo": "?", "estado": "?"}
+            r = self.db.resultado(dep)
+            partes.append(f"Resultado de {dep} ({d['titulo']}), ya ejecutado por el harness; no lo repitas:\n{r}"
+                          if r else f"{dep} ({d['titulo']}) terminó: {d['estado'].replace('_', ' ')}"
+                          + (f", rama {d.get('rama')}" if d.get("rama") else ""))
         if tarea.get("descripcion"):
             partes.append(tarea["descripcion"].strip())
         if tarea.get("archivos"):
@@ -641,6 +804,9 @@ class Supervisor:
         self.db.cerrar_intento(s.intento, status, est.get("uso"), est.get("duracion_s"), est.get("cambios"),
                                negados=est.get("negados"))
         tid = s.tarea["id"]
+        if s.tarea.get("tipo") == "comando" and not s.parada:
+            self._fin_mecanico(s, est, status)
+            return
         entrega = entrega_de(self._leer(est.get("respuesta"))) or entrega_del_registro(s.log)
         if entrega:
             self.db.poner_entrega(s.intento, entrega)
@@ -741,9 +907,7 @@ class Supervisor:
                 with open(ruta, encoding="utf-8") as f:
                     t = leer_tarea_md(f.read())
                 t["ejecutor"] = resolver_ejecutor(self.cfg, t.get("ejecutor"))
-                tid = self.db.agregar(t["titulo"], t["descripcion"], t["archivos"], t.get("prioridad", 0),
-                                      t.get("ejecutor"), t.get("max_intentos", self.max_intentos),
-                                      modelo=t.get("modelo"), esfuerzo=t.get("esfuerzo"))
+                tid = encolar(self.db, self.cfg, t, self.max_intentos)
                 destino = os.path.join(self.entrada, "procesadas", f"{tid}-{nombre}")
             except (OSError, ValueError) as e:
                 destino = os.path.join(self.entrada, "rechazadas", nombre)
@@ -760,7 +924,8 @@ class Supervisor:
     def _elegir_respaldo(self, s):
         """Otro ejecutor con cuota: primero los de «respaldo» de config.json, después cualquiera (libre primero)."""
         orden = [n for n in self.respaldo.get(s.nombre, []) if n != s.nombre]
-        candidatos = [x for x in self.slots if x is not s and not self.db.sin_cuota(x.nombre)]
+        candidatos = [x for x in self.slots if x is not s and not self.db.sin_cuota(x.nombre)
+                      and (x.cli == "mecanico") == (s.cli == "mecanico")]  # IA con IA; el mecánico no toma tareas de IA
         por_nombre = {x.nombre: x for x in candidatos}
         for n in orden:
             if n in por_nombre:
@@ -806,6 +971,9 @@ class Supervisor:
             if t["estado"] in ("por_revisar", "aceptada", "cancelada"):
                 raise ValueError(f"{tid} ya está {t['estado'].replace('_', ' ')}: no hay nada que reasignar")
             nombre = resolver_ejecutor(self.cfg, ejecutor) if ejecutor else None
+            if nombre and t.get("tipo", "ia") == "ia" and any(x.nombre == nombre and x.cli == "mecanico"
+                                                               for x in self.slots):
+                raise ValueError("el mecánico no hace tareas de IA: elige un ejecutor de IA")
             s = next((x for x in self.slots if x.tarea and x.tarea["id"] == tid), None)
             if s is None:  # no corre: solo cambia de ejecutor
                 destino = nombre  # sin nombre: la toma el primer ejecutor libre
@@ -1008,7 +1176,9 @@ def pendientes(base, cfg, datos):
     rama_base = (cfg.get("supervisor") or {}).get("rama_base") or cfg.get("rama_principal") or "main"
     out = []
     revisar = base.tareas("por_revisar")
-    bloqueadas = base.tareas("bloqueada", "fallida")
+    alimentan = {d for x in base.tareas() for d in (x.get("depende") or [])}
+    bloqueadas = [t for t in base.tareas("bloqueada", "fallida")
+                  if not (t["tipo"] == "comando" and t["id"] in alimentan)]  # su error es el dato de otra tarea
     if revisar:
         out.append(f"POR REVISAR ({len(revisar)}): lee la auditoría y el diff; luego «flujo.cmd veredicto <tarea> "
                    "acepta|corrige|descarta \"motivo\"»")
@@ -1194,6 +1364,10 @@ def main(argv=None):
     g.add_argument("ejecutor", help="nombre o CLI; «cualquiera» para el que convenga")
     g.add_argument("motivo", nargs="?", default="pedido del orquestador")
     g.add_argument("--ya", action="store_true", help=argparse.SUPPRESS)  # aceptado; ya es el comportamiento
+    rc = sub.add_parser("receta", help="encola una receta de config.json para el mecánico (sin IA)")
+    rc.add_argument("nombre")
+    rc.add_argument("--archivos", nargs="*", default=[])
+    rc.add_argument("--depende", nargs="*", default=[])
     sub.add_parser("pendientes", help="lo que necesita al orquestador: por revisar, bloqueadas, cola vacía")
     sub.add_parser("lecciones", help="las lecciones que propusieron los ejecutores y esperan tu decisión")
     la = sub.add_parser("leccion-aprobar", help="pasa una lección a las instrucciones base")
@@ -1238,9 +1412,8 @@ def main(argv=None):
         elif a.cmd == "entrada":
             with open(a.archivo, encoding="utf-8") as f:
                 t = leer_tarea_md(f.read())
-            print(base.agregar(t["titulo"], t["descripcion"], t["archivos"], t.get("prioridad", 0),
-                               resolver_ejecutor(cfg, t.get("ejecutor")), t.get("max_intentos", 3),
-                               modelo=t.get("modelo"), esfuerzo=t.get("esfuerzo")))
+            t["ejecutor"] = resolver_ejecutor(cfg, t.get("ejecutor"))
+            print(encolar(base, cfg, t, int((cfg.get("supervisor") or {}).get("max_intentos", 3))))
         elif a.cmd == "asignar":
             t = base.tarea(a.tarea)
             if not t:
@@ -1265,6 +1438,9 @@ def main(argv=None):
             sup_cfg = cfg.get("supervisor") or {}
             print(auditoria.escribir(base, t, os.path.abspath(cfg.get("repo") or "."),
                                      sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"))
+        elif a.cmd == "receta":
+            print(encolar(base, cfg, {"titulo": f"Receta {a.nombre}", "tipo": "comando", "receta": a.nombre,
+                                      "archivos": a.archivos, "depende": a.depende}))
         elif a.cmd == "pendientes":
             print(pendientes(base, cfg, ui.DATOS))
         elif a.cmd == "lecciones":
@@ -1290,7 +1466,8 @@ def main(argv=None):
     except ValueError as e:
         sys.exit(str(e))
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
-                 "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar"):
+                 "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
+                 "receta"):
         return 0
     elif a.cmd == "cola":
         for x in base.tareas():

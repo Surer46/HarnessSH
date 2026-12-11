@@ -236,6 +236,8 @@ def main():
     compilar = [] if (args.sin_compilar or args.solo_interfaz or not conf.get("compilar")) else todas
     pruebas = [] if args.solo_interfaz else (todas if args.pruebas is None else args.pruebas)
     total = len(compilar) + len(pruebas) + len(args.interfaz) + len(args.sin_tocar)
+    if not args.solo_interfaz:
+        total += len(conf.get("arreglos") or [])  # los arreglos cuentan como pasos (siempre en verde)
     bat = Bateria(args.nombre, repo, conf, total)
     print(f"{ui.c('marca')}▌{R} {B}Verificación {args.nombre}{R}  {ui.c('tenue')}{repo} · {ahora()}{R}", flush=True)
 
@@ -247,6 +249,18 @@ def main():
             with open(candado, "w", encoding="utf-8") as f:
                 f.write(f"orquestador {datetime.datetime.now():%Y-%m-%d %H:%M:%S}")
             tomado = True
+        # Arreglos automáticos (formateadores, lint --fix): antes de compilar y probar, para que un detalle de formato
+        # no cueste un reintento de IA. Lo que cambien entra en el commit de la tarea. Si uno falla, no tumba la
+        # batería (las pruebas dirán si importa).
+        for i, arreglo in enumerate([] if args.solo_interfaz else (conf.get("arreglos") or [])):
+            if bat.detenida:
+                break
+            r = subprocess.run(arreglo, shell=True, cwd=repo, env=bat.env, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            ultima = ([x for x in (r.stdout + r.stderr).splitlines() if x.strip()] or [""])[-1][:90]
+            bat.pasos.append({"paso": f"arreglo {i + 1}: {arreglo}", "codigo": 0, "inicio": ahora(), "fin": ahora(),
+                              "resumen": (f"código {r.returncode} · " if r.returncode else "") + ultima})
+            print(f"{ui.c('tenue')}· arreglo {arreglo} · código {r.returncode}{R}", flush=True)
         for d in compilar:
             if bat.detenida:
                 break

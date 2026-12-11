@@ -377,7 +377,30 @@ class AdaptadorFalso(Adaptador):
         return "SUCCESS" if codigo == 0 else f"ERROR_{codigo}"
 
 
-ADAPTADORES = {a.clave: a for a in (AdaptadorGemini(), AdaptadorClaude(), AdaptadorOpenCode(), AdaptadorFalso())}
+class AdaptadorMecanico(AdaptadorFalso):
+    """El ejecutor mecánico (harness/mecanico/mecanico_cli.py): corre comandos de la cola sin IA y sin tokens. Habla el
+    mismo formato de eventos que la CLI falsa; el «prompt» es un JSON con los pasos."""
+    clave, nombre, prefijo, banner = "mecanico", "Mecánico", "mecanico", "MECANICO"
+    tools = {"Comando": ("Comando", "$", "cielo")}
+    edicion = set()
+
+    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
+        return [sys.executable, rutas.archivo("harness", "mecanico", "mecanico_cli.py")]
+
+    def ajustar(self, modelo, esfuerzo):
+        return "sin IA", esfuerzo
+
+    def esfuerzo_por_omision(self, modelo, conf):
+        return "—"
+
+    def traducir(self, ev):
+        if ev.get("tipo") == "texto":  # la salida de un comando: un renglón tenue, no texto de la IA
+            return [{"t": "salida", "texto": ev.get("texto", "")}]
+        return super().traducir(ev)
+
+
+ADAPTADORES = {a.clave: a for a in (AdaptadorGemini(), AdaptadorClaude(), AdaptadorOpenCode(), AdaptadorFalso(),
+                                    AdaptadorMecanico())}
 
 
 class AdaptadorGenerico(Adaptador):
@@ -437,6 +460,6 @@ def adaptador(clave, cfg=None):
 
 def clis_disponibles(cfg):
     """Las CLIs que se pueden usar: las de adaptador propio y las genéricas de config.json."""
-    propias = [k for k in ADAPTADORES if k != "falso"]
+    propias = [k for k in ADAPTADORES if k not in ("falso", "mecanico")]
     genericas = [k for k, c in (cfg.get("ejecutores") or {}).items() if c.get("comando") and k not in ADAPTADORES]
     return propias + genericas + ["falso"]

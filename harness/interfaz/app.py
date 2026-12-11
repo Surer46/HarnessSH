@@ -869,6 +869,10 @@ class FlujoApp(App):
             self.eventos = (self.eventos + nuevos)[-60:]
         self._cache["tareas"] = db.tareas()
         self._cache["lecciones"] = len(listar_lecciones(self.sup.datos))
+        from harness.nucleo.db import inicio_del_dia
+        m = db.q("SELECT COUNT(*) AS n, COALESCE(SUM(duracion_s), 0) AS s FROM intentos WHERE cli='mecanico' "
+                 "AND inicio >= ?", (inicio_del_dia(),))[0]
+        self._cache["mecanico"] = (m["n"], m["s"])
         self._cache["consumo"] = db.consumo()
         tabla = self.query_one("#cola", DataTable)
         intentos = {}
@@ -1078,6 +1082,10 @@ class FlujoApp(App):
                                                               + (f" · {sin} sin reportar" if sin else "")),
                estilo.pinta("tenue", "        " + " · ".join(f"{c['ejecutor']} {c['total']:,}".replace(",", " ")
                                                          for c in cons))]
+        n_mec, s_mec = self._cache.get("mecanico", (0, 0))
+        if n_mec:
+            res.append(estilo.pinta("texto", "Mecánico") + estilo.pinta(
+                "tenue", f"  {n_mec} corrida(s) · {estilo.duracion(s_mec)} · 0 tokens (trabajo que no hizo la IA)"))
         caja = panel.query_one("#resumen", Caja)
         libres = caja.alto - len(res) - 1
         listas = [("Siguen", [x for x in tareas if x["estado"] == "pendiente"], "marca_clara"),
@@ -1236,7 +1244,7 @@ class FlujoApp(App):
                 self.sup.terminado = False
                 self.sup.iniciar()
             self._db_cada = 0
-        self.push_screen(Reasignar(tarea, actual, [x.nombre for x in self.sup.slots]), listo)
+        self.push_screen(Reasignar(tarea, actual, [x.nombre for x in self.sup.slots if x.cli != "mecanico"]), listo)
 
     # ------------------------------------------------------------------------------------------- auditorías
     CERRADAS = ("por_revisar", "bloqueada", "aceptada", "cancelada", "fallida")

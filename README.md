@@ -18,6 +18,7 @@ una interfaz de terminal.
 | `harness/comun/` | Configuración, paleta y horario (`ui.py`), dibujo en la terminal (`estilo.py`), rutas (`rutas.py`) |
 | `harness/nucleo/` | El supervisor (`supervisor.py`), la cola en SQLite (`db.py`), las auditorías (`auditoria.py`) y la actualización en caliente (`recarga.py`) |
 | `harness/ejecutores/` | Un turno de un ejecutor (`ejecutor.py`), un adaptador por CLI (`adaptadores.py`) y la CLI falsa (`falso_cli.py`) |
+| `harness/mecanico/` | El ejecutor mecánico: corre comandos sin IA (`mecanico_cli.py`) y extrae la causa raíz de salidas largas (`extracto.py`) |
 | `harness/verificacion/` | La batería de pruebas del proyecto (`verificar.py`) |
 | `harness/interfaz/` | La interfaz de Textual (`app.py`) |
 | `harness/hooks/` | Hooks de Claude Code: estado de sesiones (`sesion.py`), muestra de imágenes (`limite_lecturas.py`) y los del flujo anterior |

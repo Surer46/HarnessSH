@@ -33,7 +33,7 @@ SCRIPTS = {"tablero": "tablero", "dispatch": "tablero", "ejecutor": "ejecutor", 
            "hook": "sesion", "app": "app", "aviso-fin": "aviso-fin", "no-parar": "no-parar"}
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
               "ejecutor-agregar", "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar",
-              "leccion-descartar")
+              "leccion-descartar", "receta")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan): el punto de entrada y las
 # carpetas del código, la documentación, la configuración para las CLIs y las pruebas. Nunca datos de un proyecto.
 CARPETAS_ZIP = ("harness", "docs", "config", "pruebas")

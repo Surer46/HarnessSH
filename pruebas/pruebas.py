@@ -938,7 +938,8 @@ async def main():
         await pilot.press("right_square_bracket"); await pilot.pause(0.2)
         assert app.sel == 1 and app.query_one("#ej-switch").current == "ej1"
         await pilot.press("left_square_bracket", "left_square_bracket"); await pilot.pause(0.2)
-        assert app.sel == 2 and app.query_one(TabbedContent).active == "p-ej"
+        assert app.sel == (1 - 2) % len(app.seguidores) and app.query_one(TabbedContent).active == "p-ej"
+        assert app.seguidores[-1].slot.cli == "mecanico"  # el mecánico tiene su lugar en la lista
         # Angosto: la lista se vuelve un selector de una línea; ancho: vuelve la lista.
         await pilot.resize_terminal(80, 44); await pilot.pause(0.4)
         assert not app.query_one("#ej-lista").display and app.query_one("#ej-selector").display
@@ -1430,6 +1431,85 @@ def prueba_instrucciones_lecciones_y_pendientes():
     finally:
         subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_mecanico_comandos_dependencias_contexto_cache_y_arreglos():
+    """El mecánico corre comandos sin IA (0 tokens) y deja un extracto con la causa raíz; la tarea de IA que depende
+    lo recibe en su prompt; el Contexto se corre antes; una receta con caché no se repite; los arreglos de formato van
+    antes de verificar; un comando prohibido no entra a la cola."""
+    base = copia()
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [])
+        salida = os.path.join(base, "salida.py")
+        open(salida, "w", encoding="utf-8").write(
+            "import sys\nprint('[ 10%] Building caja.o')\nprint('src/caja.cpp:12:5: error: totl no existe')\n"
+            "for i in range(300):\n    print('ruido', i)\nprint('12 failed, 30 passed')\nsys.exit(1)\n")
+        formatea = os.path.join(base, "formatea.py")
+        open(formatea, "w", encoding="utf-8").write("open('fmt.txt', 'w').write('formateado\\n')\n")
+        py = sys.executable
+
+        def ajustar(c):
+            c["recetas"] = {"lista": {"pasos": [f"{py} -c \"print('receta corrida')\""],
+                                      "cache": {"incluye": ["env:FLUJO_PRUEBA_CACHE"]}}}
+            c["verificacion"]["arreglos"] = [f"{py} {formatea}"]
+        config(base, ajustar)
+        tareas = [("01.md", f"# Compilar\n- Tipo: comando\n```bash\n{py} {salida}\n```\n"),
+                  ("02.md", "# Arreglar\n- Depende de: T001\n- Archivos: falso/T002.md\n```text\nhaz\n```\n"),
+                  ("03.md", f"# Con contexto\n- Contexto: {py} -c \"print('contexto listo')\"\n"
+                            "- Archivos: falso/T004.md\n```text\nhaz\n```\n"),
+                  ("04.md", "# Prohibido\n- Tipo: comando\n```bash\ngit push origin main\n```\n")]
+        for i, (nombre, texto) in enumerate(tareas):
+            p = os.path.join(base, "entrada", nombre)
+            open(p, "w", encoding="utf-8").write(texto)
+            os.utime(p, (time.time() + i, time.time() + i))
+        cod, out = correr(base, "supervisor.py", "correr", timeout=240)
+        assert cod == 0 and "No queda trabajo" in out, (out[-1500:], [x["verificacion"] for x in leer_base(
+            base, "SELECT verificacion FROM intentos WHERE verificacion IS NOT NULL")][:2])
+        t = {x["id"]: x for x in leer_base(base, "SELECT * FROM tareas")}
+        it = {x["tarea"]: x for x in leer_base(base, "SELECT * FROM intentos")}
+        assert t["T001"]["estado"] == "fallida" and it["T001"]["cli"] == "mecanico" and it["T001"]["total"] == 0, it
+        r1 = it["T001"]["resultado"]
+        assert "[Primer error]" in r1 and "totl no existe" in r1 and "12 failed" in r1 and "ruido 150" not in r1, r1
+        prompts = os.path.join(repo, "Prompts")
+        leer_p = lambda tid: open(os.path.join(prompts, next(x for x in os.listdir(prompts) if x.endswith(tid + ".md"))),
+                                  encoding="utf-8").read()  # noqa: E731
+        assert "Resultado de T001" in leer_p("T002") and "totl no existe" in leer_p("T002"), leer_p("T002")
+        assert t["T002"]["estado"] == "por_revisar", t["T002"]
+        assert t["T003"]["tipo"] == "comando" and "contexto listo" in leer_p("T004"), leer_p("T004")
+        rech = os.listdir(os.path.join(base, "entrada", "rechazadas"))
+        assert "04.md" in rech and "no permitido" in open(os.path.join(base, "entrada", "rechazadas", "04.md.error.txt"),
+                                                          encoding="utf-8").read()
+        r = subprocess.run(["git", "-C", repo, "show", "--name-only", "--format=", "tarea/T002"], capture_output=True,
+                           text=True)
+        assert "fmt.txt" in r.stdout, r.stdout  # el arreglo automático entró en el commit de la tarea
+        # Receta con caché: la segunda vez no corre; si cambia lo que declara («env:»), vuelve a correr.
+        for esperado in ("SUCCESS", "CACHE"):
+            cod, out = correr(base, "supervisor.py", "receta", "lista")
+            cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+            ult = leer_base(base, "SELECT estado FROM intentos ORDER BY id DESC LIMIT 1")[0]["estado"]
+            assert ult == esperado, (esperado, ult, out[-800:])
+        ENV["FLUJO_PRUEBA_CACHE"] = "otro"
+        try:
+            correr(base, "supervisor.py", "receta", "lista")
+            correr(base, "supervisor.py", "correr", timeout=120)
+        finally:
+            ENV.pop("FLUJO_PRUEBA_CACHE", None)
+        assert leer_base(base, "SELECT estado FROM intentos ORDER BY id DESC LIMIT 1")[0]["estado"] == "SUCCESS"
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_extracto_pone_la_causa_raiz_primero():
+    sys.path.insert(0, RAIZ)
+    from harness.mecanico.extracto import extracto
+    log = (["[ 10%] Building caja.o", "src/caja.cpp:12:5: error: use of undeclared identifier 'totl'"]
+           + [f"[{i}%] Building x{i}.o" for i in range(11, 90)] + ["src/ticket.cpp:3:1: error: expected ';'"]
+           + [f"ruido {i}" for i in range(400)] + ["=========== 12 failed, 30 passed in 3.1s ==========="])
+    x = extracto("\n".join(log))
+    assert x.index("totl") < x.index("ticket.cpp") < x.index("12 failed"), x
+    assert len(x) <= 1600 and "ruido 100" not in x, x
+    assert extracto("todo bien\n1 passed") == "todo bien\n1 passed"
 
 
 def main():

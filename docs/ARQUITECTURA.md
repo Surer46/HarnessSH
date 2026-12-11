@@ -17,6 +17,8 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   ├── harness/ejecutores/ejecutor.py       un turno de un ejecutor (otro proceso por turno)
   │     └── adaptadores.py                 lo que cambia de una CLI a otra
   │
+  ├── harness/mecanico/                    comandos sin IA (mecanico_cli.py, lanzado como una CLI más) y extracto.py
+  │
   ├── harness/verificacion/verificar.py    la batería del proyecto (otro proceso)
   │
   └── harness/comun/                       ui.py (configuración, paleta, horario), estilo.py (dibujo), rutas.py

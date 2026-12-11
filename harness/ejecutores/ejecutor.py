@@ -553,6 +553,8 @@ def procesar(ad, ev, scr, acc):
             tot["thinking_tokens"] = tot.get("thinking_tokens", 0) + int(u.get("reasoning", 0) or 0)
             tot["cache_read_tokens"] = tot.get("cache_read_tokens", 0) + int((u.get("cache") or {}).get("read", 0) or 0)
             tot["total_tokens"] = tot["input_tokens"] + tot["output_tokens"]
+        elif t == "salida":  # salida de un comando del mecánico: renglón tenue dentro de su recuadro
+            scr.line(f"      {ui.c('tenue')}{fit(n.get('texto', ''), cols() - 8)}{R}")
         elif t == "texto_fin":
             scr.flush_text()
             scr.set("pensando", "Pensando")

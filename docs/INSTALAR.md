@@ -98,6 +98,24 @@ La interfaz tiene cuatro pestañas fijas (1 Tablero, 2 Ejecutores, 3 Cola, 4 Aud
 ejecutores tenga el proyecto. En Ejecutores hay una lista con todos; se cambia de uno a otro con `[` y `]`, con la rueda
 del ratón o con un clic. En ventanas angostas, la lista se vuelve un selector de una línea (◀ ▶).
 
+### El mecánico: comandos sin IA (sin tokens)
+
+El harness suma solo un ejecutor «Mecánico» (`mecanico.activo: false` lo quita). Corre comandos de la cola en su
+worktree, sin IA, y deja un **extracto** con la causa raíz primero (primer error, errores reconocidos por
+herramienta y el resumen final). La salida completa queda en `logs/`.
+
+| Para | Cómo |
+|---|---|
+| Que corra comandos | Una tarea con `- Tipo: comando` y los pasos en un bloque ```bash (uno por renglón). Si cambia archivos, se verifica y queda «por revisar»; si no, queda hecha, o «fallida» con el error como resultado |
+| Que una tarea de IA reciba el resultado | `- Depende de: T012`: espera a que termine y recibe el extracto en su prompt (no repite el comando). Si depende de una de IA, parte de su rama |
+| Que la IA empiece con datos | `- Contexto: git log -5 --oneline; pytest --co -q` (o nombres de recetas): el mecánico lo corre antes y el resultado llega en el prompt |
+| Secuencias con nombre | `recetas` en `config.json`: `{"limpiar": ["cmake --build build --target clean"]}`; `flujo.cmd receta limpiar` o `- Receta: limpiar` |
+| No repetir lo que ya corrió | Caché **por receta** (desactivada por omisión): `{"pasos": [...], "cache": {"incluye": [".godot/", "env:GODOT_BIN"]}}`. La clave es pasos + árbol de la rama base + lo declarado en `incluye` |
+| Formato y lint sin reintentar con IA | `verificacion.arreglos`: `["ruff format ."]`. Corre antes de compilar y probar; lo que cambie entra en el commit |
+| Seguridad | Los comandos salen solo de `entrada/`, de `flujo.cmd` o de `config.json`, nunca de un ejecutor de IA. `mecanico.prohibidos` trae por omisión `git push`, instalaciones y descargas. Con `mecanico.permitidos`, solo pasa lo que coincida |
+
+El tablero muestra cuántas corridas hizo el mecánico hoy y cuánto tiempo, con 0 tokens.
+
 ### Instrucciones y lecciones
 
 - **Base, igual para todos los proyectos:** `config/instrucciones/base.md`. Trae las reglas del harness, el formato de
