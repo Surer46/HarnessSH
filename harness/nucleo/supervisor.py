@@ -66,11 +66,10 @@ import sys
 import threading
 import time
 
-import auditoria
-import db as dbmod
-import ui
+from harness.comun import rutas, ui
+from harness.nucleo import auditoria
+from harness.nucleo import db as dbmod
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "falso": "falso"}
 INSTRUCCION_ENTREGA = ("Al terminar, escribe al final de tu respuesta exactamente tres renglones, uno cada uno:\n"
                        "DECISIÓN: <la decisión principal que tomaste>\nDUDA: <lo que no pudiste resolver, o «ninguna»>\n"
@@ -578,15 +577,14 @@ class Supervisor:
         for viejo in (os.path.join(self.estado_dir, f"{s.prefijo}-{tarea['id']}.json"),):
             if os.path.exists(viejo):
                 os.remove(viejo)
-        cmd = [sys.executable, os.path.join(HERE, "ejecutor.py"), "--cli", s.cli, "--repo", wt,
-               "--bloque", tarea["id"], "--prompt", prompt, "--log", log, "--sin-estilo"]
+        cmd = rutas.comando("ejecutor", "--cli", s.cli, "--repo", wt, "--bloque", tarea["id"], "--prompt", prompt,
+                            "--log", log, "--sin-estilo")
         modelo, esfuerzo = tarea.get("modelo") or s.modelo, tarea.get("esfuerzo") or s.esfuerzo
         if modelo:
             cmd += ["--model", modelo]
         if esfuerzo:
             cmd += ["--effort", esfuerzo]
-        env = dict(os.environ, FLUJO_DATOS=self.datos, PYTHONIOENCODING="utf-8", COLUMNS="120",
-                   FLUJO_EJECUTOR=s.nombre)
+        env = rutas.entorno(FLUJO_DATOS=self.datos, PYTHONIOENCODING="utf-8", COLUMNS="120", FLUJO_EJECUTOR=s.nombre)
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
         s.intento = self.db.nuevo_intento(tarea["id"], s.nombre, s.cli, modelo, esfuerzo, log, prompt, h)
         self.db.actualizar(tarea["id"], estado="corriendo", asignada=s.nombre, rama=rama)
@@ -666,8 +664,8 @@ class Supervisor:
             self._liberar(s)
             return
         nombre = f"{s.tarea['id']}-{s.tarea.get('intentos') or 1}".lower()
-        cmd = [sys.executable, os.path.join(HERE, "verificar.py"), nombre, "--repo", s.worktree]
-        env = dict(os.environ, FLUJO_DATOS=self.datos, PYTHONIOENCODING="utf-8")
+        cmd = rutas.comando("verificar", nombre, "--repo", s.worktree)
+        env = rutas.entorno(FLUJO_DATOS=self.datos, PYTHONIOENCODING="utf-8")
         s.verif = subprocess.Popen(cmd, cwd=self.datos, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
         s.verif_nombre = nombre
@@ -934,7 +932,7 @@ def _guardar_config(path, cfg):
 
 def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo=""):
     """Suma un ejecutor al proyecto (otra instancia de una CLI conocida). Rige en segundos, sin detener a nadie."""
-    import ejecutor
+    from harness.ejecutores import ejecutor
     path, cfg = _leer_config(datos)
     if ejecutor.adaptador(cli, cfg) is None:
         raise ValueError(f"no conozco la CLI «{cli}» (hay: {', '.join(ejecutor.clis_disponibles(cfg))}); "
@@ -971,7 +969,7 @@ def quitar_ejecutor(datos, nombre, base=None):
 
 def agregar_cli(datos, clave, comando, nombre="", modelo="", banner="", exe=""):
     """Declara una CLI nueva con el adaptador genérico (sin escribir Python)."""
-    import ejecutor
+    from harness.ejecutores import ejecutor
     path, cfg = _leer_config(datos)
     if clave in ejecutor.ADAPTADORES:
         raise ValueError(f"«{clave}» ya tiene adaptador propio")
@@ -1018,7 +1016,7 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
 # ----------------------------------------------------------------------------------------------- comandos
 
 def correr_sin_interfaz():
-    import recarga
+    from harness.nucleo import recarga
     base = dbmod.abrir(ui.DATOS)
     ultimo = (base.eventos(0, 1) or [{"id": 0}])[-1]["id"]  # antes de crear el supervisor: se ven sus avisos de arranque
     sup = Supervisor(base=base)

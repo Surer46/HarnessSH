@@ -12,7 +12,7 @@ Reglas de estilo acordadas con el usuario:
 import math
 import re
 
-import ui
+from harness.comun import ui
 
 R = "\033[0m"
 _ESC = re.compile(r"\033\[[0-9;?]*[A-Za-z]")

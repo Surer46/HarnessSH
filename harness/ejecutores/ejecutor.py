@@ -33,8 +33,10 @@ import sys
 import threading
 import time
 
-import estilo
-import ui
+from harness.comun import estilo, rutas, ui
+from harness.ejecutores import adaptadores
+from harness.ejecutores.adaptadores import (  # noqa: F401  (se reexportan: los usan la interfaz y las pruebas)
+    ADAPTADORES, IMAGENES, Adaptador, AdaptadorGenerico, adaptador, clis_disponibles)
 
 LOGS = os.path.join(ui.DATOS, "logs")
 ESTADO = os.path.join(ui.DATOS, "estado")
@@ -50,438 +52,12 @@ CATEGORIA = {
     "Tarea": "Otras", "Mensaje": "Otras", "MCP": "Otras", "Imagen": "Otras", "Memoria": "Otras", "Fin": "Otras",
     "Habilidad": "Otras", "Programa": "Otras",
 }
-# Herramientas sin estilo propio en un adaptador: se reconocen por partes del nombre (en orden), sea cual sea la CLI.
-REGLAS_ESTILO = [
-    (("wait", "Monitor", "TaskStop"), ("Espera", "◌", "cielo")),
-    (("subagent", "Task", "Agent"), ("Agente", "◆", "ia")),
-    (("browser",), ("Navegador", "◎", "cielo")),
-    (("notebook_edit", "NotebookEdit"), ("Edita", "✎", "indigo")),
-    (("notebook_execution", "run_workflow"), ("Comando", "$", "cielo")),
-    (("read_resource", "list_", "search_marketplace", "ToolSearch"), ("Lista", "→", "aqua")),
-    (("manage_task", "TodoRead"), ("Tarea", "•", "marca")),
-    (("schedule", "Cron", "ScheduleWakeup"), ("Programa", "•", "marca")),
-    (("send_message", "SendMessage", "manage_inbox", "PushNotification"), ("Mensaje", "•", "marca")),
-    (("mcp",), ("MCP", "•", "marca")),
-    (("generate_image",), ("Imagen", "•", "marca")),
-    (("knowledge",), ("Memoria", "•", "marca")),
-    (("Skill",), ("Habilidad", "•", "marca")),
-    (("finish",), ("Fin", "•", "marca")),
-]
 # claves de parámetros, en orden de preferencia, para describir una acción en una línea
 CLAVES_DESC = ("CommandLine", "command", "TargetFile", "AbsolutePath", "Path", "file_path", "notebook_path", "path",
                "SearchPath", "DirectoryPath", "pattern", "Query", "query", "Url", "url", "description")
 CLAVES_RUTA = ("Path", "TargetFile", "AbsolutePath", "file_path", "notebook_path")
 PREVIEW = 4          # renglones cambiados que se ven por edición en la vista compacta
-# Muestra máxima de imágenes que un ejecutor puede leer en un turno («limites.imagenes_por_turno» de config.json;
-# 0 = sin límite). Al pasarla, el turno se detiene: es un tope en código para cualquier CLI (corta en la siguiente
-# imagen, porque la CLI ya la leyó). En Claude, además, un hook la niega antes de leerla (limite_lecturas.py).
-LIMITE_IMAGENES = 5
-IMAGENES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico", ".svg", ".psd")
 MAX_GUARDADAS = 400  # renglones cambiados que se guardan en el log por edición (para --detalle)
-
-
-# ----------------------------------------------------------------------------------------------- adaptadores
-# Eventos normalizados que entrega traducir():
-#   {"t": "init", "conv"}                       conversación o sesión
-#   {"t": "tool", "id", "nombre", "params"}     empieza una herramienta
-#   {"t": "tool_fin", "id"}                     terminó esa herramienta
-#   {"t": "texto", "delta"} / {"t": "texto_fin"} texto de la IA (por partes) y fin del párrafo
-#   {"t": "negado", "id", "motivo"}             la CLI negó una herramienta por falta de permiso
-#   {"t": "fin", "status", "respuesta", "uso", "duracion", "conv"}   resultado final; status "SUCCESS" si terminó bien
-
-class Adaptador:
-    clave = nombre = prefijo = banner = ""
-    tools = {}        # herramienta -> (etiqueta, símbolo, color)
-    edicion = set()   # herramientas que modifican archivos (se miden sus cambios)
-    prompt_por_stdin = False
-
-    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
-        """Línea de comando del turno. `conf` es la entrada de config.json; `ajustes`, una ruta libre en estado/ por si
-        la CLI necesita un archivo (permisos, por ejemplo)."""
-        raise NotImplementedError
-
-    def traducir(self, ev):
-        raise NotImplementedError
-
-    def esfuerzo_por_omision(self, modelo, conf):
-        return conf.get("esfuerzo", "por omisión")
-
-    def ajustar(self, modelo, esfuerzo):
-        """(modelo, esfuerzo que se pasa a la CLI). Por omisión, sin cambios."""
-        return modelo, esfuerzo
-
-    def limpiar(self, exe, conv):
-        return False, f"{self.nombre}: esta CLI no tiene comando para borrar conversaciones; no se borra nada."
-
-    def entorno(self, conf, ajustes):
-        """Variables de entorno del proceso de la CLI (None = las del orquestador)."""
-        return None
-
-    def fin_por_salida(self, codigo, acc):
-        """Para CLIs sin evento de resultado: estado a partir del código de salida. None = no aplica."""
-        return None
-
-    def estilo(self, nombre):
-        if nombre.startswith("ask_") or nombre == "AskUserQuestion":
-            return ("Pregunta", "?", "aviso")
-        if nombre in self.tools:
-            return self.tools[nombre]
-        for partes, estilo in REGLAS_ESTILO:
-            if any(x in nombre for x in partes):
-                return estilo
-        return (nombre, "•", "marca")
-
-
-class AdaptadorGemini(Adaptador):
-    """Gemini 4 Neon por la CLI de AntiGravity (agy). Los registros anteriores al 2026-12-01 se llamaban neon-*."""
-    clave, nombre, prefijo, banner = "gemini", "Gemini", "gemini", "GEMINI"
-    tools = {
-        "read_file": ("Lee", "→", "aqua"), "view_file": ("Lee", "→", "aqua"), "list_dir": ("Lista", "→", "aqua"),
-        "grep_search": ("Busca", "⌕", "aqua"), "find_by_name": ("Busca", "⌕", "aqua"),
-        "read_url_content": ("Web", "⌕", "aqua"), "search_web": ("Web", "⌕", "aqua"),
-        "run_command": ("Comando", "$", "cielo"), "command_status": ("Estado", "$", "cielo"),
-        "send_command_input": ("Entrada", "$", "cielo"),
-        "write_to_file": ("Escribe", "✎", "indigo"), "write_file": ("Escribe", "✎", "indigo"),
-        "create_file": ("Escribe", "✎", "indigo"), "edit_file": ("Edita", "✎", "indigo"),
-        "replace_file_content": ("Edita", "✎", "indigo"), "multi_replace_file_content": ("Edita", "✎", "indigo"),
-        "sed_file": ("Edita", "✎", "indigo"),
-        "update_steps": ("Plan", "≡", "marca_clara"),
-    }
-    edicion = {"edit_file", "write_file", "write_to_file", "create_file", "replace_file_content",
-               "multi_replace_file_content", "sed_file"}
-
-    ESFUERZOS = ("low", "medium", "high", "xhigh", "max")
-
-    def ajustar(self, modelo, esfuerzo):
-        """AGY tiene un modelo por esfuerzo (gemini-4-neon-low, -medium, -high, -xhigh) y rechaza --effort junto con
-        uno de ellos: el esfuerzo pedido se aplica cambiando el final del nombre del modelo."""
-        base, _, fin = modelo.rpartition("-")
-        if esfuerzo and base and fin in self.ESFUERZOS:
-            return f"{base}-{esfuerzo}", ""
-        return modelo, esfuerzo
-
-    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
-        cmd = [exe, "-p", prompt, "--mode", "accept-edits", "--output-format", "stream-json", "--model", modelo]
-        if conv:
-            cmd += ["--conversation", conv]
-        if esfuerzo:  # solo con un modelo sin esfuerzo en el nombre
-            cmd += ["--effort", esfuerzo]
-        return cmd
-
-    def esfuerzo_por_omision(self, modelo, conf):
-        return modelo.rsplit("-", 1)[-1]  # gemini-4-neon-medium -> medium
-
-    def traducir(self, ev):
-        kind = ev.get("event")
-        if kind == "init":
-            return [{"t": "init", "conv": ev.get("conversation_id", ""), "modelo": (ev.get("init") or {}).get("model", "")}]
-        if kind == "step_update":
-            su = ev.get("step_update", {})
-            stype, state, sid = su.get("step_type"), su.get("state"), su.get("step_index")
-            if stype == "tool":
-                if state == "ACTIVE":
-                    params = (su.get("tool_info") or {}).get("parameters") or {}
-                    return [{"t": "tool", "id": sid, "nombre": su.get("tool_name", ""), "params": params}]
-                if state == "DONE":
-                    return [{"t": "tool_fin", "id": sid}]
-            elif stype == "agent_response":
-                out = [{"t": "texto", "delta": su["text_delta"]}] if su.get("text_delta") else []
-                return out + ([{"t": "texto_fin"}] if state == "DONE" else [])
-        if kind == "result":
-            res = ev.get("result", {})
-            return [{"t": "fin", "status": res.get("status", "SIN_RESULTADO"), "error": res.get("error", ""),
-                     "respuesta": res.get("response", "") or res.get("error", ""),
-                     "uso": res.get("usage", {}) or {}, "duracion": res.get("duration_seconds", 0.0) or 0.0,
-                     "conv": res.get("conversation_id", "")}]
-        return []
-
-    def limpiar(self, exe, conv):
-        res = subprocess.run([exe, "conversations", "clean", "-y", conv],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace")
-        return res.returncode == 0, (res.stdout.strip().splitlines() or [res.stderr.strip()])[-1]
-
-
-class AdaptadorClaude(Adaptador):
-    """Claude Code (claude -p --output-format stream-json). El prompt va por la entrada estándar: en Windows la CLI
-    es un .cmd y cmd.exe alteraría comillas, % o & de un prompt largo pasado como argumento."""
-    clave, nombre, prefijo, banner = "claude", "Claude", "claude", "CLAUDE"
-    tools = {
-        "Read": ("Lee", "→", "aqua"), "LS": ("Lista", "→", "aqua"),
-        "Glob": ("Busca", "⌕", "aqua"), "Grep": ("Busca", "⌕", "aqua"),
-        "WebFetch": ("Web", "⌕", "aqua"), "WebSearch": ("Web", "⌕", "aqua"),
-        "Bash": ("Comando", "$", "cielo"), "PowerShell": ("Comando", "$", "cielo"),
-        "BashOutput": ("Estado", "$", "cielo"), "KillShell": ("Estado", "$", "cielo"),
-        "Edit": ("Edita", "✎", "indigo"), "MultiEdit": ("Edita", "✎", "indigo"),
-        "NotebookEdit": ("Edita", "✎", "indigo"), "Write": ("Escribe", "✎", "indigo"),
-        "TodoWrite": ("Plan", "≡", "marca_clara"), "Task": ("Agente", "◆", "ia"), "Agent": ("Agente", "◆", "ia"),
-    }
-    edicion = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
-    prompt_por_stdin = True
-    _vistos = set()  # ids de mensajes ya contados en el consumo parcial (un turno por proceso)
-
-    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
-        cmd = [exe, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
-               "--model", modelo]
-        if esfuerzo:
-            cmd += ["--effort", esfuerzo]
-        if conv:
-            cmd += ["--resume", conv]
-        # «reglas_sistema» de config.json: archivo (relativo a flujo/) con las formas de comando permitidas; se añade
-        # al prompt del sistema para que el ejecutor no gaste cuota en órdenes que se van a negar.
-        reglas_md = conf.get("reglas_sistema")
-        if reglas_md:
-            ruta = reglas_md if os.path.isabs(reglas_md) else os.path.join(os.path.dirname(os.path.abspath(__file__)), reglas_md)
-            if os.path.isfile(ruta):
-                with open(ruta, encoding="utf-8") as f:
-                    cmd += ["--append-system-prompt", f.read()]
-        # En modo -p nadie aprueba permisos: lo que no esté permitido se niega. "permitidos" y "prohibidos" de
-        # config.json (reglas como "Bash(cmake --build *)") van en un archivo de ajustes, sin escapes en la línea.
-        reglas = {k: conf[c] for k, c in (("allow", "permitidos"), ("deny", "prohibidos")) if conf.get(c)}
-        datos = {"permissions": reglas} if reglas else {}
-        # Cada bloque es una conversación nueva y desechable: usa la ventana entera («ventana» de config.json, 1M
-        # con «sonnet[1m]») en vez de la compactación al 45 % de 300 k que «hook --instalar» deja en la carpeta, y
-        # sin los hooks de la sesión interactiva de esa carpeta (el estado lo lleva estado/<prefijo>-<bloque>).
-        # --settings pesa más que el .claude/settings.local.json de la carpeta.
-        if conf.get("ventana"):
-            datos["env"] = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(conf["ventana"]),
-                            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": str(conf.get("porcentaje", 95))}
-        if conf.get("sin_hooks"):
-            datos["disableAllHooks"] = True  # también apaga el hook de imágenes: queda el corte de ejecutor.py
-        elif LIMITE_IMAGENES:
-            hook = os.path.join(os.path.dirname(os.path.abspath(__file__)), "limite_lecturas.py")
-            datos["hooks"] = {"PreToolUse": [{"matcher": "Read", "hooks": [
-                {"type": "command", "command": f'"{sys.executable}" "{hook}"'}]}]}
-        if datos:
-            with open(ajustes, "w", encoding="utf-8") as f:
-                json.dump(datos, f, ensure_ascii=False, indent=2)
-            cmd += ["--settings", ajustes]
-        return cmd
-
-    def limpiar(self, exe, conv):
-        """Claude Code no tiene comando para borrar una conversación: se borra su transcript
-        (~/.claude/projects/<carpeta>/<id>.jsonl) y la carpeta <id>/ de sus subagentes, si existe."""
-        if not re.fullmatch(r"[0-9a-fA-F-]{36}", conv or ""):
-            return False, f"id de conversación no válido: {conv!r}; no se borra nada."
-        base = os.path.join(os.path.expanduser("~"), ".claude", "projects")
-        hallados = glob.glob(os.path.join(base, "*", conv + ".jsonl"))
-        if not hallados:
-            return True, f"{conv}: no hay transcript (ya borrado)."
-        for p in hallados:
-            os.remove(p)
-            carpeta = p[:-len(".jsonl")]
-            if os.path.isdir(carpeta):
-                shutil.rmtree(carpeta)
-        return True, f"{conv}: conversación borrada ({len(hallados)} transcript)."
-
-    def traducir(self, ev):
-        t = ev.get("type")
-        if t == "system" and ev.get("subtype") == "init":
-            return [{"t": "init", "conv": ev.get("session_id", ""), "modelo": ev.get("model", "")}]
-        if t == "system" and ev.get("subtype") == "permission_denied":
-            return [{"t": "negado", "id": ev.get("tool_use_id"), "motivo": ev.get("decision_reason") or ev.get("message", "")}]
-        msg = ev.get("message")
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if t == "assistant" and isinstance(content, list):
-            out = []
-            u, mid = msg.get("usage"), msg.get("id")
-            if u and mid and mid not in self._vistos:  # un mensaje llega en varios eventos con el mismo usage
-                self._vistos.add(mid)
-                out.append({"t": "uso_parcial", "uso": {
-                    "input": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
-                    "output": u.get("output_tokens") or 0, "cache": {"read": u.get("cache_read_input_tokens") or 0}}})
-            for c in content:
-                if c.get("type") == "text" and c.get("text"):
-                    out += [{"t": "texto", "delta": c["text"]}, {"t": "texto_fin"}]
-                elif c.get("type") == "tool_use":
-                    inp = c.get("input") or {}
-                    out.append({"t": "tool", "id": c.get("id"), "nombre": c.get("name", ""), "params": inp,
-                                "padre": ev.get("parent_tool_use_id"), "fondo": bool(inp.get("run_in_background"))})
-            return out
-        if t == "user" and isinstance(content, list):
-            return [{"t": "tool_fin", "id": c.get("tool_use_id"), "padre": ev.get("parent_tool_use_id")}
-                    for c in content if c.get("type") == "tool_result"]
-        if t == "result":
-            u = ev.get("usage") or {}
-            uso = {"input_tokens": u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0),
-                   "output_tokens": u.get("output_tokens", 0), "thinking_tokens": 0,
-                   "cache_read_tokens": u.get("cache_read_input_tokens", 0)}
-            uso["total_tokens"] = uso["input_tokens"] + uso["output_tokens"]
-            ok = ev.get("subtype") == "success" and not ev.get("is_error")
-            return [{"t": "fin", "status": "SUCCESS" if ok else str(ev.get("subtype") or "ERROR").upper(),
-                     "error": "" if ok else str(ev.get("result") or ev.get("subtype") or ""),
-                     "respuesta": ev.get("result", "") or "", "uso": uso,
-                     "duracion": (ev.get("duration_ms") or 0) / 1000, "conv": ev.get("session_id", "")}]
-        return []
-
-
-class AdaptadorOpenCode(Adaptador):
-    """DeepSeek (u otro modelo) por OpenCode (opencode run --format json). Sin evento de resultado: el estado sale
-    del código de salida. Los permisos van en un opencode.json propio (OPENCODE_CONFIG): «permitidos» y
-    «prohibidos» de config.json son patrones de orden de shell; todo lo demás se niega."""
-    clave, nombre, prefijo, banner = "opencode", "OpenCode", "opencode", "OPENCODE"
-    tools = {
-        "read": ("Lee", "→", "aqua"), "list": ("Lista", "→", "aqua"), "glob": ("Busca", "⌕", "aqua"),
-        "grep": ("Busca", "⌕", "aqua"), "shell": ("Comando", "$", "cielo"), "bash": ("Comando", "$", "cielo"),
-        "write": ("Escribe", "✎", "indigo"), "edit": ("Edita", "✎", "indigo"), "patch": ("Edita", "✎", "indigo"),
-        "todowrite": ("Plan", "≡", "marca_clara"), "webfetch": ("Web", "⌕", "aqua"),
-    }
-    edicion = {"write", "edit", "patch"}
-    prompt_por_stdin = True  # opencode.cmd pasaría por cmd.exe: comillas, % y & del prompt se alterarían
-
-    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
-        cmd = [exe, "run", "--format", "json", "-m", modelo]
-        if conv:
-            cmd += ["--session", conv]
-        return cmd
-
-    def entorno(self, conf, ajustes):
-        bash = {"*": "deny"}
-        for p in conf.get("permitidos", []):
-            bash[p] = "allow"
-        for p in conf.get("prohibidos", []):
-            bash[p] = "deny"
-        datos = {"$schema": "https://opencode.ai/config.json",
-                 "permission": {"bash": bash, "webfetch": "deny", "edit": "allow"}}
-        with open(ajustes, "w", encoding="utf-8") as f:
-            json.dump(datos, f, ensure_ascii=False, indent=2)
-        env = dict(os.environ)
-        env["OPENCODE_CONFIG"] = ajustes
-        return env
-
-    def traducir(self, ev):
-        t, part = ev.get("type"), ev.get("part") or {}
-        out = []
-        if t == "step_start" and ev.get("sessionID"):
-            out.append({"t": "init", "conv": ev.get("sessionID"), "modelo": ""})
-        if t == "tool_use":
-            st = part.get("state") or {}
-            out.append({"t": "tool", "id": part.get("id"), "nombre": part.get("tool", ""), "params": st.get("input") or {}})
-            if st.get("status") == "error" and "Permission denied" in str(st.get("error", "")):
-                out.append({"t": "negado", "id": part.get("id"), "motivo": str((st.get("input") or {}).get("command", ""))})
-            out.append({"t": "tool_fin", "id": part.get("id")})
-        elif t == "text" and part.get("text"):
-            out += [{"t": "texto", "delta": part["text"]}, {"t": "texto_fin"}]
-        elif t == "step_finish":
-            tk = part.get("tokens") or {}
-            out.append({"t": "uso_parcial", "uso": tk})
-        elif t == "error":
-            # Error del proveedor (p. ej. provider.quota / 429): se muestra el motivo
-            # en lugar de un ERROR_1 sin explicación.
-            err = ev.get("error") or {}
-            tipo = "CUOTA" if "quota" in str(err.get("type", "")) or err.get("status") == 429 else "ERROR"
-            msg = str(err.get("message") or err.get("type") or "error del proveedor")
-            out.append({"t": "fin", "status": tipo, "error": msg, "respuesta": msg, "uso": {}, "duracion": 0, "conv": ev.get("sessionID", "")})
-        return out
-
-    def fin_por_salida(self, codigo, acc):
-        return "SUCCESS" if codigo == 0 else f"ERROR_{codigo}"
-
-
-class AdaptadorFalso(Adaptador):
-    """CLI falsa (falso_cli.py) para probar el harness y la interfaz sin gastar cuota. Sus eventos ya vienen casi
-    normalizados: tool, tool_fin, texto, fin; un subagente es la herramienta «Agent» y sus acciones traen «padre»."""
-    clave, nombre, prefijo, banner = "falso", "Falso", "falso", "FALSO"
-    tools = {"Read": ("Lee", "→", "aqua"), "Grep": ("Busca", "⌕", "aqua"), "Bash": ("Comando", "$", "cielo"),
-             "Edit": ("Edita", "✎", "indigo"), "Agent": ("Agente", "◆", "ia")}
-    edicion = {"Edit"}
-    prompt_por_stdin = True
-
-    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
-        return [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "falso_cli.py")]
-
-    def ajustar(self, modelo, esfuerzo):
-        return modelo or "falso-1", esfuerzo
-
-    def esfuerzo_por_omision(self, modelo, conf):
-        return "simulado"
-
-    def traducir(self, ev):
-        t = ev.get("tipo")
-        if t == "init":
-            return [{"t": "init", "conv": ev.get("conv", ""), "modelo": ev.get("modelo", "")}]
-        if t == "tool":
-            p = ev.get("params") or {}
-            return [{"t": "tool", "id": ev.get("id"), "nombre": ev.get("nombre", ""), "params": p,
-                     "padre": ev.get("padre"), "fondo": bool(p.get("run_in_background"))}]
-        if t == "tool_fin":
-            return [{"t": "tool_fin", "id": ev.get("id"), "padre": ev.get("padre")}]
-        if t == "texto":
-            return [{"t": "texto", "delta": ev.get("texto", "")}, {"t": "texto_fin"}]
-        if t == "uso":
-            return [{"t": "uso_parcial", "uso": ev.get("uso") or {}}]
-        if t == "fin":
-            return [{"t": "fin", "status": ev.get("status", "SIN_RESULTADO"), "respuesta": ev.get("respuesta", ""),
-                     "error": "" if ev.get("status") == "SUCCESS" else ev.get("respuesta", ""),
-                     "uso": ev.get("uso") or {}, "duracion": ev.get("duracion", 0), "conv": ev.get("conv", "")}]
-        return []
-
-    def fin_por_salida(self, codigo, acc):
-        return "SUCCESS" if codigo == 0 else f"ERROR_{codigo}"
-
-
-ADAPTADORES = {a.clave: a for a in (AdaptadorGemini(), AdaptadorClaude(), AdaptadorOpenCode(), AdaptadorFalso())}
-
-
-class AdaptadorGenerico(Adaptador):
-    """Cualquier CLI de IA declarada en config.json, sin escribir Python (por ejemplo, ChatGPT por la CLI de Codex):
-
-      "ejecutores": {"codex": {"nombre": "ChatGPT", "exe": "codex", "modelo": "gpt-5",
-                               "comando": ["{exe}", "exec", "--model", "{modelo}", "{prompt}"],
-                               "banner": "CHATGPT"}}
-
-    En «comando» van {exe}, {modelo}, {esfuerzo} y {prompt}; sin {prompt}, el prompt va por la entrada estándar
-    («prompt_por_stdin»). Un argumento con un marcador vacío se quita (y la opción que lo precede, si empieza por -).
-    Lo que imprime la CLI se ve como texto de la IA; los cambios se miden con git al terminar; el resultado sale del
-    código de salida y el consumo queda «no reportado». Para ver herramientas y tokens, se escribe su adaptador propio
-    (ver AdaptadorGemini o AdaptadorClaude) y se registra en ADAPTADORES."""
-    texto_de_salida = True
-
-    def __init__(self, clave, conf):
-        self.clave, self.prefijo = clave, clave
-        self.nombre = conf.get("nombre") or clave.title()
-        self.banner = conf.get("banner") or clave.upper()
-        self.plantilla = list(conf.get("comando") or [])
-        self.prompt_por_stdin = bool(conf.get("prompt_por_stdin", not any("{prompt}" in x for x in self.plantilla)))
-        self.tools, self.edicion = {}, set()
-
-    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
-        valores = {"exe": exe, "modelo": modelo or "", "esfuerzo": esfuerzo or "", "prompt": prompt}
-        out = []
-        for arg in self.plantilla:
-            marcas = re.findall(r"\{(exe|modelo|esfuerzo|prompt)\}", arg)
-            if marcas and any(not valores[m] for m in marcas):
-                if out and out[-1].startswith("-") and not re.search(r"\{", out[-1]):
-                    out.pop()  # «--model {modelo}» sin modelo: se quitan los dos
-                continue
-            for m in marcas:
-                arg = arg.replace("{" + m + "}", valores[m])
-            out.append(arg)
-        return out
-
-    def esfuerzo_por_omision(self, modelo, conf):
-        return conf.get("esfuerzo") or "—"
-
-    def traducir(self, ev):
-        # Si la CLI imprime JSON, se muestra resumido como texto (sin adaptador propio no se sabe qué significa).
-        return [{"t": "texto", "delta": json.dumps(ev, ensure_ascii=False)[:300]}, {"t": "texto_fin"}]
-
-    def fin_por_salida(self, codigo, acc):
-        return "SUCCESS" if codigo == 0 else f"ERROR_{codigo}"
-
-
-def adaptador(clave, cfg=None):
-    """El adaptador de una CLI: uno propio (ADAPTADORES) o el genérico si config.json la declara con «comando»."""
-    if clave in ADAPTADORES:
-        return ADAPTADORES[clave]
-    conf = ((cfg if cfg is not None else ui.load_config()).get("ejecutores") or {}).get(clave) or {}
-    return AdaptadorGenerico(clave, conf) if conf.get("comando") else None
-
-
-def clis_disponibles(cfg):
-    """Las CLIs que se pueden usar: las de adaptador propio y las genéricas de config.json."""
-    propias = [k for k in ADAPTADORES if k != "falso"]
-    genericas = [k for k, c in (cfg.get("ejecutores") or {}).items() if c.get("comando") and k not in ADAPTADORES]
-    return propias + genericas + ["falso"]
 
 
 def adaptador_de_log(path):
@@ -926,11 +502,12 @@ def procesar(ad, ev, scr, acc):
             leida = ruta_editada(params) if label == "Lee" else ""
             if leida.lower().endswith(IMAGENES):
                 acc["imagenes"] = acc.get("imagenes", 0) + 1
-                if LIMITE_IMAGENES and acc["imagenes"] > LIMITE_IMAGENES and "raw" in acc and not acc.get("detener"):
+                if adaptadores.LIMITE_IMAGENES and acc["imagenes"] > adaptadores.LIMITE_IMAGENES and "raw" in acc and not acc.get("detener"):
                     # Se corta en el momento (no en el próximo latido). Si la CLI ya había terminado, el intento queda
                     # igual como DETENIDO: superó la muestra aunque no hubiera nada que cortar.
-                    acc["detener"] = (f"leyó más de {LIMITE_IMAGENES} imágenes en el turno (la muestra máxima es "
-                                      f"{LIMITE_IMAGENES}; ampliar requiere justificarlo)")
+                    lim = adaptadores.LIMITE_IMAGENES
+                    acc["detener"] = (f"leyó más de {lim} imágenes en el turno (la muestra máxima es "
+                                      f"{lim}; ampliar requiere justificarlo)")
                     scr.set("comando", f"Deteniendo: {acc['detener']}")
                     if "proc" in acc:
                         ui.matar_arbol(acc["proc"])
@@ -1036,7 +613,7 @@ def marcar_turno(nombre, bloque, fase, detalle, modelo=None, esfuerzo=None, even
     """Fila del ejecutor en el tablero (tasks.js) al empezar y al terminar un turno, para que no dependa de que el
     orquestador la escriba a mano. El tablero es un extra: si falla, el turno sigue."""
     try:
-        import dispatch
+        from harness.legado import dispatch
         data = dispatch.load()
         lista = data.setdefault("ejecutores", [])
         ej = next((x for x in lista if x.get("nombre", "").lower() == nombre.lower()), None)
@@ -1058,7 +635,7 @@ def marcar_turno(nombre, bloque, fase, detalle, modelo=None, esfuerzo=None, even
 def marcar_integrado(nombre, bloque):
     """Al limpiar un bloque aceptado, su fila del tablero pasa a «integrado» (si el ejecutor sigue en ese bloque)."""
     try:
-        import dispatch
+        from harness.legado import dispatch
         data = dispatch.load()
         ej = next((x for x in data.get("ejecutores", []) if x.get("nombre", "").lower() == nombre.lower()), None)
         if ej is None or (ej.get("bloque") not in (bloque, "", "-", None)):
@@ -1130,8 +707,8 @@ def main():
     ap.add_argument("--sin-estilo", action="store_true",
                     help="no antepone la instrucción de estilo de respuesta (estilo_ejecutores de config.json)")
     args = ap.parse_args()
-    global LIMITE_IMAGENES
-    LIMITE_IMAGENES = int((cfg.get("limites") or {}).get("imagenes_por_turno", LIMITE_IMAGENES) or 0)
+    adaptadores.LIMITE_IMAGENES = int((cfg.get("limites") or {}).get("imagenes_por_turno",
+                                                                      adaptadores.LIMITE_IMAGENES) or 0)
     repo = os.path.abspath(args.repo) if args.repo else cfg.get("repo", "")
     REPO_PREFIX = repo
     ui.init_terminal()
@@ -1183,7 +760,7 @@ def main():
     ajustes = os.path.join(ESTADO, f"{ad.prefijo}-{args.bloque}.ajustes.json")
     contador_imagenes = os.path.join(ESTADO, f"{ad.prefijo}-{args.bloque}.imagenes")
     os.environ["FLUJO_CONTADOR_IMAGENES"] = contador_imagenes  # para el hook de Claude (limite_lecturas.py)
-    os.environ["FLUJO_LIMITE_IMAGENES"] = str(LIMITE_IMAGENES)
+    os.environ["FLUJO_LIMITE_IMAGENES"] = str(adaptadores.LIMITE_IMAGENES)
     if os.path.exists(contador_imagenes):
         os.remove(contador_imagenes)
     cmd = ad.comando(exe, prompt, model, effort_flag, args.conv, conf, ajustes)

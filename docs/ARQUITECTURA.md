@@ -1,0 +1,57 @@
+# Arquitectura del harness
+
+## Capas
+
+Cada capa solo usa las de abajo. Ninguna usa la interfaz.
+
+```
+flujo.py                       punto de entrada: elige el comando y lanza la parte que corresponde
+  │
+  ├── harness/interfaz/app.py              muestra y manda (Textual); la lógica es del supervisor
+  │
+  ├── harness/nucleo/supervisor.py         reparte, lanza, vigila, verifica, reintenta, audita, topes
+  │     ├── db.py                          cola, intentos, eventos, valores sueltos (SQLite)
+  │     ├── auditoria.py                   la auditoría de cada tarea
+  │     └── recarga.py                     actualización en caliente
+  │
+  ├── harness/ejecutores/ejecutor.py       un turno de un ejecutor (otro proceso por turno)
+  │     └── adaptadores.py                 lo que cambia de una CLI a otra
+  │
+  ├── harness/verificacion/verificar.py    la batería del proyecto (otro proceso)
+  │
+  └── harness/comun/                       ui.py (configuración, paleta, horario), estilo.py (dibujo), rutas.py
+```
+
+## Procesos
+
+- **La interfaz** (o `flujo.cmd correr`) corre el supervisor en un hilo. `flujo.py` la vuelve a lanzar cuando sale con
+  el código 75: la actualización en caliente.
+- **Cada turno** es un proceso aparte: `python -m harness.ejecutores.ejecutor`. Ese proceso lanza la CLI de IA y
+  escribe tres cosas:
+  - `logs/<cli>-<tarea>-<intento>-<hora>.jsonl`: el registro, que la interfaz sigue en vivo;
+  - `estado/<cli>-<tarea>.vivo.json`: el latido, cada segundo;
+  - `estado/<cli>-<tarea>.json`: el resultado.
+- **Cada verificación** es otro proceso: `python -m harness.verificacion.verificar`.
+- **Lanzamiento:** las partes se lanzan como módulos con la raíz en `PYTHONPATH` (`rutas.comando()` y
+  `rutas.entorno()`), así funcionan desde cualquier carpeta.
+
+## Dónde se extiende
+
+| Para | Dónde |
+|---|---|
+| Otra CLI de IA, sin escribir código | `flujo.cmd cli-agregar` (adaptador genérico de `adaptadores.py`) |
+| Otra CLI con herramientas y consumo a la vista | Un adaptador propio en `harness/ejecutores/adaptadores.py`, registrado en `ADAPTADORES` |
+| Otro tope o límite | `limites` en `config.json`; se aplica en `supervisor.py` (`_revisar_topes_del_dia`, `_vigilar_turno`) |
+| Otra pestaña o panel | `harness/interfaz/app.py` (lee la base y los registros; no decide nada) |
+| Otra columna en la auditoría | `harness/nucleo/auditoria.py` (`armar`) |
+| Otro comando de `flujo.cmd` | `main()` de `supervisor.py` (cola, ejecutores) o `SCRIPTS` en `flujo.py` |
+
+## Compatibilidad
+
+- **`flujo.py` sigue en la raíz.** Los lanzadores `flujo.cmd` de los proyectos y los hooks de sesión
+  (`python <código>/flujo.py hook <Nombre>`) no cambian.
+- **Rutas relativas en `config.json`:** una ruta relativa, como `reglas_sistema: "reglas_claude.md"`, se busca en
+  `config/` y luego en la raíz.
+- **Hooks del flujo anterior:** si un `settings.json` llamaba a `<código>/avisar_fin.py` o a `<código>/no_parar.py`,
+  hay que cambiarlo por `python <código>/flujo.py aviso-fin` o `python <código>/flujo.py no-parar`. Con el supervisor
+  ya no hacen falta.

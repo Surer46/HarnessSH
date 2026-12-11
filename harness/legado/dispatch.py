@@ -37,12 +37,12 @@ import subprocess
 import sys
 import time
 
-import ui
+from harness.comun import rutas, ui
 
-import sesion
+from harness.hooks import sesion
 
 TASKS = os.path.join(ui.DATOS, "tasks.js")
-CODIGO = [os.path.join(ui.HERE, f) for f in ("dispatch.py", "ui.py", "sesion.py")]
+CODIGO = [rutas.archivo("harness", *x) for x in (("legado", "dispatch.py"), ("comun", "ui.py"), ("hooks", "sesion.py"))]
 GIT_CADA = 20  # segundos entre lecturas de git para el resumen de la rama de cada sesión
 VIVO_VIEJO = 60  # segundos sin actualizarse para dar por muerto un progreso en vivo
 
@@ -819,7 +819,7 @@ def mostrar():
     if recargar:
         # Código nuevo: se arranca otra vez en la misma pestaña (un proceso hijo; en Windows os.exec* no reemplaza
         # el proceso y la consola quedaría compartida).
-        sys.exit(subprocess.call([sys.executable] + sys.argv))
+        sys.exit(subprocess.call(rutas.comando("tablero", *sys.argv[1:]), env=rutas.entorno()))
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ import subprocess
 import sys
 import time
 
-import ui
+from harness.comun import ui
 
 LOGS = os.path.join(ui.DATOS, "logs")
 ESTADO = os.path.join(ui.DATOS, "estado")

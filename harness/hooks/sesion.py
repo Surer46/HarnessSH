@@ -34,6 +34,9 @@ import sys
 import time
 
 # Herramientas que corren comandos: el tablero las muestra como «ejecutando».
+# Carpeta del código del harness (donde está flujo.py): dos niveles arriba de harness/hooks/.
+RAIZ = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
 COMANDOS = {"Bash", "PowerShell"}
 SESION_VIEJA = 12 * 3600  # segundos: una sesión sin eventos en ese tiempo ya no se muestra
 
@@ -280,7 +283,7 @@ VENTANA, PORCENTAJE = 300000, 45  # compacta sola cerca de los 135 k: lo que má
 
 
 def comando_hook(nombre, datos, codigo=None):
-    codigo = (codigo or os.path.dirname(os.path.abspath(__file__))).replace("\\", "/")
+    codigo = (codigo or RAIZ).replace("\\", "/")
     nombre = f'"{nombre}"' if " " in nombre else nombre
     return f'python "{codigo}/flujo.py" hook {nombre} --datos "{datos.replace(chr(92), "/")}"'
 
@@ -374,7 +377,7 @@ def main_instalar(argv):
     ap.add_argument("--ventana", type=int, default=VENTANA)
     ap.add_argument("--porcentaje", type=int, default=PORCENTAJE)
     a = ap.parse_args(argv)
-    datos = os.path.abspath(a.datos or os.path.dirname(os.path.abspath(__file__)))
+    datos = os.path.abspath(a.datos or RAIZ)
     try:
         for ln in instalar(a.carpeta, a.instalar, datos, a.ventana, a.porcentaje):
             print(ln)
@@ -394,7 +397,7 @@ def main(argv):
         del resto[i: i + 2]
     if resto:
         nombre = " ".join(resto)
-    datos = os.path.abspath(datos or os.path.dirname(os.path.abspath(__file__)))
+    datos = os.path.abspath(datos or RAIZ)
     if not nombre:
         return
     try:

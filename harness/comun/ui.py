@@ -8,7 +8,9 @@ import os
 import re
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))  # código del harness (compartido por todos los proyectos)
+from harness.comun import rutas  # noqa: E402
+
+HERE = rutas.RAIZ  # carpeta del código del harness (donde está flujo.py), compartida por todos los proyectos
 # Datos del proyecto (config.json, tasks.js, estado/, logs/, uso-*.csv). Por omisión, junto al código; para otro
 # proyecto, la carpeta que diga la variable FLUJO_DATOS (la prepara «dispatch.py nuevo-proyecto»).
 DATOS = os.path.abspath(os.environ.get("FLUJO_DATOS") or HERE)

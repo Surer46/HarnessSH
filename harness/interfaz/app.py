@@ -34,12 +34,10 @@ from textual.widgets import (Button, ContentSwitcher, DataTable, Footer, Input, 
                              TabbedContent, TabPane)
 from textual.widgets.option_list import Option
 
-import auditoria
-import ejecutor
-import estilo
-import recarga
-import ui
-from supervisor import Supervisor, agregar_ejecutor, dar_veredicto, resolver_ejecutor
+from harness.comun import estilo, ui
+from harness.ejecutores import ejecutor
+from harness.nucleo import auditoria, recarga
+from harness.nucleo.supervisor import Supervisor, agregar_ejecutor, dar_veredicto, resolver_ejecutor
 
 MAX_RENGLONES = 800   # historial por ejecutor
 FPS = 30
@@ -1398,7 +1396,7 @@ class FlujoApp(App):
 def autoprueba():
     """La usa recarga.py antes de aplicar código nuevo: importa todo y monta la interfaz sin pantalla, con una base
     temporal (no toca la cola real ni lanza nada). Código 0 si todo anduvo."""
-    import db as dbmod
+    from harness.nucleo import db as dbmod
     cfg = ui.load_config()
     d = tempfile.mkdtemp(prefix="flujo-autoprueba-")
     try:

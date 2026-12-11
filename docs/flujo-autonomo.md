@@ -25,17 +25,16 @@ Cafetería:
 
 Desde Bash (el orquestador): `FLUJO_DATOS=/c/Cafeteria_ITCH/flujo python /c/flujo/flujo.py <comando> ...`.
 
-## Piezas del código (`C:\flujo\`)
+## Piezas del código
 
-| Pieza | Para qué |
-|---|---|
-| `flujo.py` | Punto de entrada: `tablero` (o `dispatch`), `ejecutor`, `verificar`, `pruebas`, `hook` o `empaquetar` (ZIP portátil, solo si las pruebas pasan). Sin nada abre el tablero. |
-| `sesion.py` | `hook <Nombre>`: estado en vivo de una sesión interactiva de Claude Code, escrito por sus hooks. Detalle abajo. |
-| `ejecutor.py` | Un turno de un ejecutor de IA por su CLI. Detalle abajo. |
-| `dispatch.py` | El tablero y sus comandos. Detalle abajo. |
-| `verificar.py` | Batería del orquestador: compilar, pruebas automáticas e interfaz, con el turno del candado. Detalle abajo. |
-| `ui.py` | Estilo común (paleta azul, cajas, indicadores), configuración, pausa y horario, lanzador. |
-| `pruebas.py` | 24 pruebas del propio harness, sin IA ni cuota (~40 s), cada una en una copia temporal. Correrlas después de cambiar cualquier script. |
+Desde 2026-12-10 el código está en carpetas por responsabilidad. El mapa está en `README.md` y el detalle en
+`docs/ARQUITECTURA.md`. Las secciones de abajo describen cada pieza por su nombre de archivo:
+- `harness/ejecutores/ejecutor.py` y `harness/ejecutores/adaptadores.py`;
+- `harness/legado/dispatch.py`;
+- `harness/hooks/sesion.py`;
+- `harness/verificacion/verificar.py`.
+
+Todo se sigue corriendo con `flujo.cmd <comando>`.
 
 ### ejecutor.py: un turno
 

@@ -18,14 +18,15 @@ import subprocess
 import sys
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+from harness.comun import rutas
+
 REINICIAR = 75            # código de salida con el que la interfaz o «correr» piden ser relanzados
 ESTABLE_S = 1.5           # segundos sin cambios antes de validar
-NO_VIGILAR = {"pruebas.py"}
 
 
 def archivos(datos):
-    out = [p for p in glob.glob(os.path.join(HERE, "*.py")) if os.path.basename(p) not in NO_VIGILAR]
+    """Los .py del paquete harness/ (todas sus carpetas) y el config.json del proyecto."""
+    out = glob.glob(os.path.join(rutas.PAQUETE, "**", "*.py"), recursive=True)
     cfg = os.path.join(datos, "config.json")
     if os.path.exists(cfg):
         out.append(cfg)
@@ -88,7 +89,7 @@ def validar(datos, timeout=90):
             return False, f"{os.path.basename(p)}: {type(e).__name__}: {e}"
     env = dict(os.environ, FLUJO_DATOS=datos, PYTHONIOENCODING="utf-8")
     try:
-        r = subprocess.run([sys.executable, os.path.join(HERE, "app.py"), "--autoprueba"], cwd=HERE, env=env,
+        r = subprocess.run(rutas.comando("app", "--autoprueba"), cwd=rutas.RAIZ, env=rutas.entorno(env),
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, "la autoprueba no terminó a tiempo"

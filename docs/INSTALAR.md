@@ -41,7 +41,7 @@ escribe código de producción.
    - `estilo_ejecutores`: `caveman` por omisión (respuestas cortas de los ejecutores, menos tokens). Si la skill
      «caveman» no está instalada en la CLI de un ejecutor, pedir permiso al usuario para instalarla; mientras tanto, la
      instrucción resumida funciona igual. Para AGY, el ZIP la trae como plugin:
-     `agy plugin install <proyecto>\flujo\plugins\caveman` (comprobar con `agy plugin list`).
+     `agy plugin install <proyecto>\flujo\config\plugins\caveman` (comprobar con `agy plugin list`).
    - `horario`: `cierre_desde` (02:45), `todo_detenido` (03:00), `red_seguridad_hasta` (06:00).
    - Repetir `flujo.cmd tablero revisar` hasta que diga «Todo listo».
 4. **Comprobar el harness:** `& '<proyecto>\flujo\flujo.cmd' pruebas`. Deben salir todas en verde; no usan IA.

@@ -12,7 +12,9 @@ import re
 import sys
 import time
 
-ESTADO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "estado")
+# Datos del proyecto: FLUJO_DATOS o, en una copia portátil, la carpeta del harness (dos niveles arriba).
+_RAIZ = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+ESTADO = os.path.join(os.environ.get("FLUJO_DATOS") or _RAIZ, "estado")
 SONDEO = int(os.environ.get("AVISAR_FIN_SONDEO", "20"))
 LIMITE = 6 * 3600 - 60
 

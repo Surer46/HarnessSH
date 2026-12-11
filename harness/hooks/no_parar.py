@@ -15,7 +15,9 @@ import os
 import sys
 import time
 
-DATOS = os.path.dirname(os.path.abspath(__file__))
+# Datos del proyecto: FLUJO_DATOS o, en una copia portátil, la carpeta del harness (dos niveles arriba).
+_RAIZ = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+DATOS = os.environ.get("FLUJO_DATOS") or _RAIZ
 ESTADO = os.path.join(DATOS, "estado")
 
 

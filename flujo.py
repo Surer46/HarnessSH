@@ -11,8 +11,11 @@ r"""Punto de entrada único del harness. Lo llama el flujo.cmd del proyecto.
   flujo.cmd verificar [...]          una batería de verificación
   flujo.cmd pruebas [...]            pruebas del propio harness
   flujo.cmd hook <Nombre>            estado en vivo de una sesión de Claude Code (lo llaman sus hooks; ver sesion.py)
+  flujo.cmd aviso-fin | no-parar     hooks del orquestador del flujo anterior (sin supervisor)
   flujo.cmd empaquetar [--salida <carpeta>] [--sin-pruebas]
                                      arma el ZIP portátil (flujo-<versión>.zip) para extraer en otro proyecto
+
+Mapa del código: README.md y docs/ARQUITECTURA.md.
 """
 import os
 import runpy
@@ -21,38 +24,49 @@ import sys
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPTS = {"tablero": "dispatch.py", "dispatch": "dispatch.py", "ejecutor": "ejecutor.py",
-           "verificar": "verificar.py", "pruebas": "pruebas.py", "hook": "sesion.py", "app": "app.py"}
+sys.path.insert(0, HERE)  # el paquete harness/ vive junto a este archivo
+
+from harness.comun import rutas  # noqa: E402
+
+# comando -> parte del harness (rutas.MODULOS); se corre como módulo en este mismo proceso
+SCRIPTS = {"tablero": "tablero", "dispatch": "tablero", "ejecutor": "ejecutor", "verificar": "verificar",
+           "hook": "sesion", "app": "app", "aviso-fin": "aviso-fin", "no-parar": "no-parar"}
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
               "ejecutor-agregar", "ejecutor-quitar", "cli-agregar")
-# Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan).
-CONTENIDO = ("flujo.py", "ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "pruebas.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py",
-             "supervisor.py", "app.py", "recarga.py", "auditoria.py", "limite_lecturas.py",
-             "INSTALAR.md", "flujo-autonomo.md",
-             # Hooks del orquestador (aviso de fin y ciclo sin pausas) y reglas de comandos para el ejecutor Claude.
-             "avisar_fin.py", "no_parar.py", "reglas_claude.md",
-             # Skill «caveman» como plugin de AGY (agy plugin install <flujo>\plugins\caveman).
-             "plugins/caveman/plugin.json", "plugins/caveman/skills/caveman/SKILL.md")
+# Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan): el punto de entrada y las
+# carpetas del código, la documentación, la configuración para las CLIs y las pruebas. Nunca datos de un proyecto.
+CARPETAS_ZIP = ("harness", "docs", "config", "pruebas")
+ARCHIVOS_ZIP = ("flujo.py", "README.md")
+
+
+def contenido_zip():
+    out = list(ARCHIVOS_ZIP)
+    for carpeta in CARPETAS_ZIP:
+        for raiz, dirs, archivos in os.walk(os.path.join(HERE, carpeta)):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            out += sorted(os.path.relpath(os.path.join(raiz, f), HERE).replace(os.sep, "/") for f in archivos
+                          if not f.endswith(".pyc"))
+    return out
 
 
 def empaquetar(args):
-    sys.path.insert(0, HERE)
-    import ui
+    from harness.comun import ui
     salida = os.path.join(HERE, "dist")
     if "--salida" in args:
         salida = os.path.abspath(args[args.index("--salida") + 1])
     if "--sin-pruebas" not in args:
         print("Corriendo las pruebas antes de empaquetar...", flush=True)
-        r = subprocess.run([sys.executable, os.path.join(HERE, "pruebas.py")])
+        r = subprocess.run([sys.executable, os.path.join(HERE, "pruebas", "pruebas.py")])
         if r.returncode != 0:
             sys.exit("Hay pruebas en rojo: no se arma el ZIP.")
-    faltan = [f for f in CONTENIDO if not os.path.exists(os.path.join(HERE, f))]
+    contenido = contenido_zip()
+    faltan = [f for f in contenido if not os.path.exists(os.path.join(HERE, f))]
     if faltan:
         sys.exit(f"Faltan archivos para el ZIP: {', '.join(faltan)}")
     os.makedirs(salida, exist_ok=True)
     zip_path = os.path.join(salida, f"flujo-{ui.VERSION}.zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in CONTENIDO:
+        for f in contenido:
             z.write(os.path.join(HERE, f), f"flujo/{f}")
         z.writestr("flujo/flujo.cmd", ui.LANZADOR_PORTATIL.replace("\n", "\r\n"))
         z.writestr("flujo/.portatil", f"flujo {ui.VERSION}\n")
@@ -93,8 +107,7 @@ def preparar_demo(d=None):
     with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     os.environ["FLUJO_DATOS"] = d
-    sys.path.insert(0, HERE)
-    import db
+    from harness.nucleo import db
     base = db.abrir(d)
     for titulo, desc, arch in [
         ("Redondeo del total", "FALSO: segundos 16", ["src/caja.py"]),
@@ -112,13 +125,13 @@ def preparar_demo(d=None):
 REINICIAR = 75  # lo mismo que recarga.REINICIAR (aquí sin importarlo: flujo.py no se recarga a sí mismo)
 
 
-def con_recarga(script, args):
+def con_recarga(parte, args):
     """Corre la interfaz o «correr» en otro proceso y lo vuelve a lanzar cuando sale pidiendo reinicio porque cambió
     el código del harness (recarga.py). Los ejecutores no se enteran: son otros procesos y el supervisor nuevo los
     retoma. flujo.py mismo no se recarga: sus cambios rigen la próxima vez que se abra el harness."""
     while True:
         try:
-            r = subprocess.run([sys.executable, os.path.join(HERE, script)] + args)
+            r = subprocess.run(rutas.comando(parte, *args), env=rutas.entorno())
         except KeyboardInterrupt:
             return 130
         if r.returncode != REINICIAR:
@@ -147,19 +160,22 @@ def main():
     if not args:
         nombre, args = "app", ["app"]
     if nombre == "app":
-        sys.exit(con_recarga("app.py", args[1:]))
+        sys.exit(con_recarga("app", args[1:]))
     if nombre == "correr":
-        sys.exit(con_recarga("supervisor.py", args))
+        sys.exit(con_recarga("supervisor", args))
     if nombre in SUPERVISOR:
-        sys.path.insert(0, HERE)
-        import supervisor
+        from harness.nucleo import supervisor
         sys.exit(supervisor.main(args))
+    if nombre == "pruebas":
+        sys.argv = [os.path.join(HERE, "pruebas", "pruebas.py")] + args[1:]
+        runpy.run_path(sys.argv[0], run_name="__main__")
+        return
     if nombre not in SCRIPTS:
-        sys.exit(f"«{nombre}» no es un comando del harness. Usa: {', '.join(sorted(set(SCRIPTS)))} o empaquetar.")
-    script = os.path.join(HERE, SCRIPTS[nombre])
-    sys.argv = [script] + args[1:]
-    sys.path.insert(0, HERE)
-    runpy.run_path(script, run_name="__main__")
+        sys.exit(f"«{nombre}» no es un comando del harness. Usa: {', '.join(sorted(set(SCRIPTS)))}, "
+                 f"{', '.join(SUPERVISOR)}, pruebas, demo o empaquetar.")
+    modulo = rutas.MODULOS[SCRIPTS[nombre]]
+    sys.argv = [modulo] + args[1:]
+    runpy.run_module(modulo, run_name="__main__", alter_sys=True)
 
 
 if __name__ == "__main__":
