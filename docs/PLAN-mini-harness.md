@@ -18,21 +18,24 @@ git. Sin GitHub (o sin remoto), el satélite no funciona.
    `"rol": "satelite"` en `config.json`. Usa las mismas piezas (supervisor, mecánico, verificación, auditoría,
    publicación) con menos funciones a la vista. Una mejora sirve para los dos.
 2. **GitHub es el único canal.** No hay conexión directa entre máquinas. Todo es git: ramas y archivos.
-3. **Un escritor por archivo.** Cada archivo de coordinación lo escribe una sola máquina, así no hay conflictos de
-   merge entre ellas.
+3. **Una rama de coordinación por máquina.** Cada máquina sube solo la suya y lee las de las demás. Así no hay carreras
+   por subir a la misma rama (con varias personas a la vez, una rama compartida rechaza la segunda subida) ni
+   conflictos de merge.
 4. **El principal decide.** Lo que llega de un satélite es un dato, no una orden. Se verifica de nuevo en el principal y
    solo se integra con el veredicto del orquestador. Un satélite nunca integra en `main` por su cuenta.
 
 ## Cómo viaja la información
 
-**Rama `flujo/coordinacion`.** No se mezcla con el código: el historial de `main` queda limpio. Lleva solo archivos de
-datos:
+**Ramas `flujo/coord/<máquina>`, una por máquina.** No se mezclan con el código, así el historial de `main` queda
+limpio. Llevan solo archivos de datos:
 
 ```
-tareas/T014.md                  la tarea, escrita por el principal (mismo formato que entrada/)
-estado/T014@ana.json            lo escribe el satélite «ana»: tomada, en curso, terminada (con hora)
-resultados/T014@ana.json        resultado: estado, consumo, entrega, verificación, rama, commit
-satelites/ana.json              presentación del satélite: nombre, CLIs, versión del harness
+flujo/coord/principal   principal.json         quién es el principal (uno solo por repositorio)
+                        tareas/T014.md         la tarea asignada a un satélite con nombre
+flujo/coord/ana         satelite.json          nombre, CLIs, versión del harness
+                        estado/T014.json       tomada, en curso, terminada
+                        resultados/T014.json   estado, consumo, entrega, verificación, rama, commit
+                        propio/S-ana-003.json  trabajo propio: anunciado al empezar, con sus archivos
 ```
 
 **Ramas de trabajo:** `tarea/T014@ana`. Llevan el código y, en un commit aparte, los registros (prompt y auditoría),
@@ -55,11 +58,26 @@ tokens.
 5. **El orquestador da su veredicto** como siempre. Si acepta, la publicación del principal la integra en `main`, y el
    satélite se entera solo de que su base avanzó.
 
-**Si el satélite no responde:** cada tarea tomada tiene un plazo (el tiempo máximo × 2). Si vence sin resultado, el
-principal la puede reasignar con la emergencia que ya existe.
+**Si el satélite no responde:** cada tarea tomada tiene un plazo (el tiempo máximo × 2), medido con la hora en que el
+principal vio el cambio, no con el reloj del satélite. Si vence sin resultado, el principal la puede reasignar con la
+emergencia que ya existe.
 
 **Trabajo propio del satélite** (sin asignar): el satélite sube su rama con registros y un resultado con id propio
 (`S-ana-003`). El principal lo muestra al orquestador como «trabajo externo por revisar», con el mismo trato.
+
+## Varias personas a la vez
+
+| Riesgo | Cómo se evita |
+|---|---|
+| Dos máquinas suben a la misma rama de coordinación y GitHub rechaza la segunda | Una rama por máquina: nadie sube a la rama de otro |
+| Dos satélites toman la misma tarea | Solo el principal asigna, y siempre a un satélite con nombre; «cualquiera» lo resuelve el principal. Si algún día los satélites toman tareas solos: candado atómico con la referencia `refs/flujo/reclamos/<tarea>`, que solo se puede crear una vez |
+| Dos máquinas tocan los mismos archivos | El principal aplica su regla de archivos declarados a todas las máquinas. El trabajo propio se anuncia al empezar (`propio/`) y el principal no asigna nada que lo pise. Si igual chocan, la integración lo detecta y va a «Para ti», sin forzar |
+| Dos «principales» con los mismos números de tarea | Uno solo por repositorio, registrado en `principal.json`. Un segundo queda rechazado y solo puede unirse como satélite |
+| Alguien sube a `main` a mano mientras el principal publica | La publicación reintenta hasta 3 veces con espera (trae, integra, sube) y nunca fuerza; si sigue chocando, va a «Para ti» |
+| Relojes distintos entre máquinas | Los plazos se miden con la hora en que el principal vio el cambio |
+| Versiones distintas del harness | Cada archivo de coordinación lleva la versión de su esquema; uno incompatible se avisa y no se procesa |
+
+Las pruebas de S1 a S3 incluyen dos y tres satélites subiendo al mismo tiempo contra el mismo remoto local.
 
 ## Qué ve cada uno
 
@@ -95,7 +113,7 @@ orquestador ni cola global.
 
 | Fase | Qué | Cómo se prueba (sin red ni cuota) |
 |---|---|---|
-| S1 | Canal de coordinación: esquema, sincronizador con `ls-remote`/`fetch`, un escritor por archivo | Dos clones locales y un remoto «bare» en una carpeta temporal |
+| S1 | Canal de coordinación: una rama por máquina, esquema con versión, sincronizador con `ls-remote`/`fetch`, principal único | Tres clones locales subiendo a la vez a un remoto «bare» en una carpeta temporal |
 | S2 | Rol satélite: toma tareas asignadas, las corre con su pipeline (IA falsa + mecánico), sube rama y resultado | Ídem, con la CLI falsa |
 | S3 | Principal: satélites como ejecutores remotos, detección de resultados, verificación cruzada, «por revisar», plazos | Ídem |
 | S4 | Trabajo propio del satélite y sección de satélites en `pendientes` | Ídem |
