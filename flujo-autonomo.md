@@ -209,9 +209,16 @@ Los comandos son los del propio proyecto. Por ejemplo, solo como referencia: `ca
    `Prompts/prompts-<fecha>-<bloque>-respuesta.md`. Gemini la recibe en su misma conversación (`--conv`) y Claude
    Terminal por mensaje.
 4. **Implementar.** El ejecutor deja la entrega en `entregas/entrega-<fecha>-<bloque>.md`.
-5. **Auditar.** El orquestador verifica con `flujo.cmd verificar` (una batería a la vez; ver «Pruebas y verificación»). Escribe
-   `Auditorias/auditoria-<fecha>-<bloque>.md` con ejecutor, modelo, esfuerzo y tokens (`flujo.cmd tablero fila
-   gemini-<bloque>`). Después hace el commit o la fusión en `main`, actualiza `docs/ORQUESTADOR.md` y, si el bloque era
+5. **Auditar.** Con el supervisor (desde 2026-12-10) la auditoría ya existe: el harness la escribe sola en
+   `Auditorias/auditoria-<fecha>-<tarea>.md` al cerrar la tarea. **El orquestador no crea otra auditoría ni la reescribe:**
+   lee esa, revisa el diff y deja su veredicto en ella con
+   `flujo.cmd veredicto <tarea> acepta|corrige|descarta "motivo"`, que lo escribe en su última sección (y acumula los
+   veredictos si hubo correcciones). `corrige` devuelve la tarea a la cola con el motivo como traspaso. Si aparece una
+   segunda auditoría de la misma tarea, el harness lo avisa en «Para ti».
+   Sin supervisor (flujo anterior): el orquestador verifica con `flujo.cmd verificar` (una batería a la vez; ver «Pruebas
+   y verificación») y escribe `Auditorias/auditoria-<fecha>-<bloque>.md` con ejecutor, modelo, esfuerzo y tokens
+   (`flujo.cmd tablero fila gemini-<bloque>`).
+   Después hace el commit o la fusión en `main`, actualiza `docs/ORQUESTADOR.md` y, si el bloque era
    de Gemini y no espera corrección, borra su conversación con `flujo.cmd ejecutor --cli gemini --limpiar <bloque>`.
 6. **Corrección.** Si algo no pasa, se escribe un bloque corto (`<bloque>b`) y se vuelve al paso 2.
 7. **Siguiente.** Al aceptar, el orquestador redacta el siguiente bloque para ese ejecutor. Una ronda es un B (Claude

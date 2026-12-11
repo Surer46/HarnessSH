@@ -740,6 +740,10 @@ class Supervisor:
                 self._ev("error", f"{t['id']}: no se pudo escribir la auditoría ({type(e).__name__}: {e})", t["id"])
                 continue
             self._ev("auditoria", f"{t['id']}: auditoría en {os.path.relpath(path, self.repo)}", t["id"])
+            dup = auditoria.duplicadas(self.repo, t["id"])
+            if len(dup) > 1:
+                self._ev("bloqueo", f"{t['id']}: hay {len(dup)} auditorías; debe haber una sola (se edita la que creó "
+                                    f"el harness): " + ", ".join(os.path.basename(x) for x in dup), t["id"])
 
     def _tareas_de_ejecutores_sin_cuota(self):
         """Una tarea pendiente asignada a un ejecutor sin cuota no espera: pasa a otro (misma regla de emergencia)."""
@@ -879,6 +883,11 @@ def main(argv=None):
     g.add_argument("--ya", action="store_true", help=argparse.SUPPRESS)  # aceptado; ya es el comportamiento
     au = sub.add_parser("auditoria", help="escribe (o reescribe) la auditoría de una tarea y muestra dónde quedó")
     au.add_argument("tarea")
+    v = sub.add_parser("veredicto", help="el veredicto del orquestador, escrito en la auditoría que ya existe")
+    v.add_argument("tarea")
+    v.add_argument("decision", choices=list(auditoria.DECISIONES),
+                   help="acepta (queda aceptada) · corrige (vuelve a la cola con el motivo como traspaso) · descarta")
+    v.add_argument("motivo")
     c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
     c.add_argument("ejecutor")
     sub.add_parser("cola", help="lista las tareas")
@@ -921,6 +930,27 @@ def main(argv=None):
             sup_cfg = cfg.get("supervisor") or {}
             print(auditoria.escribir(base, t, os.path.abspath(cfg.get("repo") or "."),
                                      sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"))
+        elif a.cmd == "veredicto":
+            t = base.tarea(a.tarea)
+            if not t:
+                raise ValueError(f"no existe la tarea {a.tarea}")
+            if t["estado"] not in ("por_revisar", "bloqueada", "fallida", "aceptada"):
+                raise ValueError(f"{a.tarea} está {t['estado'].replace('_', ' ')}: el veredicto va cuando se cierra")
+            repo = os.path.abspath(cfg.get("repo") or ".")
+            sup_cfg = cfg.get("supervisor") or {}
+            path = auditoria.ruta(repo, a.tarea)
+            if not os.path.exists(path):
+                path = auditoria.escribir(base, t, repo, sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main")
+            auditoria.poner_veredicto(path, a.decision, a.motivo)
+            cambio = {"acepta": {"estado": "aceptada"}, "descarta": {"estado": "cancelada"},
+                      "corrige": {"estado": "pendiente", "nota": f"corrección pedida por el orquestador: {a.motivo}",
+                                  "max_intentos": (t.get("intentos") or 0) + 1}}[a.decision]
+            base.actualizar(a.tarea, **cambio)
+            t = base.tarea(a.tarea)  # la auditoría refleja el estado nuevo; la sección del veredicto se conserva
+            path = auditoria.escribir(base, t, repo, sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main")
+            base.poner_meta(f"auditada:{a.tarea}", repr(t["actualizada"]))
+            base.evento("veredicto", f"{a.tarea}: {auditoria.DECISIONES[a.decision].lower()} · {a.motivo}", a.tarea)
+            print(f"{a.tarea}: {auditoria.DECISIONES[a.decision].lower()} · {os.path.relpath(path, repo)}")
         elif a.cmd == "reactivar":
             n = resolver_ejecutor(cfg, a.ejecutor)
             base.poner_sin_cuota(n, 0)
@@ -928,7 +958,7 @@ def main(argv=None):
             print(f"{n} vuelve a recibir tareas")
     except ValueError as e:
         sys.exit(str(e))
-    if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria"):
+    if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto"):
         return 0
     elif a.cmd == "cola":
         for x in base.tareas():

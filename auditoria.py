@@ -5,7 +5,9 @@ Auditorias/auditoria-<fecha>-<tarea>.md con lo que ya sabe la base y git:
   estado y motivo, rama y commit, intentos (quién, modelo, resultado, duración, consumo o «no reportado»,
   verificación), cambios (git diff --stat contra la rama base), permisos negados, la entrega del ejecutor
   (DECISIÓN, DUDA, PENDIENTE) y los prompts enviados.
-El orquestador solo escribe su veredicto en la última sección; al regenerarse, ese texto se conserva.
+El orquestador no crea otra auditoría ni reescribe esta: su veredicto va en la última sección con
+«flujo.cmd veredicto <tarea> acepta|corrige|descarta "motivo"», que la edita en su lugar (y acumula los veredictos
+si hubo correcciones). Al regenerarse la auditoría, esa sección se conserva.
 """
 import datetime
 import glob
@@ -65,7 +67,8 @@ def armar(db, tarea, repo, rama_base="main"):
     estado = tarea["estado"]
     titulo_estado = {"por_revisar": "por revisar (pruebas en verde)", "aceptada": "aceptada",
                      "bloqueada": "no aceptada: bloqueada, pasa a «Para ti»",
-                     "fallida": "no aceptada: fallida"}.get(estado, estado)
+                     "fallida": "no aceptada: fallida", "cancelada": "descartada por el orquestador",
+                     "pendiente": "de vuelta en la cola para una corrección"}.get(estado, estado)
     rama = tarea.get("rama") or f"tarea/{tid}"
     commit = _git(repo, "log", "-1", "--format=%h %s", rama)
     lineas = [f"# Auditoría {tid}: {tarea['titulo']}", "",
@@ -133,6 +136,28 @@ def armar(db, tarea, repo, rama_base="main"):
         lineas.append(f"- Intento {i['n']}: prompt `{prompt.replace(os.sep, '/')}` · registro "
                       f"`{os.path.basename(i['log']) if i.get('log') else '—'}`")
     return "\n".join(lineas) + "\n"
+
+
+def duplicadas(repo, tarea):
+    """Más de una auditoría para la misma tarea (alguien creó otra en vez de editar la existente)."""
+    return sorted(glob.glob(os.path.join(repo, "Auditorias", f"auditoria-*-{tarea}.md")))
+
+
+DECISIONES = {"acepta": "Aceptada", "corrige": "Pide corrección", "descarta": "Descartada"}
+
+
+def poner_veredicto(path, decision, texto, quien="orquestador"):
+    """Agrega el veredicto a la sección final de la auditoría existente (sin crear otro archivo)."""
+    with open(path, encoding="utf-8") as f:
+        actual = f.read()
+    i = actual.find(VEREDICTO)
+    cuerpo = actual[:i].rstrip() if i >= 0 else actual.rstrip()
+    previo = (actual[i + len(VEREDICTO):].strip() if i >= 0 else "").replace(SIN_VEREDICTO, "").strip()
+    ahora = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    nuevo = f"- **{DECISIONES[decision]}** ({ahora}, {quien}): {texto.strip()}"
+    seccion = (previo + "\n" + nuevo).strip()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"{cuerpo}\n\n{VEREDICTO}\n\n{seccion}\n")
 
 
 def escribir(db, tarea, repo, rama_base="main"):

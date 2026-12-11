@@ -864,6 +864,20 @@ def prueba_supervisor_reparte_verifica_reintenta_y_termina():
                                                             "corrección o descarta, y por qué._", "Aceptada: bien."))
         cod, out = correr(base, "supervisor.py", "auditoria", "T001")
         assert cod == 0 and "Aceptada: bien." in open(ruta1, encoding="utf-8").read(), out
+        # El veredicto se escribe en la auditoría existente (no en otra), acumula y la regenera con el estado nuevo.
+        cod, out = correr(base, "supervisor.py", "veredicto", "T002", "corrige", "falta el caso vacío")
+        assert cod == 0 and "pide corrección" in out, out
+        cod, out = correr(base, "supervisor.py", "veredicto", "T003", "acepta", "cambio correcto")
+        assert cod == 0, out
+        assert sorted(os.listdir(os.path.join(repo, "Auditorias"))) == auds  # ningún archivo nuevo
+        a3 = leer_aud("T003")
+        assert "**Estado:** aceptada" in a3 and "**Aceptada**" in a3 and "cambio correcto" in a3, a3
+        a2 = leer_aud("T002")
+        assert "**Pide corrección**" in a2 and "de vuelta en la cola" in a2, a2
+        cx = sqlite3.connect(os.path.join(base, "flujo.db"))
+        e2, n2 = cx.execute("SELECT estado, nota FROM tareas WHERE id='T002'").fetchone()
+        cx.close()
+        assert e2 == "pendiente" and "falta el caso vacío" in n2, (e2, n2)
     finally:
         subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
         shutil.rmtree(base, ignore_errors=True)
