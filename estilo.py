@@ -72,6 +72,7 @@ def recortar(s, n):
 
 
 DEGRADADO = ["#1D4ED8", "#2563EB", "#3B82F6", "#38BDF8", "#5EEAD4", "#A5B4FC", "#C4B5FD"]
+FONDO_INTERFAZ = "#0B1220"  # el fondo de la interfaz (app.py, $fondo)
 BASE_BRILLO, CLARO_BRILLO = (59, 91, 154), (224, 242, 254)
 
 
@@ -180,13 +181,15 @@ def negado(que, motivo):
 
 # ----------------------------------------------------------------------------------------------- segundo plano
 
-def separador(titulo, ancho):
-    """«── En segundo plano · 2 activos ─────»: título en texto normal, línea que se desvanece."""
+def separador(titulo, ancho, acento=None):
+    """«── En segundo plano · 2 activos ─────»: título en texto normal, línea que se desvanece. Con `acento` (un color
+    de la paleta, p. ej. «aviso» para «Para ti») el título y la línea van en ese color."""
     izq = "── "
     der = " " + "─" * max(0, ancho - len(izq) - len(titulo) - 1)
-    linea = "".join(fg(mezcla(hex_rgb(DEGRADADO[1]), tono("borde"), i / max(1, len(der))), ch)
-                    for i, ch in enumerate(der))
-    return pinta("borde", izq) + pinta("texto", titulo) + linea + R
+    ini, fin = (hex_rgb(DEGRADADO[1]), tono("borde")) if not acento else \
+        (tono(acento), mezcla(tono(acento), (11, 18, 32), 0.75))
+    linea = "".join(fg(mezcla(ini, fin, i / max(1, len(der))), ch) for i, ch in enumerate(der))
+    return fg(fin if acento else tono("borde"), izq) + pinta(acento or "texto", titulo) + linea + R
 
 
 def trabajo_fondo(tipo, nombre, ultimo_renglon, t, inicio, fin=None, ultimo=False):
@@ -273,7 +276,9 @@ def banner(palabra, columnas=80, banda=None, cfg=None):
     if not px[0]:
         return []
     ancho = len(px[0])
-    sombra = mezcla(hex_rgb(paleta[0]), (2, 6, 23), 0.72)
+    # Sombra apenas más oscura que el fondo azul de la interfaz y teñida con el banner: da relieve sin dejar huecos
+    # negros dentro de las letras (antes se mezclaba con casi negro).
+    sombra = mezcla(hex_rgb(FONDO_INTERFAZ), hex_rgb(paleta[0]), 0.22)
 
     def color_px(x, y):
         if px[y][x]:
@@ -293,7 +298,7 @@ def banner(palabra, columnas=80, banda=None, cfg=None):
         for x in range(ancho):
             a, b = color_px(x, fila * 2), color_px(x, fila * 2 + 1)
             if a and b:
-                out.append(fg(a) + bg(b) + "▀\033[49m")
+                out.append(fg(a) + bg(b) + "▀" + R)  # R y no «49m»: el fondo «por defecto» se pinta negro en Textual
             elif a:
                 out.append(fg(a) + "▀")
             elif b:

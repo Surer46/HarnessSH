@@ -868,9 +868,18 @@ async def main():
     app = FlujoApp(banner_animado=False)
     async with app.run_test(size=(140, 44)) as pilot:
         t0 = time.time()
+        regiones = set()
         while not app.sup.terminado and time.time() - t0 < 150:
             await pilot.pause(0.3)
+            regiones.add(tuple(app.query_one(i).region for i in ("#ejecutores", "#resumen", "#parati", "#eventos")))
+        assert len(regiones) == 1, regiones  # nada se movió mientras trabajaban
         assert app.sup.terminado, "el supervisor no terminó"
+        # Diseño fijo: las secciones del tablero no cambian de lugar ni de tamaño al actualizarse.
+        ids = ("#banner", "#ejecutores", "#resumen", "#parati", "#eventos")
+        antes = [app.query_one(i).region for i in ids]
+        await pilot.pause(1.0)
+        assert [app.query_one(i).region for i in ids] == antes
+        assert app.query_one("#resumen").region.height == app.query_one("#parati").region.height
         await pilot.press("2"); await pilot.pause(0.3)
         assert app.query_one(TabbedContent).active == "p-ej0"
         texto = "\n".join(app.seguidores[0].pant.renglones)

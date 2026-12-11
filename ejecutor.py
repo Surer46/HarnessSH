@@ -414,7 +414,12 @@ def adaptador_de_log(path):
 
 # ----------------------------------------------------------------------------------------------- utilidades
 
+ANCHO = None  # la interfaz lo fija al ancho de la pestaña del ejecutor mientras dibuja su historial
+
+
 def cols():
+    if ANCHO:
+        return ANCHO
     return max(40, shutil.get_terminal_size((100, 40)).columns - 1)
 
 
@@ -559,8 +564,8 @@ class Screen:
 
     def tool(self, label, sym, col, desc):
         self.flush_text()
-        self.set("comando" if col == "cielo" else "pensando", f"{label} {desc}")
         item = desc if label in ("Comando", "Estado", "Entrada") else short_path(desc)
+        self.set("comando" if col == "cielo" else "pensando", f"{label} {item}")
         self.open_box(CATEGORIA.get(label, label), sym, col, label)
         if item == self.box["last"] and self.box["at"] == self.nlines and self.box["label"] == label:
             self.box["n"] += 1

@@ -23,6 +23,7 @@ import time
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Footer, Input, Label, OptionList, Static, TabbedContent, TabPane
@@ -68,7 +69,11 @@ class PantallaLista(ejecutor.Screen):
 
 
 class Seguidor:
-    """Sigue el registro jsonl de los turnos de un ejecutor y lo pasa por ejecutor.procesar()."""
+    """Sigue el registro jsonl de los turnos de un ejecutor y lo pasa por ejecutor.procesar().
+
+    El historial se dibuja para el ancho de su pestaña. Por eso se guardan los eventos de los últimos turnos: si la
+    ventana cambia de tamaño, se vuelve a dibujar todo desde ellos (separadores, diffs y texto quedan en su lugar)."""
+    TURNOS = 6  # turnos que se pueden volver a dibujar
 
     def __init__(self, slot):
         self.slot = slot
@@ -80,7 +85,61 @@ class Seguidor:
         self.acc = ejecutor.nuevo_acc()
         self.repo = ""
         self.inicio = 0.0
+        self.ancho = None
+        self.turnos = []   # [{"titulo": str, "repo": str, "eventos": [...]}]
 
+    # --------------------------------------------------------------------------------------- dibujar
+    def _dibujar(self, pant, acc, turno, eventos):
+        """Pasa eventos por la pantalla con el ancho de la pestaña (y la ruta del repo de ese turno)."""
+        antes = (ejecutor.REPO_PREFIX, ejecutor.ANCHO)
+        ejecutor.REPO_PREFIX, ejecutor.ANCHO = turno["repo"], self.ancho
+        try:
+            for ev in eventos:
+                if ev.get("event") == "ejecutor_inicio":
+                    turno["repo"] = ejecutor.REPO_PREFIX = ev.get("repo", "")
+                    continue
+                try:
+                    ejecutor.procesar(self.ad, ev, pant, acc)
+                except Exception as e:  # un evento raro no tumba la interfaz
+                    pant.line(estilo.pinta("aviso", f"  ⚠ evento no reconocido ({type(e).__name__})"))
+            if acc.get("status") not in (None, "SIN_RESULTADO") and not acc.get("_cerrado"):
+                acc["_cerrado"] = True
+                pant.flush_text()
+                pant.close_box()
+                ok = acc["status"] == "SUCCESS"
+                u = acc.get("usage") or {}
+                tokens = f"{u.get('total_tokens', 0):,} tokens".replace(",", " ") if u else "consumo no reportado"
+                pant.line(f"  {estilo.pinta('ok' if ok else 'error', '✔' if ok else '✖')}   "
+                          f"{estilo.pinta('texto', acc['status'])}  "
+                          f"{estilo.pinta('tenue', tokens + ' · ' + str(acc['tools']) + ' acciones')}")
+                pant.line()
+        finally:
+            ejecutor.REPO_PREFIX, ejecutor.ANCHO = antes
+
+    def _cabecera(self, pant, turno):
+        pant.flush_text()
+        pant.close_box()
+        pant.line()
+        pant.line("  " + estilo.separador(turno["titulo"], max(20, min(100, (self.ancho or ejecutor.cols()) - 4))))
+        pant.line()
+
+    def poner_ancho(self, ancho):
+        """La pestaña cambió de tamaño: se vuelve a dibujar el historial completo con el ancho nuevo."""
+        ancho = max(30, ancho)
+        if ancho == self.ancho:
+            return
+        self.ancho = ancho
+        if not self.turnos:
+            return
+        nueva = PantallaLista()
+        for turno in self.turnos:  # cuentas de usar y tirar: el estado real del turno (self.acc) no se toca
+            self._cabecera(nueva, turno)
+            self._dibujar(nueva, ejecutor.nuevo_acc(), turno, turno["eventos"])
+        nueva.kind, nueva.text, nueva.since = self.pant.kind, self.pant.text, self.pant.since
+        nueva.version = self.pant.version + 1
+        self.pant = nueva
+
+    # --------------------------------------------------------------------------------------- leer
     def leer(self):
         s = self.slot
         if s.log and s.log != self.log and os.path.exists(s.log):
@@ -93,35 +152,15 @@ class Seguidor:
         datos = self.resto + datos
         lineas = datos.split("\n")
         self.resto = lineas.pop()
-        anterior = ejecutor.REPO_PREFIX
-        ejecutor.REPO_PREFIX = self.repo
-        try:
-            for ln in lineas:
-                try:
-                    ev = json.loads(ln)
-                except ValueError:
-                    continue
-                if ev.get("event") == "ejecutor_inicio":
-                    self.repo = ev.get("repo", "")
-                    ejecutor.REPO_PREFIX = self.repo
-                    continue
-                try:
-                    ejecutor.procesar(self.ad, ev, self.pant, self.acc)
-                except Exception as e:  # un evento raro no tumba la interfaz
-                    self.pant.line(estilo.pinta("aviso", f"  ⚠ evento no reconocido ({type(e).__name__})"))
-            if self.acc.get("status") not in (None, "SIN_RESULTADO") and not self.acc.get("_cerrado"):
-                self.acc["_cerrado"] = True
-                self.pant.flush_text()
-                self.pant.close_box()
-                ok = self.acc["status"] == "SUCCESS"
-                u = self.acc.get("usage") or {}
-                tokens = f"{u.get('total_tokens', 0):,} tokens".replace(",", " ") if u else "consumo no reportado"
-                self.pant.line(f"  {estilo.pinta('ok' if ok else 'error', '✔' if ok else '✖')}   "
-                               f"{estilo.pinta('texto', self.acc['status'])}  "
-                               f"{estilo.pinta('tenue', tokens + ' · ' + str(self.acc['tools']) + ' acciones')}")
-                self.pant.line()
-        finally:
-            ejecutor.REPO_PREFIX = anterior
+        eventos = []
+        for ln in lineas:
+            try:
+                eventos.append(json.loads(ln))
+            except ValueError:
+                continue
+        turno = self.turnos[-1]
+        turno["eventos"] += eventos
+        self._dibujar(self.pant, self.acc, turno, eventos)
 
     def _nuevo_turno(self, s):
         if self.f:
@@ -130,16 +169,13 @@ class Seguidor:
         self.f = open(s.log, encoding="utf-8", errors="replace")
         self.resto = ""
         self.acc = ejecutor.nuevo_acc()
-        self.pant.flush_text()
-        self.pant.close_box()
         self.pant.set("pensando", "Pensando")
         self.inicio = s.inicio or time.time()
         t = s.tarea or {}
-        ancho = max(40, ejecutor.cols() - 6)
-        self.pant.line()
-        self.pant.line("  " + estilo.separador(f"{t.get('id', '?')} · {t.get('titulo', '')} · intento "
-                                               f"{t.get('intentos') or 1}", ancho))
-        self.pant.line()
+        turno = {"titulo": f"{t.get('id', '?')} · {t.get('titulo', '')} · intento {t.get('intentos') or 1}",
+                 "repo": "", "eventos": []}
+        self.turnos = (self.turnos + [turno])[-self.TURNOS:]
+        self._cabecera(self.pant, turno)
 
     def fondo_activo(self, t):
         """Trabajos de segundo plano para el panel: los que corren y los que terminaron hace poco."""
@@ -187,18 +223,23 @@ class PanelEjecutor(Vertical):
         self.query_one("#banner-ej", Static).update(ansi(texto))
 
     def refrescar(self):
+        flujo = self.query_one(Flujo)
+        ancho = flujo.content_region.width - 1  # menos la barra de desplazamiento
+        if ancho > 0:
+            self.seg.poner_ancho(ancho)
         if self.seg.pant.version != self.version:
             self.version = self.seg.pant.version
-            self.query_one(Flujo).poner(self.seg.pant.renglones)
+            flujo.poner(self.seg.pant.renglones)
 
     def animar(self, t):
         s = self.seg.slot
         tarea = s.tarea or {}
-        cab = (f"  {estilo.pinta('marca', '▌')} {estilo.pinta('texto', s.nombre)}  "
+        cab = (f"\033[1m{estilo.pinta('texto', s.nombre)}  "
                f"{estilo.pinta('marca_clara', tarea.get('id', ''))}  "
                f"{estilo.pinta('ia', s.modelo or 'modelo de config.json')}  "
                f"{estilo.pinta('tenue', s.fase + (' · ' + s.detalle if s.detalle else ''))}")
-        self.query_one("#cabecera", Static).update(ansi(cab))
+        cabecera = self.query_one("#cabecera", Static)
+        cabecera.update(ansi(estilo.recortar(cab, max(10, cabecera.content_region.width))))
         filas = []
         if s.fase == "trabajando" and self.seg.acc.get("status") not in (None, "SIN_RESULTADO"):
             filas.append(f"  {estilo.carga(t)}   {estilo.brillo('Turno terminado · el supervisor revisa el resultado', t)}")
@@ -215,24 +256,79 @@ class PanelEjecutor(Vertical):
             filas.append("  " + estilo.pinta("aviso", f"⊘   sin cuota hasta {hasta} · sus tareas pasan a otro ejecutor"))
         else:
             filas.append("  " + estilo.pinta("tenue", "○   libre · esperando una tarea de la cola"))
+        vivo = self.query_one("#vivo", Static)
+        ancho = max(20, vivo.content_region.width)
+        alto = max(3, vivo.content_region.height)  # altura fija (CSS): el historial de arriba no salta
         fondo = self.seg.fondo_activo(t) if s.fase in ("trabajando", "deteniendo") else []
-        if fondo:
-            activos = sum(1 for f in fondo if f["fin"] is None)
-            filas += ["", "  " + estilo.separador(f"En segundo plano · {activos} activo{'s' if activos != 1 else ''}",
-                                                   max(30, min(72, ejecutor.cols() - 8)))]
-            for i, f in enumerate(fondo):
-                filas += estilo.trabajo_fondo(f["tipo"], f["nombre"], f["ultimo"], t, f["inicio"], f["fin"],
-                                              ultimo=i == len(fondo) - 1)
-        self.query_one("#vivo", Static).update(ansi("\n".join(filas)))
+        activos = sum(1 for f in fondo if f["fin"] is None)
+        filas += ["", "\033[1m" + estilo.pinta("texto", "En segundo plano")
+                  + (estilo.pinta("tenue", f"  {activos} activo{'s' if activos != 1 else ''}") if fondo else "")]
+        if not fondo:
+            filas.append(estilo.pinta("tenue", "sin trabajos en segundo plano"))
+        arbol = []
+        for i, f in enumerate(fondo):
+            arbol += estilo.trabajo_fondo(f["tipo"], f["nombre"], f["ultimo"], t, f["inicio"], f["fin"],
+                                          ultimo=i == len(fondo) - 1)
+        cabe = alto - len(filas)
+        if len(arbol) > cabe:
+            arbol = arbol[:cabe - 1] + ["  " + estilo.pinta("tenue", f"   … y {len(fondo)} trabajos en total")]
+        filas += arbol
+        vivo.update(ansi("\n".join(estilo.recortar(x, ancho) for x in filas[:alto])))
 
 
-class PanelTablero(VerticalScroll):
+class Caja(Static):
+    """Sección del tablero con el mismo estilo que «En segundo plano»: un encabezado (título y línea que se
+    desvanece) y el contenido debajo, sin recuadro. Su tamaño lo fija el CSS, no el contenido: nada se mueve."""
+
+    def __init__(self, titulo, acento=None, **kw):
+        super().__init__(**kw)
+        self.titulo, self.acento = titulo, acento
+
+    @property
+    def ancho(self):
+        return max(10, self.content_region.width)
+
+    @property
+    def alto(self):
+        return max(1, self.content_region.height - 2)  # menos el título y el renglón en blanco
+
+    def poner(self, lineas, titulo=None):
+        """Título en negrita (y su cuenta en tenue) y el contenido debajo, dentro del panel."""
+        nombre, _, cuenta = (titulo or self.titulo).partition(" · ")
+        encabezado = f"\033[1m{estilo.pinta(self.acento or 'texto', nombre)}" + (
+            estilo.pinta("tenue", "  " + cuenta) if cuenta else "")
+        cuerpo = [estilo.recortar(x, self.ancho) for x in lineas[:self.alto]]
+        self.update(ansi("\n".join([encabezado, ""] + cuerpo)))
+
+
+class PanelTablero(Vertical):
+    """Diseño fijo: banner, ejecutores (dos renglones cada uno), cola y Para ti lado a lado (se llevan el espacio
+    que sobra) y una franja corta de eventos abajo."""
+
+    def __init__(self, n_ejecutores, **kw):
+        super().__init__(**kw)
+        self.n = n_ejecutores
+
     def compose(self):
         yield Static(id="banner", classes="banner")
-        yield Static(id="ejecutores")
-        yield Static(id="resumen")
-        yield Static(id="parati")
-        yield Static(id="eventos")
+        caja = Caja("Ejecutores", id="ejecutores", classes="caja")
+        caja.styles.height = 2 * self.n + 4  # título, renglón en blanco y el relleno de arriba y abajo
+        yield caja
+        with Horizontal(id="fila-media"):
+            yield Caja("Cola y consumo", id="resumen", classes="caja")
+            yield Caja("Para ti", acento="aviso", id="parati", classes="caja")
+        yield Caja("Eventos", id="eventos", classes="caja")
+
+    def on_resize(self, ev):
+        """Angosto: «Cola» y «Para ti» una debajo de la otra; ancho: lado a lado."""
+        fila = self.query_one("#fila-media")
+        apilar = ev.size.width < 90
+        fila.styles.layout = "vertical" if apilar else "horizontal"
+        for c in fila.children:
+            c.styles.width = "100%" if apilar else "1fr"
+            c.styles.height = "1fr" if apilar else "100%"
+        parati = self.query_one("#parati")
+        parati.styles.margin = (1, 0, 0, 0) if apilar else (0, 0, 0, 1)
 
 
 class NuevaTarea(ModalScreen):
@@ -329,26 +425,54 @@ class Confirmar(ModalScreen):
 class FlujoApp(App):
     TITLE = "flujo"
     CSS = """
-    Screen { background: #0B1220; }
+    /* Paneles: fondo apenas más claro que la pantalla y una barra de acento a la izquierda; sin recuadros. */
+    $fondo: #0B1220;
+    $panel: #111B2E;
+    $panel-foco: #16233B;
+    $acento: #3B82F6;
+    $apagado: #1E2A44;
+    Screen { background: $fondo; }
     TabbedContent { height: 1fr; }
-    Tabs { background: #0F1A2E; }
+    Tabs { background: $fondo; }
     Tab { color: #64748B; }
     Tab.-active { color: #E2E8F0; text-style: bold; }
-    Underline > .underline--bar { color: #3B82F6; background: #1E293B; }
-    #barra { height: 1; background: #0F1A2E; padding: 0 1; }
+    Underline > .underline--bar { color: $acento; background: $apagado; }
+    #barra { height: 1; background: $panel; padding: 0 1; }
+    Static { text-wrap: nowrap; text-overflow: ellipsis; }
     .banner, .banner-ejecutor { height: auto; padding: 1 0 0 0; }
-    .cabecera { height: 1; margin: 1 0 0 0; }
-    .flujo { height: 1fr; scrollbar-size-vertical: 1; scrollbar-color: #1E3A8A; }
-    .vivo { height: auto; max-height: 14; padding: 1 0 0 0; border-top: hkey #1E293B; }
-    #ejecutores, #resumen, #parati, #eventos { height: auto; padding: 1 0 0 0; }
-    DataTable { height: 1fr; background: #0B1220; }
-    NuevaTarea, Confirmar, Reasignar { align: center middle; }
-    #opciones { height: auto; max-height: 12; margin: 1 0 0 0; background: #0B1220; }
-    #dialogo { width: 90; height: auto; padding: 1 2; background: #0F1A2E; border: round #3B82F6; }
-    #dialogo Input { margin: 1 0 0 0; }
-    .titulo { text-style: bold; color: #93C5FD; }
+    .cabecera { height: 3; margin: 1 1 0 1; padding: 1 2; background: $panel; border-left: tall $acento; }
+    .flujo { height: 1fr; margin: 1 1 0 1; scrollbar-size-vertical: 1; scrollbar-color: $apagado;
+             scrollbar-background: $fondo; }
+    .vivo { height: 10; margin: 1 1 1 1; padding: 1 2; background: $panel; border-left: tall $apagado; }
+    PanelTablero { height: 1fr; padding: 0 1; }
+    .caja { background: $panel; border-left: tall $acento; padding: 1 2; }
+    #ejecutores { margin: 1 0 0 0; }
+    #fila-media { height: 1fr; min-height: 8; margin: 1 0 0 0; }
+    #fila-media > .caja { height: 100%; }
+    #resumen { width: 1fr; }
+    #parati { width: 1fr; margin: 0 0 0 1; border-left: tall #F59E0B; }
+    #eventos { height: 9; margin: 1 0 1 0; border-left: tall $apagado; }
+    DataTable { height: 1fr; margin: 1; background: $panel; }
+    NuevaTarea, Confirmar, Reasignar { align: center middle; background: #0B1220 70%; }
+    #dialogo { width: 90; max-width: 96%; height: auto; padding: 1 3; background: $panel; border: none;
+               border-left: tall $acento; }
+    .titulo { text-style: bold; color: #E2E8F0; margin: 0 0 1 0; }
+    #dialogo Label { color: #94A3B8; }
+    #dialogo .titulo { color: #E2E8F0; }
+    /* Campos de texto: un bloque de fondo con barra a la izquierda que se ilumina con el foco. */
+    #dialogo Input { margin: 1 0 0 0; height: 3; padding: 1 1; background: $fondo; color: #E2E8F0;
+                     border: none; border-left: tall $apagado; }
+    #dialogo Input:focus { background: $panel-foco; border-left: tall $acento; }
+    #dialogo Input > .input--placeholder { color: #475569; }
+    #opciones { height: auto; max-height: 12; margin: 1 0 0 0; padding: 0 1; background: $fondo; border: none;
+                border-left: tall $apagado; }
+    #opciones:focus { border-left: tall $acento; background: $panel-foco; }
+    #opciones > .option-list--option-highlighted { background: #1D4ED8; color: #FFFFFF; text-style: bold; }
     .botones { height: auto; margin: 1 0 0 0; align-horizontal: right; }
-    .botones Button { margin: 0 0 0 2; }
+    .botones Button { margin: 0 0 0 2; min-width: 14; height: 3; border: none; background: $apagado; color: #CBD5E1; }
+    .botones Button:focus { background: $panel-foco; text-style: bold; }
+    .botones Button.-primary { background: #1D4ED8; color: #FFFFFF; }
+    .botones Button.-error { background: #7F1D1D; color: #FEE2E2; }
     """
     BINDINGS = [
         Binding("a", "agregar", "Agregar tarea"),
@@ -389,7 +513,7 @@ class FlujoApp(App):
         yield Static(id="barra")
         with TabbedContent(id="pestanas"):
             with TabPane("1 Tablero", id="p-tablero"):
-                yield PanelTablero()
+                yield PanelTablero(len(self.seguidores))
             for i, seg in enumerate(self.seguidores):
                 with TabPane(f"{i + 2} {seg.slot.nombre}", id=f"p-ej{i}"):
                     yield PanelEjecutor(seg, id=f"ej{i}")
@@ -451,6 +575,12 @@ class FlujoApp(App):
 
     # ------------------------------------------------------------------------------------------- refresco
     def refrescar(self):
+        try:
+            self._refrescar()
+        except NoMatches:  # la pantalla se está desmontando (al salir): no hay nada que actualizar
+            pass
+
+    def _refrescar(self):
         for seg in self.seguidores:
             seg.leer()
         activo = self.query_one(TabbedContent).active
@@ -509,6 +639,12 @@ class FlujoApp(App):
                 pass
 
     def animar(self):
+        try:
+            self._animar()
+        except NoMatches:
+            pass
+
+    def _animar(self):
         t = time.time()
         self._barra(t)
         activo = self.query_one(TabbedContent).active
@@ -551,61 +687,105 @@ class FlujoApp(App):
             panel.query_one("#banner", Static).update(
                 ansi("\n".join("  " + x for x in filas) + ("\n\n  " + sub if len(filas) > 1 else "\n  " + sub)))
             self._cache["banner_ancho"] = ancho if t >= self.banner_hasta else None
-        filas = ["  " + estilo.pinta("texto", "Ejecutores"), ""]
+        cj = panel.query_one("#ejecutores", Caja)
+        w = cj.ancho
+        filas = []
         for seg in self.seguidores:
             s = seg.slot
-            nombre = estilo.pinta("texto", f"{s.nombre:<14}")
+            nombre = estilo.pinta("texto", f"{s.nombre[:14]:<15}")
+            tarea = estilo.pinta("marca_clara", f"{(s.tarea or {}).get('id', ''):<6}")
+            der = ""
             if s.fase == "trabajando":
-                accion = seg.pant.text
                 nf = len([f for f in seg.acc.get("fondo", {}).values() if f["fin"] is None])
-                extra = estilo.pinta("tenue", f"  +{nf} en segundo plano") if nf else ""
-                filas.append(f"  {estilo.carga(t)}   {nombre}{estilo.pinta('marca_clara', (s.tarea or {}).get('id', ''))}"
-                             f"   {estilo.brillo(accion[:60], t - seg.pant.since)}{extra}"
-                             f"{estilo.pinta('tenue', '  ' + estilo.duracion(t - s.inicio))}")
+                der = (f"+{nf} en fondo  " if nf else "") + estilo.duracion(t - s.inicio)
+                izq = f"{estilo.carga(t)}   {nombre}{tarea}  {estilo.brillo(seg.pant.text, t - seg.pant.since)}"
             elif s.fase == "verificando":
-                filas.append(f"  {estilo.arco(t)}   {nombre}{estilo.pinta('marca_clara', (s.tarea or {}).get('id', ''))}"
-                             f"   {estilo.brillo('verificando', t)}")
+                der = estilo.duracion(t - s.inicio)
+                izq = f"{estilo.arco(t)}   {nombre}{tarea}  {estilo.brillo('verificando con las pruebas', t)}"
             elif s.fase == "deteniendo":
-                filas.append(f"  {estilo.pinta('aviso', '◌')}   {nombre}{estilo.pulso('deteniendo', t)}")
+                izq = f"{estilo.pinta('aviso', '◌')}   {nombre}{tarea}  {estilo.pulso('deteniendo', t)}"
             elif self.sup.db.sin_cuota(s.nombre):
                 hasta = time.strftime("%H:%M", time.localtime(self.sup.db.sin_cuota(s.nombre)))
-                filas.append(f"  {estilo.pinta('aviso', '⊘')}   {nombre}"
-                             f"{estilo.pinta('aviso', f'sin cuota hasta {hasta}')}"
-                             f"{estilo.pinta('tenue', '  (flujo.cmd reactivar ' + s.nombre + ')')}")
+                izq = f"{estilo.pinta('aviso', '⊘')}   {nombre}{' ' * 6}  {estilo.pinta('aviso', 'sin cuota hasta ' + hasta)}"
             else:
-                filas.append(f"  {estilo.pinta('tenue', '○')}   {nombre}{estilo.pinta('tenue', 'libre')}")
-        panel.query_one("#ejecutores", Static).update(ansi("\n".join(filas)))
-        # Resumen de la cola y consumo (cambian poco: se arman con lo leído de la base).
+                izq = f"{estilo.pinta('tenue', '○')}   {nombre}{' ' * 6}  {estilo.pinta('tenue', 'libre')}"
+            filas.append(self._a_los_lados(izq, estilo.pinta("tenue", der), w))
+            if s.tarea:
+                sub = f"{s.tarea.get('titulo', '')} · intento {s.tarea.get('intentos') or 1}"
+                if s.worktree:
+                    sub += f" · {os.path.basename(s.worktree)}"
+            elif self.sup.db.sin_cuota(s.nombre):
+                sub = f"sus tareas pasan a otro ejecutor · flujo.cmd reactivar {s.nombre}"
+            else:
+                sub = "esperando una tarea de la cola"
+            filas.append(estilo.recortar(f"    {estilo.pinta('tenue', '⎿  ' + sub)}", w))
+        trabajando = sum(1 for x in self.seguidores if x.slot.ocupado)
+        cj.poner(filas, f"Ejecutores · {trabajando} de {len(self.seguidores)} trabajando")
+        # Cola y consumo: siempre dos renglones.
         tareas = self._cache.get("tareas", [])
         cuenta = {}
         for x in tareas:
             cuenta[x["estado"]] = cuenta.get(x["estado"], 0) + 1
         orden = ("pendiente", "corriendo", "verificando", "por_revisar", "bloqueada", "fallida", "aceptada")
         partes = [f"{cuenta[e]} {e.replace('_', ' ')}" for e in orden if cuenta.get(e)]
-        res = ["  " + estilo.pinta("texto", "Cola") + "   " + estilo.pinta("tenue", " · ".join(partes) or "vacía")]
         cons = self._cache.get("consumo", [])
-        if cons:
-            res.append("  " + estilo.pinta("texto", "Consumo hoy") + "   " + estilo.pinta("tenue", " · ".join(
-                f"{c['ejecutor']} {c['total']:,}".replace(",", " ")
-                + (f" ({c['no_reportados']} sin reportar)" if c["no_reportados"] else "") for c in cons)))
-        panel.query_one("#resumen", Static).update(ansi("\n".join(res)))
+        total = sum(c["total"] or 0 for c in cons)
+        sin = sum(c["no_reportados"] or 0 for c in cons)
+        res = [estilo.pinta("texto", "Estado  ") + estilo.pinta("tenue", " · ".join(partes) or "vacía"),
+               estilo.pinta("texto", "Hoy     ") + estilo.pinta("tenue", f"{total:,} tokens".replace(",", " ")
+                                                              + (f" · {sin} sin reportar" if sin else "")),
+               estilo.pinta("tenue", "        " + " · ".join(f"{c['ejecutor']} {c['total']:,}".replace(",", " ")
+                                                         for c in cons))]
+        caja = panel.query_one("#resumen", Caja)
+        libres = caja.alto - len(res) - 1
+        listas = [("Siguen", [x for x in tareas if x["estado"] == "pendiente"], "marca_clara"),
+                  ("Por revisar", [x for x in tareas if x["estado"] == "por_revisar"], "ok")]
+        for titulo, lista, col in listas:
+            if not lista or libres < 2:
+                continue
+            res += ["", estilo.pinta("texto", titulo)]
+            libres -= 2
+            cabe = min(len(lista), libres if len(lista) <= libres else libres - 1)
+            for x in lista[:max(0, cabe)]:
+                quien = f" → {x['ejecutor']}" if x.get("ejecutor") else ""
+                res.append(f"  {estilo.pinta(col, x['id'])} {estilo.pinta('texto', x['titulo'])}"
+                           f"{estilo.pinta('tenue', quien)}")
+            libres -= max(0, cabe)
+            if len(lista) > cabe and libres >= 0:
+                res.append(estilo.pinta("tenue", f"  … y {len(lista) - cabe} más"))
+                libres -= 1
+        caja.poner(res, f"Cola · {len(tareas)} tarea{'s' if len(tareas) != 1 else ''}")
+        # Para ti: un renglón por tarea; si no caben, «… y N más».
+        caja = panel.query_one("#parati", Caja)
         bloq = [x for x in tareas if x["estado"] == "bloqueada"]
-        pt = []
-        if bloq:
-            pt = ["  " + estilo.pinta("aviso", "Para ti"), ""]
-            for x in bloq[:8]:
+        if not bloq:
+            pt = [estilo.pinta("tenue", "Nada pendiente.")]
+        else:
+            cabe = caja.alto if len(bloq) <= caja.alto else caja.alto - 1
+            pt = []
+            for x in bloq[:cabe]:
                 nota = (x.get("nota") or "").splitlines()[0] if x.get("nota") else ""
-                pt.append(f"  {estilo.pinta('aviso', '◆')}   {estilo.pinta('texto', x['id'] + '  ' + x['titulo'])}")
-                if nota:
-                    pt.append(f"      {estilo.pinta('tenue', '⎿  ' + nota[:110])}")
-        panel.query_one("#parati", Static).update(ansi("\n".join(pt)))
-        ev = ["  " + estilo.pinta("texto", "Eventos"), ""]
-        for e in self.eventos[-12:]:
+                pt.append(f"{estilo.pinta('aviso', '◆')} {estilo.pinta('texto', x['id'] + ' ' + x['titulo'])}"
+                          + (estilo.pinta("tenue", " · " + nota) if nota else ""))
+            if len(bloq) > cabe:
+                pt.append(estilo.pinta("tenue", f"… y {len(bloq) - cabe} más (pestaña Cola)"))
+        caja.poner(pt, f"Para ti · {len(bloq)}" if bloq else "Para ti")
+        # Eventos: los últimos que caben, el más nuevo abajo.
+        caja = panel.query_one("#eventos", Caja)
+        ev = []
+        for e in self.eventos[-caja.alto:]:
             col = {"bloqueo": "aviso", "error": "error", "verificado": "ok", "detenido": "aviso",
-                   "limite": "aviso", "emergencia": "aviso"}.get(e["tipo"], "tenue")
-            ev.append(f"  {estilo.pinta('tenue', time.strftime('%H:%M:%S', time.localtime(e['ts'])))}   "
-                      f"{estilo.pinta(col if col != 'tenue' else 'texto', e['texto'])}")
-        panel.query_one("#eventos", Static).update(ansi("\n".join(ev)))
+                   "limite": "aviso", "emergencia": "aviso", "actualizacion": "marca_clara"}.get(e["tipo"], "texto")
+            ev.append(estilo.recortar(f"{estilo.pinta('tenue', time.strftime('%H:%M:%S', time.localtime(e['ts'])))}  "
+                                      f"{estilo.pinta(col, e['texto'])}", caja.ancho))
+        caja.poner(ev)
+
+    @staticmethod
+    def _a_los_lados(izq, der, ancho):
+        """Un renglón con `der` pegado al borde derecho; `izq` se recorta con «…» si no cabe."""
+        libre = ancho - estilo.visible(der) - (2 if der else 0)
+        izq = estilo.recortar(izq, max(5, libre))
+        return izq + " " * max(0, ancho - estilo.visible(izq) - estilo.visible(der)) + der
 
     # ------------------------------------------------------------------------------------------- acciones
     def action_pestana(self, i):
