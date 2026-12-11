@@ -20,7 +20,7 @@ import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py", "supervisor.py", "app.py", "recarga.py")
+CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py", "supervisor.py", "app.py", "recarga.py", "auditoria.py")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ENV = {k: v for k, v in os.environ.items() if k != "FLUJO_DATOS"}  # cada prueba usa los datos de su copia
 ENV["PYTHONIOENCODING"] = "utf-8"
@@ -845,6 +845,25 @@ def prueba_supervisor_reparte_verifica_reintenta_y_termina():
         p2 = next(x for x in prompts if "T004-2" in x)
         texto = open(os.path.join(repo, "Prompts", p2), encoding="utf-8").read()
         assert "Traspaso del intento 1" in texto and "```text" in texto and "FALLÓ" in texto, texto
+        # Auditorías automáticas: una por tarea cerrada, con intentos, consumo, cambios, verificación y entrega.
+        auds = sorted(os.listdir(os.path.join(repo, "Auditorias")))
+        assert len(auds) == 5 and all(x.startswith("auditoria-") for x in auds), auds
+        leer_aud = lambda t: open(os.path.join(repo, "Auditorias", next(x for x in auds if x.endswith(t + ".md"))),
+                                  encoding="utf-8").read()  # noqa: E731
+        a1 = leer_aud("T001")
+        assert "por revisar" in a1 and "falso/T001.md" in a1 and "| 1 | Falso" in a1 and "1 540" in a1, a1
+        assert "**DECISIÓN:** cambio mínimo en un archivo." in a1 and "1 passed" in a1, a1
+        assert "## Veredicto del orquestador" in a1 and "_Pendiente" in a1, a1
+        a4 = leer_aud("T004")
+        assert "no aceptada" in a4 and "| 3 | Falso" in a4 and "archivo roto: roto.txt" in a4, a4
+        a5 = leer_aud("T005")
+        assert "no reportado" in a5 and "Sin commits" in a5, a5
+        # El veredicto del orquestador se conserva cuando la auditoría se regenera.
+        ruta1 = os.path.join(repo, "Auditorias", next(x for x in auds if x.endswith("T001.md")))
+        open(ruta1, "w", encoding="utf-8").write(a1.replace("_Pendiente: el orquestador escribe aquí si acepta, pide "
+                                                            "corrección o descarta, y por qué._", "Aceptada: bien."))
+        cod, out = correr(base, "supervisor.py", "auditoria", "T001")
+        assert cod == 0 and "Aceptada: bien." in open(ruta1, encoding="utf-8").read(), out
     finally:
         subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
         shutil.rmtree(base, ignore_errors=True)

@@ -51,6 +51,7 @@ import sys
 import threading
 import time
 
+import auditoria
 import db as dbmod
 import ui
 
@@ -130,6 +131,36 @@ def recortar_texto(texto, n=MAX_TRASPASO):
     if len(texto) <= n:
         return texto
     return f"[… {len(texto) - n} caracteres omitidos]\n" + texto[-n:]
+
+
+def entrega_del_registro(log, cola=256 * 1024):
+    """Respaldo: DECISIÓN/DUDA/PENDIENTE en los textos del final del registro del turno (algunas CLIs los dejan en un
+    mensaje anterior y la respuesta final es solo «Listo»)."""
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - cola))
+            crudo = f.read().decode("utf-8", "replace")
+    except (OSError, TypeError):
+        return {}
+    textos = []
+
+    def juntar(x):
+        if isinstance(x, str):
+            if RE_ENTREGA.search(x):
+                textos.append(x)
+        elif isinstance(x, dict):
+            for v in x.values():
+                juntar(v)
+        elif isinstance(x, list):
+            for v in x:
+                juntar(v)
+    for ln in crudo.splitlines():
+        try:
+            juntar(json.loads(ln))
+        except ValueError:
+            continue
+    return entrega_de("\n".join(textos))
 
 
 def entrega_de(respuesta):
@@ -342,6 +373,7 @@ class Supervisor:
         with self.lock:
             self._importar_entrada()
             self._atender_pedidos()
+            self._auditar()
             for s in self.slots:
                 if s.fase in ("trabajando", "deteniendo"):
                     self._vigilar_turno(s)
@@ -357,6 +389,7 @@ class Supervisor:
             if self.detener_si_vacio and not self.ocupados():
                 pendientes = self.db.tareas("pendiente")
                 if not pendientes:
+                    self._auditar()  # la última tarea pudo cerrarse en esta misma vuelta
                     self.terminado = True
                     self.motivo_fin = "No queda trabajo: cola vacía y ningún ejecutor ocupado."
                     self._ev("supervisor", self.motivo_fin)
@@ -496,9 +529,10 @@ class Supervisor:
             return
         est = self._leer_estado(s)
         status = est.get("status") or f"SALIDA_{s.proc.returncode}"
-        self.db.cerrar_intento(s.intento, status, est.get("uso"), est.get("duracion_s"), est.get("cambios"))
+        self.db.cerrar_intento(s.intento, status, est.get("uso"), est.get("duracion_s"), est.get("cambios"),
+                               negados=est.get("negados"))
         tid = s.tarea["id"]
-        entrega = entrega_de(self._leer(est.get("respuesta")))
+        entrega = entrega_de(self._leer(est.get("respuesta"))) or entrega_del_registro(s.log)
         if entrega:
             self.db.poner_entrega(s.intento, entrega)
         if s.parada:
@@ -693,6 +727,20 @@ class Supervisor:
             except (ValueError, RuntimeError) as e:
                 self._ev("bloqueo", f"{tid}: no se pudo reasignar ({e})", tid)
 
+    def _auditar(self):
+        """Auditoría de cada tarea que se cerró (por revisar, bloqueada, aceptada) y cambió desde la última vez."""
+        for t in self.db.tareas("por_revisar", "bloqueada", "aceptada", "fallida"):
+            marca = repr(t["actualizada"])
+            if self.db.meta(f"auditada:{t['id']}") == marca:
+                continue
+            self.db.poner_meta(f"auditada:{t['id']}", marca)
+            try:
+                path = auditoria.escribir(self.db, t, self.repo, self.rama_base)
+            except Exception as e:  # una auditoría fallida no detiene el trabajo
+                self._ev("error", f"{t['id']}: no se pudo escribir la auditoría ({type(e).__name__}: {e})", t["id"])
+                continue
+            self._ev("auditoria", f"{t['id']}: auditoría en {os.path.relpath(path, self.repo)}", t["id"])
+
     def _tareas_de_ejecutores_sin_cuota(self):
         """Una tarea pendiente asignada a un ejecutor sin cuota no espera: pasa a otro (misma regla de emergencia)."""
         for t in self.db.tareas("pendiente"):
@@ -829,6 +877,8 @@ def main(argv=None):
     g.add_argument("ejecutor", help="nombre o CLI; «cualquiera» para el que convenga")
     g.add_argument("motivo", nargs="?", default="pedido del orquestador")
     g.add_argument("--ya", action="store_true", help=argparse.SUPPRESS)  # aceptado; ya es el comportamiento
+    au = sub.add_parser("auditoria", help="escribe (o reescribe) la auditoría de una tarea y muestra dónde quedó")
+    au.add_argument("tarea")
     c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
     c.add_argument("ejecutor")
     sub.add_parser("cola", help="lista las tareas")
@@ -864,6 +914,13 @@ def main(argv=None):
                 base.evento("emergencia", f"{a.tarea} reasignada a {nuevo or 'cualquier ejecutor'} ({a.motivo})",
                             a.tarea)
                 print(f"{a.tarea} → {nuevo or 'cualquier ejecutor'}")
+        elif a.cmd == "auditoria":
+            t = base.tarea(a.tarea)
+            if not t:
+                raise ValueError(f"no existe la tarea {a.tarea}")
+            sup_cfg = cfg.get("supervisor") or {}
+            print(auditoria.escribir(base, t, os.path.abspath(cfg.get("repo") or "."),
+                                     sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"))
         elif a.cmd == "reactivar":
             n = resolver_ejecutor(cfg, a.ejecutor)
             base.poner_sin_cuota(n, 0)
@@ -871,7 +928,7 @@ def main(argv=None):
             print(f"{n} vuelve a recibir tareas")
     except ValueError as e:
         sys.exit(str(e))
-    if a.cmd in ("tarea", "entrada", "asignar", "reactivar"):
+    if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria"):
         return 0
     elif a.cmd == "cola":
         for x in base.tareas():

@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 
-VERSION = 2
+VERSION = 3
 ESTADOS = ("pendiente", "corriendo", "verificando", "por_revisar", "aceptada", "bloqueada", "fallida", "cancelada")
 ACTIVOS = ("corriendo", "verificando")
 
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS intentos (
     id INTEGER PRIMARY KEY AUTOINCREMENT, tarea TEXT NOT NULL, n INTEGER NOT NULL, ejecutor TEXT, cli TEXT,
     modelo TEXT, esfuerzo TEXT, inicio REAL, fin REAL, estado TEXT, log TEXT, prompt TEXT, prompt_hash TEXT,
     entrada INTEGER, salida INTEGER, razonamiento INTEGER, cache INTEGER, total INTEGER,
-    duracion_s REAL, verificacion TEXT, cambios TEXT, entrega TEXT);
+    duracion_s REAL, verificacion TEXT, cambios TEXT, entrega TEXT, negados TEXT);
 CREATE TABLE IF NOT EXISTS eventos (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, tipo TEXT, texto TEXT, tarea TEXT, ejecutor TEXT);
 CREATE INDEX IF NOT EXISTS i_tareas_estado ON tareas(estado);
@@ -72,8 +72,9 @@ class Base:
         v = int(self.meta("version") or 0)
         if v > VERSION:
             raise RuntimeError(f"{self.ruta}: esquema versión {v}, este harness entiende hasta {VERSION}.")
-        if v < 2:  # 2026-12-10: modelo y esfuerzo por tarea; entrega por intento
-            for tabla, col in (("tareas", "modelo"), ("tareas", "esfuerzo"), ("intentos", "entrega")):
+        if v < 3:  # 2026-12-10: modelo y esfuerzo por tarea; entrega y permisos negados por intento
+            for tabla, col in (("tareas", "modelo"), ("tareas", "esfuerzo"), ("intentos", "entrega"),
+                               ("intentos", "negados")):
                 if col not in {r["name"] for r in self.q(f"PRAGMA table_info({tabla})")}:
                     self.x(f"ALTER TABLE {tabla} ADD COLUMN {col} TEXT")
         self.poner_meta("version", VERSION)
@@ -194,15 +195,16 @@ class Base:
             self.x("UPDATE tareas SET intentos=? WHERE id=?", (n, tarea))
             return cur.lastrowid
 
-    def cerrar_intento(self, id, estado, uso=None, duracion_s=None, cambios=None, verificacion=None):
+    def cerrar_intento(self, id, estado, uso=None, duracion_s=None, cambios=None, verificacion=None, negados=None):
         """uso: dict de la CLI (input_tokens...). Vacío o None = no reportado: los campos quedan NULL."""
         u = uso or {}
         val = (lambda k: int(u[k]) if k in u and u[k] is not None else None) if u else (lambda k: None)
         self.x("UPDATE intentos SET fin=?, estado=?, entrada=?, salida=?, razonamiento=?, cache=?, total=?, "
-               "duracion_s=?, cambios=?, verificacion=? WHERE id=?",
+               "duracion_s=?, cambios=?, verificacion=?, negados=? WHERE id=?",
                (time.time(), estado, val("input_tokens"), val("output_tokens"), val("thinking_tokens"),
                 val("cache_read_tokens"), val("total_tokens"), duracion_s,
-                json.dumps(cambios, ensure_ascii=False) if cambios is not None else None, verificacion, id))
+                json.dumps(cambios, ensure_ascii=False) if cambios is not None else None, verificacion,
+                json.dumps(negados, ensure_ascii=False) if negados else None, id))
 
     def poner_entrega(self, id, entrega):
         """DECISIÓN, DUDA y PENDIENTE que dejó el ejecutor (una línea cada una)."""
@@ -218,6 +220,8 @@ class Base:
             for k in RUTAS:
                 r[k] = self.abs(r[k])
             r["cambios"] = json.loads(r["cambios"]) if r.get("cambios") else {}
+            r["entrega"] = json.loads(r["entrega"]) if r.get("entrega") else {}
+            r["negados"] = json.loads(r["negados"]) if r.get("negados") else []
         return rs
 
     def consumo(self, desde=None):

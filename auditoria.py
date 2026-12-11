@@ -1,0 +1,146 @@
+"""Auditoría automática de cada tarea: la arma el harness, no el modelo.
+
+Cuando una tarea queda «por revisar», «bloqueada» o «aceptada», el supervisor escribe en el repo del proyecto
+Auditorias/auditoria-<fecha>-<tarea>.md con lo que ya sabe la base y git:
+  estado y motivo, rama y commit, intentos (quién, modelo, resultado, duración, consumo o «no reportado»,
+  verificación), cambios (git diff --stat contra la rama base), permisos negados, la entrega del ejecutor
+  (DECISIÓN, DUDA, PENDIENTE) y los prompts enviados.
+El orquestador solo escribe su veredicto en la última sección; al regenerarse, ese texto se conserva.
+"""
+import datetime
+import glob
+import os
+import subprocess
+
+VEREDICTO = "## Veredicto del orquestador"
+SIN_VEREDICTO = "_Pendiente: el orquestador escribe aquí si acepta, pide corrección o descarta, y por qué._"
+MAX_DIFF = 60  # renglones del git diff --stat
+
+
+def _git(cwd, *args):
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _miles(n):
+    return "no reportado" if n is None else f"{n:,}".replace(",", " ")
+
+
+def _dur(s):
+    if s is None:
+        return "—"
+    s = int(s)
+    return f"{s // 60} min {s % 60:02d} s" if s >= 60 else f"{s} s"
+
+
+def _celda(t):
+    return str(t or "").replace("|", "\\|").replace("\n", " ")
+
+
+def ruta(repo, tarea):
+    """La auditoría de esa tarea si ya existe (se reescribe la misma), o una nueva con la fecha de hoy."""
+    carpeta = os.path.join(repo, "Auditorias")
+    previas = sorted(glob.glob(os.path.join(carpeta, f"auditoria-*-{tarea}.md")))
+    return previas[-1] if previas else os.path.join(carpeta, f"auditoria-{datetime.date.today().isoformat()}-{tarea}.md")
+
+
+def veredicto_previo(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            texto = f.read()
+    except OSError:
+        return None
+    i = texto.find(VEREDICTO)
+    return texto[i + len(VEREDICTO):].strip() if i >= 0 else None
+
+
+def armar(db, tarea, repo, rama_base="main"):
+    """Texto de la auditoría de una tarea (dict de db.tarea)."""
+    tid = tarea["id"]
+    intentos = db.intentos(tid)
+    estado = tarea["estado"]
+    titulo_estado = {"por_revisar": "por revisar (pruebas en verde)", "aceptada": "aceptada",
+                     "bloqueada": "no aceptada: bloqueada, pasa a «Para ti»",
+                     "fallida": "no aceptada: fallida"}.get(estado, estado)
+    rama = tarea.get("rama") or f"tarea/{tid}"
+    commit = _git(repo, "log", "-1", "--format=%h %s", rama)
+    lineas = [f"# Auditoría {tid}: {tarea['titulo']}", "",
+              "_Escrita por el harness con los datos de la base y de git; el orquestador solo agrega su veredicto._",
+              "",
+              f"- **Estado:** {titulo_estado}"]
+    if tarea.get("nota") and estado != "por_revisar":
+        lineas.append(f"- **Motivo:** {tarea['nota']}")
+    lineas += [f"- **Rama:** `{rama}`" + (f" · último commit `{commit}`" if commit else ""),
+               f"- **Archivos declarados:** {', '.join(tarea.get('archivos') or []) or 'ninguno (corrió sola)'}",
+               f"- **Asignada a:** {tarea.get('ejecutor') or 'el primer ejecutor libre'}"]
+    if intentos:
+        ini = min(i["inicio"] for i in intentos if i.get("inicio"))
+        fin = max((i["fin"] or i["inicio"]) for i in intentos)
+        reportados = [i["total"] for i in intentos if i["total"] is not None]
+        sin = sum(1 for i in intentos if i["total"] is None and i.get("fin"))
+        lineas += [f"- **Intentos:** {len(intentos)} de {tarea.get('max_intentos')} permitidos",
+                   f"- **Duración:** {_dur(fin - ini)} de principio a fin · trabajo de los ejecutores "
+                   f"{_dur(sum(i['duracion_s'] or 0 for i in intentos))}",
+                   f"- **Consumo:** {_miles(sum(reportados)) if reportados else 'no reportado'} tokens"
+                   + (f" · {sin} intento(s) sin reportar" if sin else "")]
+    lineas += ["", "## Intentos", "",
+               "| # | Ejecutor | Modelo | Esfuerzo | Resultado | Duración | Entrada | Salida | Razonamiento | Caché "
+               "| Total | Verificación |",
+               "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for i in intentos:
+        verif = (i.get("verificacion") or "—").splitlines()[0]
+        lineas.append(f"| {i['n']} | {_celda(i['ejecutor'])} ({i['cli']}) | {_celda(i['modelo'] or '—')} | "
+                      f"{_celda(i['esfuerzo'] or '—')} | {_celda(i['estado'])} | {_dur(i['duracion_s'])} | "
+                      f"{_miles(i['entrada'])} | {_miles(i['salida'])} | {_miles(i['razonamiento'])} | "
+                      f"{_miles(i['cache'])} | {_miles(i['total'])} | {_celda(verif)} |")
+    if not intentos:
+        lineas.append("| — | no llegó a correr | | | | | | | | | | |")
+
+    lineas += ["", "## Cambios", ""]
+    stat = _git(repo, "diff", "--stat", f"{rama_base}...{rama}")
+    if stat:
+        partes = stat.splitlines()
+        if len(partes) > MAX_DIFF:
+            partes = partes[:MAX_DIFF - 1] + [f"… {len(partes) - MAX_DIFF + 1} renglones más", partes[-1]]
+        lineas += ["```", *partes, "```"]
+    else:
+        lineas.append(f"Sin commits en `{rama}` respecto de `{rama_base}`.")
+
+    ult = next((i for i in reversed(intentos) if i.get("verificacion")), None)
+    lineas += ["", "## Verificación", ""]
+    lineas += (["```", ult["verificacion"].strip(), "```"] if ult else ["No se llegó a verificar."])
+
+    negados = [(i["n"], x) for i in intentos for x in i.get("negados") or []]
+    lineas += ["", "## Permisos negados", ""]
+    lineas += [f"- Intento {n}: `{_celda(x.get('accion'))}` — {_celda(x.get('motivo'))}" for n, x in negados] \
+        or ["Ninguno."]
+
+    entrega = next((i["entrega"] for i in reversed(intentos) if i.get("entrega")), {})
+    lineas += ["", "## Entrega del ejecutor", ""]
+    if entrega:
+        lineas += [f"- **DECISIÓN:** {entrega.get('decision', '—')}", f"- **DUDA:** {entrega.get('duda', '—')}",
+                   f"- **PENDIENTE:** {entrega.get('pendiente', '—')}"]
+    else:
+        lineas.append("El ejecutor no dejó DECISIÓN, DUDA ni PENDIENTE.")
+
+    lineas += ["", "## Prompts y registros", ""]
+    for i in intentos:
+        prompt = os.path.relpath(i["prompt"], repo) if i.get("prompt") else "—"
+        lineas.append(f"- Intento {i['n']}: prompt `{prompt.replace(os.sep, '/')}` · registro "
+                      f"`{os.path.basename(i['log']) if i.get('log') else '—'}`")
+    return "\n".join(lineas) + "\n"
+
+
+def escribir(db, tarea, repo, rama_base="main"):
+    """Escribe (o reescribe) la auditoría conservando el veredicto del orquestador. Devuelve la ruta."""
+    path = ruta(repo, tarea["id"])
+    previo = veredicto_previo(path)
+    texto = armar(db, tarea, repo, rama_base) + f"\n{VEREDICTO}\n\n{previo or SIN_VEREDICTO}\n"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(texto)
+    return path

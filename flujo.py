@@ -23,10 +23,10 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = {"tablero": "dispatch.py", "dispatch": "dispatch.py", "ejecutor": "ejecutor.py",
            "verificar": "verificar.py", "pruebas": "pruebas.py", "hook": "sesion.py", "app": "app.py"}
-SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "cola", "respaldar")
+SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "cola", "respaldar")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan).
 CONTENIDO = ("flujo.py", "ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "pruebas.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py",
-             "supervisor.py", "app.py", "recarga.py",
+             "supervisor.py", "app.py", "recarga.py", "auditoria.py",
              "INSTALAR.md", "flujo-autonomo.md",
              # Hooks del orquestador (aviso de fin y ciclo sin pausas) y reglas de comandos para el ejecutor Claude.
              "avisar_fin.py", "no_parar.py", "reglas_claude.md",
