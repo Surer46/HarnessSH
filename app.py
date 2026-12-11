@@ -11,9 +11,13 @@ Teclas: 1-9 pestañas · tab/shift+tab siguiente/anterior · a agregar tarea · 
         d detener la tarea del ejecutor visible · e reasignar (emergencia: su avance pasa al otro ejecutor)
         s detener todo · r reintentar una tarea bloqueada · q salir
 """
+import asyncio
 import json
 import os
+import shutil
 import sys
+import tempfile
+import threading
 import time
 
 from rich.text import Text
@@ -26,6 +30,7 @@ from textual.widgets.option_list import Option
 
 import ejecutor
 import estilo
+import recarga
 import ui
 from supervisor import Supervisor, resolver_ejecutor
 
@@ -358,9 +363,18 @@ class FlujoApp(App):
         Binding("shift+tab", "anterior", show=False, priority=True),
     ]
 
-    def __init__(self, supervisor=None, salir_al_terminar=False, banner_animado=True):
+    def __init__(self, supervisor=None, salir_al_terminar=False, banner_animado=True, vigilar_codigo=True):
         super().__init__()
         self.sup = supervisor or Supervisor()
+        self.vigilar_codigo = vigilar_codigo
+        self._revisando = False
+        self._actualizacion = None
+        if self.sup.db.meta("ui:reinicio") == "1":  # viene de una actualización en caliente: sin animación de entrada
+            self.sup.db.poner_meta("ui:reinicio", "0")
+            banner_animado = False
+            self._pestana_inicial = self.sup.db.meta("ui:pestana")
+        else:
+            self._pestana_inicial = None
         self.seguidores = [Seguidor(s) for s in self.sup.slots]
         self.salir_al_terminar = salir_al_terminar
         self.t0 = time.time()
@@ -389,7 +403,51 @@ class FlujoApp(App):
         self.sup.iniciar()
         self.set_interval(0.1, self.refrescar)
         self.set_interval(1 / FPS, self.animar)
+        if self._pestana_inicial:
+            try:
+                self.query_one(TabbedContent).active = self._pestana_inicial
+            except Exception:
+                pass
+        if self.vigilar_codigo:
+            self.vig = recarga.Vigilante(self.sup.datos)
+            self.set_interval(1.0, self._revisar_codigo)
         self.refrescar()
+
+    # ------------------------------------------------------------------------------------------- actualización en caliente
+    def _revisar_codigo(self):
+        """Cada segundo, en otro hilo (validar tarda unos segundos): ¿cambió el código del harness o config.json?"""
+        if self._actualizacion and not isinstance(self.screen, ModalScreen):
+            self._aplicar_codigo(self._actualizacion)
+            return
+        if self._revisando:
+            return
+        self._revisando = True
+
+        def trabajo():
+            try:
+                r = self.vig.revisar()
+            finally:
+                self._revisando = False
+            if r:
+                self.call_from_thread(self._aplicar_codigo, r)
+        threading.Thread(target=trabajo, daemon=True).start()
+
+    def _aplicar_codigo(self, r):
+        if r[0] == "error":
+            self.sup.db.evento("error", f"Código nuevo con error; sigo con la versión que corre: {r[1]}")
+            self.notify(f"El código nuevo del harness tiene un error; sigo con la versión que corre.\n{r[1][:200]}",
+                        severity="error", timeout=12)
+            return
+        if isinstance(self.screen, ModalScreen):  # no se corta un diálogo abierto: se aplica al cerrarlo
+            self._actualizacion = r
+            return
+        n = len(self.sup.ocupados())
+        self.sup.db.evento("actualizacion", f"Harness actualizado ({', '.join(r[1])}): se reinicia en caliente; "
+                                            f"{n} ejecutor(es) siguen trabajando")
+        self.sup.db.poner_meta("ui:pestana", self.query_one(TabbedContent).active)
+        self.sup.db.poner_meta("ui:reinicio", "1")
+        self.sup.parar(esperar=True)
+        self.exit(return_code=recarga.REINICIAR)
 
     # ------------------------------------------------------------------------------------------- refresco
     def refrescar(self):
@@ -689,10 +747,38 @@ class FlujoApp(App):
             self.exit()
 
 
+def autoprueba():
+    """La usa recarga.py antes de aplicar código nuevo: importa todo y monta la interfaz sin pantalla, con una base
+    temporal (no toca la cola real ni lanza nada). Código 0 si todo anduvo."""
+    import db as dbmod
+    cfg = ui.load_config()
+    d = tempfile.mkdtemp(prefix="flujo-autoprueba-")
+    try:
+        sup = Supervisor(datos=d, cfg=cfg, base=dbmod.abrir(d))
+
+        async def correr():
+            app = FlujoApp(sup, banner_animado=False, vigilar_codigo=False)
+            async with app.run_test(size=(120, 40)) as pilot:
+                for tecla in ("2", "1", str(len(sup.slots) + 2)):
+                    await pilot.press(tecla)
+                    await pilot.pause(0.2)
+                sup.parar(esperar=True)
+        asyncio.run(correr())
+        sup.db.cerrar()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    print("autoprueba ok")
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     ui.load_config()
-    FlujoApp(salir_al_terminar="--salir-al-terminar" in argv).run()
+    if "--autoprueba" in argv:
+        sys.exit(autoprueba())
+    app = FlujoApp(salir_al_terminar="--salir-al-terminar" in argv)
+    app.run()
+    sys.exit(app.return_code or 0)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ SCRIPTS = {"tablero": "dispatch.py", "dispatch": "dispatch.py", "ejecutor": "eje
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "cola", "respaldar")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan).
 CONTENIDO = ("flujo.py", "ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "pruebas.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py",
-             "supervisor.py", "app.py",
+             "supervisor.py", "app.py", "recarga.py",
              "INSTALAR.md", "flujo-autonomo.md",
              # Hooks del orquestador (aviso de fin y ciclo sin pausas) y reglas de comandos para el ejecutor Claude.
              "avisar_fin.py", "no_parar.py", "reglas_claude.md",
@@ -106,6 +106,23 @@ def preparar_demo(d=None):
     return d
 
 
+REINICIAR = 75  # lo mismo que recarga.REINICIAR (aquí sin importarlo: flujo.py no se recarga a sí mismo)
+
+
+def con_recarga(script, args):
+    """Corre la interfaz o «correr» en otro proceso y lo vuelve a lanzar cuando sale pidiendo reinicio porque cambió
+    el código del harness (recarga.py). Los ejecutores no se enteran: son otros procesos y el supervisor nuevo los
+    retoma. flujo.py mismo no se recarga: sus cambios rigen la próxima vez que se abra el harness."""
+    while True:
+        try:
+            r = subprocess.run([sys.executable, os.path.join(HERE, script)] + args)
+        except KeyboardInterrupt:
+            return 130
+        if r.returncode != REINICIAR:
+            return r.returncode
+        print("Harness actualizado: se reinicia con el código nuevo…", flush=True)
+
+
 def main():
     # Con la salida redirigida (pipe, archivo), Windows usa cp1252 y los símbolos del tablero (▌ ✔) la romperían.
     for flujo in (sys.stdout, sys.stderr):
@@ -126,6 +143,10 @@ def main():
         nombre, args = "app", ["app"]
     if not args:
         nombre, args = "app", ["app"]
+    if nombre == "app":
+        sys.exit(con_recarga("app.py", args[1:]))
+    if nombre == "correr":
+        sys.exit(con_recarga("supervisor.py", args))
     if nombre in SUPERVISOR:
         sys.path.insert(0, HERE)
         import supervisor

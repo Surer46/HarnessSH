@@ -91,6 +91,25 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 El usuario hace lo mismo en la interfaz: `a` agrega, `e` reasigna (en la pestaña del ejecutor o sobre la tarea en
 Cola), `d` detiene, `p` pausa, `q` sale (las tareas en curso vuelven a la cola).
 
+### Actualización en caliente
+
+Con la interfaz o `flujo.cmd correr` abiertos, si cambia el código del harness (sus `.py`, menos `pruebas.py`) o el
+`config.json` del proyecto, el harness se actualiza solo y los ejecutores siguen trabajando:
+
+1. Espera a que los archivos dejen de cambiar, compila todo y corre una autoprueba en otro proceso
+   (`app.py --autoprueba`: importa todo y monta la interfaz con una base temporal).
+2. Si algo falla, lo avisa en los eventos y sigue con la versión que corre; lo vuelve a intentar cuando el código
+   cambie otra vez.
+3. Si pasa, se reinicia: `flujo.py` relanza la interfaz o `correr`, y el supervisor nuevo retoma a los ejecutores que
+   seguían trabajando (los sigue por su latido en `estado/`), sin relanzarlos ni gastar intentos.
+
+Lo que no se actualiza en caliente:
+- **`flujo.py` y `flujo.cmd`:** son el lanzador que hace el reinicio. Sus cambios rigen la próxima vez que se abra el
+  harness.
+- **Un turno o una verificación ya en curso:** sigue con el código con el que empezó; el siguiente usa el nuevo.
+- **Dependencias nuevas y esquemas de base más nuevos que el código:** la autoprueba lo detecta y el cambio no se
+  aplica.
+
 ## Reglas que el orquestador no puede saltarse
 
 - **Permisos:** nunca `--dangerously-skip-permissions` ni `bypassPermissions`; nunca aprobar permisos en nombre del

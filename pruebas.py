@@ -20,7 +20,7 @@ import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py", "supervisor.py", "app.py")
+CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py", "supervisor.py", "app.py", "recarga.py")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ENV = {k: v for k, v in os.environ.items() if k != "FLUJO_DATOS"}  # cada prueba usa los datos de su copia
 ENV["PYTHONIOENCODING"] = "utf-8"
@@ -903,8 +903,18 @@ async def main():
             assert time.time() - t0 < 90, (app.sup.db.tarea("T005"), app.sup.db.tarea("T007"))
             await pilot.pause(0.3)
         assert [i["ejecutor"] for i in app.sup.db.intentos("T005")][-1] == "Falso C"
-        await pilot.press("q"); await pilot.pause(0.5)
-    assert not app.sup.ocupados()
+        # Actualización en caliente: cambia el código del harness y la interfaz sale pidiendo reinicio (flujo.py la
+        # vuelve a lanzar); antes valida el código nuevo con la autoprueba.
+        estilo_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "estilo.py")
+        with open(estilo_py, "a", encoding="utf-8") as f:
+            f.write("\n# cambio de prueba\n")
+        t0 = time.time()
+        while app.return_code is None:
+            assert time.time() - t0 < 120, ("la interfaz no se reinició con el código nuevo",
+                                            [e["texto"] for e in app.sup.db.eventos(0, 500)
+                                             if e["tipo"] in ("error", "actualizacion")], app.vig.cambiados())
+            await pilot.pause(0.3)
+    assert app.return_code == 75 and not app.sup.ocupados(), app.return_code
     print("interfaz ok", datos)
 
 asyncio.run(main())
@@ -1033,6 +1043,112 @@ def prueba_reasignar_en_emergencia_con_la_tarea_corriendo():
         assert r.stdout.count("T001: cambio") == 2, r.stdout
         cod, out = correr(base, "supervisor.py", "asignar", "T001", "Falso A")
         assert cod != 0 and "ya está por revisar" in out, out
+    finally:
+        if proc and proc.poll() is None:
+            proc.kill()
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def proyecto_con_dos_falsos(base, tarea_md):
+    """Repo con pruebas que pasan, dos ejecutores falsos y una tarea escrita en entrada/."""
+    repo = os.path.join(base, "repo")
+    open(os.path.join(repo, "check.py"), "w").write("print('1 passed')\n")
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                 ["-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "inicio"]):
+        subprocess.run(["git", "-C", repo] + args, check=True, capture_output=True)
+
+    def ajustar(c):
+        c["repo"] = repo
+        c["verificacion"].update(pruebas=[sys.executable, "check.py"], compilar=[], variantes=[], candado="", interfaz=[])
+        c["supervisor"] = {"ejecutores": [{"nombre": "Falso A", "cli": "falso"}, {"nombre": "Falso B", "cli": "falso"}],
+                           "worktrees": os.path.join(base, "wt")}
+    config(base, ajustar)
+    os.makedirs(os.path.join(base, "entrada"), exist_ok=True)
+    open(os.path.join(base, "entrada", "t.md"), "w", encoding="utf-8").write(tarea_md)
+    return repo
+
+
+def esperar_log(base, prefijo, texto, limite=60):
+    t0 = time.time()
+    while time.time() - t0 < limite:
+        carpeta = os.path.join(base, "logs")
+        for x in (os.listdir(carpeta) if os.path.isdir(carpeta) else []):
+            if x.startswith(prefijo) and x.endswith(".jsonl") and texto in open(os.path.join(carpeta, x), encoding="utf-8").read():
+                return
+        time.sleep(0.3)
+    raise AssertionError(f"no apareció «{texto}» en logs/{prefijo}*")
+
+
+def esperar_evento(base, texto, limite=60):
+    import sqlite3
+    t0 = time.time()
+    while time.time() - t0 < limite:
+        try:
+            cx = sqlite3.connect(os.path.join(base, "flujo.db"))
+            hay = [r[0] for r in cx.execute("SELECT texto FROM eventos") if texto in r[0]]
+            cx.close()
+            if hay:
+                return hay[-1]
+        except sqlite3.Error:
+            pass
+        time.sleep(0.3)
+    raise AssertionError(f"no llegó el evento «{texto}»")
+
+
+def prueba_supervisor_retoma_turnos_tras_reiniciarse():
+    """Si el supervisor se cierra con un ejecutor trabajando, el siguiente lo retoma (no relanza ni gasta intento)."""
+    base = copia()
+    p1 = p2 = None
+    try:
+        repo = proyecto_con_dos_falsos(base, "# Larga\n- Ejecutor: Falso A\n- Archivos: falso/T001.md\n"
+                                             "```text\nFALSO: lento 8\nhaz algo\n```\n")
+        p1 = subprocess.Popen([sys.executable, "supervisor.py", "correr"], cwd=base, env=ENV,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        esperar_log(base, "falso-T001-1", "proceso largo")
+        p1.kill()                                    # el supervisor «se cae»; el ejecutor sigue
+        p1.wait()
+        p2 = subprocess.run([sys.executable, "supervisor.py", "correr"], cwd=base, env=ENV, capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=120)
+        assert "Falso A: retoma T001" in p2.stdout and "No queda trabajo" in p2.stdout, p2.stdout[-1500:]
+        import sqlite3
+        cx = sqlite3.connect(os.path.join(base, "flujo.db"))
+        it = [r[0] for r in cx.execute("SELECT estado FROM intentos")]
+        est = cx.execute("SELECT estado FROM tareas WHERE id='T001'").fetchone()[0]
+        cx.close()
+        assert it == ["SUCCESS"] and est == "por_revisar", (it, est, p2.stdout[-800:])
+    finally:
+        if p1 and p1.poll() is None:
+            p1.kill()
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_actualizacion_en_caliente():
+    """Con un ejecutor trabajando: código roto -> se avisa y sigue la versión que corre; código bueno -> se valida,
+    flujo.py relanza el supervisor, que retoma al ejecutor; la tarea termina con un solo intento."""
+    base = copia()
+    proc = None
+    try:
+        proyecto_con_dos_falsos(base, "# Larga\n- Ejecutor: Falso A\n- Archivos: falso/T001.md\n"
+                                      "```text\nFALSO: lento 30\nhaz algo\n```\n")
+        proc = subprocess.Popen([sys.executable, "flujo.py", "correr"], cwd=base, env=ENV, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        esperar_log(base, "falso-T001-1", "proceso largo")
+        estilo_py = os.path.join(base, "estilo.py")
+        original = open(estilo_py, encoding="utf-8").read()
+        open(estilo_py, "w", encoding="utf-8").write(original + "\ndef roto(:\n")
+        esperar_evento(base, "Código nuevo con error", 30)
+        open(estilo_py, "w", encoding="utf-8").write(original + "\n# arreglado\n")
+        esperar_evento(base, "Harness actualizado (estilo.py)", 60)
+        salida, _ = proc.communicate(timeout=120)
+        assert "se reinicia con el código nuevo" in salida and "Falso A: retoma T001" in salida, salida[-1500:]
+        assert "No queda trabajo" in salida, salida[-1500:]
+        import sqlite3
+        cx = sqlite3.connect(os.path.join(base, "flujo.db"))
+        it = [r[0] for r in cx.execute("SELECT estado FROM intentos")]
+        cx.close()
+        assert it == ["SUCCESS"], (it, salida[-1000:])
     finally:
         if proc and proc.poll() is None:
             proc.kill()

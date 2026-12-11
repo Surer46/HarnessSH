@@ -237,13 +237,15 @@ class Base:
                       (desde_id, limite))
 
     # ------------------------------------------------------------------------------------------- arranque y copia
-    def recuperar(self):
-        """Tras un cierre o apagado: lo que quedó corriendo vuelve a la cola; su intento, INTERRUMPIDO."""
+    def recuperar(self, excepto=()):
+        """Tras un cierre o apagado: lo que quedó corriendo vuelve a la cola; su intento, INTERRUMPIDO.
+        `excepto`: tareas que el supervisor retomó porque su ejecutor sigue trabajando (reinicio en caliente)."""
         with self.lock:
-            sueltos = self.q("SELECT id FROM intentos WHERE fin IS NULL")
+            sueltos = self.q("SELECT id, tarea FROM intentos WHERE fin IS NULL")
             for r in sueltos:
-                self.cerrar_intento(r["id"], "INTERRUMPIDO")
-            tareas = self.tareas(*ACTIVOS)
+                if r["tarea"] not in excepto:
+                    self.cerrar_intento(r["id"], "INTERRUMPIDO")
+            tareas = [t for t in self.tareas(*ACTIVOS) if t["id"] not in excepto]
             for t in tareas:
                 self.actualizar(t["id"], estado="pendiente", asignada=None)
             if tareas:

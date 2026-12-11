@@ -141,6 +141,38 @@ def entrega_de(respuesta):
     return out
 
 
+class Seguimiento:
+    """Un proceso que lanzó otro supervisor (antes de un reinicio en caliente) y que se sigue por sus archivos, sin
+    handle: vivo mientras su latido (estado/*.vivo.json, se reescribe cada segundo) esté fresco; terminado cuando
+    aparece su resultado (estado/*.json). Responde como subprocess.Popen: poll() y returncode."""
+    GRACIA = 15  # segundos para el primer latido o entre latidos
+
+    def __init__(self, vivo, final, inicio, verificacion=False):
+        self.vivo, self.final, self.inicio, self.verificacion = vivo, final, inicio, verificacion
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is not None:
+            return self.returncode
+        ahora = time.time()
+        if os.path.exists(self.final) and os.path.getmtime(self.final) >= self.inicio - 1 \
+                and not os.path.exists(self.vivo):
+            if self.verificacion:
+                try:
+                    with open(self.final, encoding="utf-8") as f:
+                        self.returncode = 0 if json.load(f).get("ok") else 1
+                except (OSError, ValueError):
+                    self.returncode = 1
+            else:
+                self.returncode = 0
+            return self.returncode
+        latido = os.path.getmtime(self.vivo) if os.path.exists(self.vivo) else self.inicio
+        if ahora - max(latido, self.inicio) < self.GRACIA:
+            return None
+        self.returncode = -1  # sin latido ni resultado: el proceso murió
+        return self.returncode
+
+
 class Slot:
     """Un ejecutor del supervisor: su CLI, su worktree y lo que está haciendo."""
 
@@ -195,9 +227,50 @@ class Supervisor:
         self.logs_dir = os.path.join(self.datos, "logs")
         os.makedirs(self.estado_dir, exist_ok=True)
         os.makedirs(self.logs_dir, exist_ok=True)
-        n = self.db.recuperar()
+        retomadas = self._retomar()
+        n = self.db.recuperar(excepto=retomadas)
         if n:
             self._ev("arranque", f"{n} tarea(s) interrumpida(s) volvieron a la cola")
+
+    # ------------------------------------------------------------------------------------------- reinicio en caliente
+    def _guardar_slot(self, s):
+        """Lo necesario para que otro supervisor (tras un reinicio en caliente) siga lo que hace este ejecutor."""
+        if not s.tarea:
+            self.db.borrar_meta(f"slot:{s.nombre}")
+            return
+        self.db.poner_meta(f"slot:{s.nombre}", json.dumps({
+            "tarea": s.tarea["id"], "intento": s.intento, "log": s.log, "inicio": s.inicio, "worktree": s.worktree,
+            "fase": s.fase, "detalle": s.detalle, "verif_nombre": s.verif_nombre, "parada": s.parada,
+            "reasignar_a": s.reasignar_a}, ensure_ascii=False))
+
+    def _retomar(self):
+        """Ejecutores que seguían trabajando cuando el supervisor anterior se reinició: se siguen por sus archivos."""
+        retomadas = set()
+        for s in self.slots:
+            crudo = self.db.meta(f"slot:{s.nombre}")
+            if not crudo:
+                continue
+            try:
+                d = json.loads(crudo)
+            except ValueError:
+                continue
+            t = self.db.tarea(d.get("tarea"))
+            if not t or t["estado"] not in dbmod.ACTIVOS:
+                self.db.borrar_meta(f"slot:{s.nombre}")
+                continue
+            s.tarea, s.intento, s.log, s.inicio = t, d["intento"], d["log"], d["inicio"]
+            s.worktree, s.fase, s.detalle = d["worktree"], d["fase"], d.get("detalle", "")
+            s.verif_nombre, s.reasignar_a = d.get("verif_nombre", ""), d.get("reasignar_a")
+            s.parada = tuple(d["parada"]) if d.get("parada") else None
+            base = os.path.join(self.estado_dir, f"{s.prefijo}-{t['id']}")
+            s.proc = Seguimiento(base + ".vivo.json", base + ".json", s.inicio)
+            if s.fase == "verificando":
+                v = os.path.join(self.estado_dir, f"verificacion-{s.verif_nombre}")
+                s.verif = Seguimiento(v + ".vivo.json", v + ".json", s.inicio, verificacion=True)
+            retomadas.add(t["id"])
+            self._ev("arranque", f"{s.nombre}: retoma {t['id']} ({s.fase}); el ejecutor siguió trabajando", t["id"],
+                     s.nombre)
+        return retomadas
 
     # ------------------------------------------------------------------------------------------- control
     @property
@@ -225,7 +298,13 @@ class Supervisor:
                     f.write(motivo)
                 slot.fase, slot.detalle = "deteniendo", motivo
             if slot.verif and slot.verif.poll() is None:
-                ui.matar_arbol(slot.verif)
+                if isinstance(slot.verif, Seguimiento):  # de antes de un reinicio: se le pide por archivo
+                    with open(os.path.join(self.estado_dir, f"verificacion-{slot.verif_nombre}.detener"), "w",
+                              encoding="utf-8") as f:
+                        f.write(motivo)
+                else:
+                    ui.matar_arbol(slot.verif)
+            self._guardar_slot(slot)
 
     def detener_todo(self, motivo="pedido por el usuario", tipo="usuario"):
         self.pausar(motivo)
@@ -241,8 +320,12 @@ class Supervisor:
         self._hilo.start()
         return self._hilo
 
-    def parar(self):
+    def parar(self, esperar=False):
+        """Detiene el bucle del supervisor (no a los ejecutores). Con esperar, hasta que termine su vuelta en curso:
+        así un reinicio en caliente no corta un lanzamiento a la mitad."""
         self._parar.set()
+        if esperar and self._hilo and self._hilo is not threading.current_thread():
+            self._hilo.join(timeout=60)
 
     def _bucle(self, cada):
         self._ev("supervisor", f"Supervisor en marcha con {len(self.slots)} ejecutor(es): "
@@ -399,6 +482,7 @@ class Supervisor:
                                   stderr=subprocess.DEVNULL, creationflags=flags)
         s.tarea, s.log, s.inicio, s.worktree = self.db.tarea(tarea["id"]), log, time.time(), wt
         s.fase, s.detalle, s.parada = "trabajando", f"{tarea['id']} · intento {n}", None
+        self._guardar_slot(s)
         self._ev("lanzado", f"{s.nombre} toma {tarea['id']} (intento {n}/{self.max_intentos}): {tarea['titulo']}",
                  tarea["id"], s.nombre)
 
@@ -458,6 +542,7 @@ class Supervisor:
                                    stderr=subprocess.DEVNULL)
         s.verif_nombre = nombre
         s.fase, s.detalle = "verificando", f"{s.tarea['id']} · pruebas del proyecto"
+        self._guardar_slot(s)
         self.db.actualizar(s.tarea["id"], estado="verificando")
         self._ev("verificando", f"{s.tarea['id']}: verificando en el worktree de {s.nombre}", s.tarea["id"], s.nombre)
 
@@ -641,6 +726,7 @@ class Supervisor:
             pass
         s.proc = s.verif = None
         s.tarea, s.intento, s.fase, s.detalle, s.parada, s.reasignar_a = None, None, "libre", "", None, None
+        self._guardar_slot(s)
 
     # ------------------------------------------------------------------------------------------- auxiliares
     def _identidad(self, wt):
@@ -683,15 +769,31 @@ class Supervisor:
 # ----------------------------------------------------------------------------------------------- comandos
 
 def correr_sin_interfaz():
-    sup = Supervisor()
-    ultimo = (sup.db.eventos(0, 1) or [{"id": 0}])[-1]["id"]
+    import recarga
+    base = dbmod.abrir(ui.DATOS)
+    ultimo = (base.eventos(0, 1) or [{"id": 0}])[-1]["id"]  # antes de crear el supervisor: se ven sus avisos de arranque
+    sup = Supervisor(base=base)
     imprimir = lambda e: print(f"{time.strftime('%H:%M:%S', time.localtime(e['ts']))}  {e['texto']}", flush=True)  # noqa: E731
+    vig = recarga.Vigilante(sup.datos)
     sup.iniciar()
+    ultima_revision = 0.0
     try:
         while not sup.terminado:
             for e in sup.db.eventos(ultimo):
                 ultimo = e["id"]
                 imprimir(e)
+            if time.time() - ultima_revision >= 1:
+                ultima_revision = time.time()
+                r = vig.revisar()
+                if r and r[0] == "error":
+                    sup._ev("error", f"Código nuevo con error; sigo con la versión que corre: {r[1]}")
+                elif r:
+                    sup._ev("actualizacion", f"Harness actualizado ({', '.join(r[1])}): se reinicia en caliente; "
+                                             f"{len(sup.ocupados())} ejecutor(es) siguen trabajando")
+                    sup.parar(esperar=True)
+                    for e in sup.db.eventos(ultimo):
+                        imprimir(e)
+                    return recarga.REINICIAR
             time.sleep(0.3)
     except KeyboardInterrupt:
         sup.detener_todo("Ctrl+C en la terminal", "salida")
