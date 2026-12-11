@@ -1393,6 +1393,45 @@ def prueba_cli_generica_y_ejecutores_dinamicos():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_instrucciones_lecciones_y_pendientes():
+    """Instrucciones base + del proyecto antes de cada tarea; una LECCIÓN propuesta va a LECCIONES.md y, aprobada,
+    entra en la base desde la próxima tarea; «pendientes» resume lo que necesita al orquestador."""
+    base = copia()
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [("Uno", "FALSO: leccion Corre check.py antes de editar",
+                                                              ["falso/T001.md"])])
+        open(os.path.join(base, "instrucciones.md"), "w", encoding="utf-8").write("Proyecto: usa tabuladores.\n")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        assert cod == 0, out[-1200:]
+        prompt = open(os.path.join(repo, "Prompts", next(x for x in os.listdir(os.path.join(repo, "Prompts")))),
+                      encoding="utf-8").read()
+        assert "Reglas del harness" in prompt and "Proyecto: usa tabuladores." in prompt and "LECCIÓN:" in prompt, prompt
+        cod, out = correr(base, "supervisor.py", "lecciones")
+        assert cod == 0 and "1. [T001 · Falso A] Corre check.py antes de editar" in out, out
+        cod, out = correr(base, "supervisor.py", "pendientes")
+        assert "POR REVISAR (1)" in out and "T001" in out and "LECCIONES PROPUESTAS (1)" in out, out
+        cod, out = correr(base, "supervisor.py", "leccion-aprobar", "1")
+        assert cod == 0 and "aprobada" in out, out
+        assert "- Corre check.py antes de editar _(de T001" in open(
+            os.path.join(base, "config", "instrucciones", "base.md"), encoding="utf-8").read()
+        assert "- [x]" in open(os.path.join(base, "LECCIONES.md"), encoding="utf-8").read()
+        cod, out = correr(base, "supervisor.py", "leccion-aprobar", "1")
+        assert cod != 0 and "no hay una lección pendiente" in out, out
+        # La lección aprobada llega a la próxima tarea.
+        open(os.path.join(base, "entrada", "dos.md"), "w", encoding="utf-8").write(
+            "# Dos\n- Archivos: falso/T002.md\n```text\nhaz dos\n```\n")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        p2 = next(x for x in os.listdir(os.path.join(repo, "Prompts")) if x.endswith("T002.md"))
+        assert "Corre check.py antes de editar" in open(os.path.join(repo, "Prompts", p2), encoding="utf-8").read()
+        for t in ("T001", "T002"):
+            correr(base, "supervisor.py", "veredicto", t, "acepta", "bien")
+        cod, out = correr(base, "supervisor.py", "pendientes")
+        assert "COLA VACÍA" in out, out
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def main():
     sys.path.insert(0, RAIZ)
     from harness.comun import ui

@@ -77,7 +77,8 @@ INSTRUCCION_ENTREGA = ("Al terminar, escribe al final de tu respuesta exactament
                        "No hagas commit ni cambies de rama: el harness integra y verifica.\n"
                        "Si hay muchas imágenes o archivos parecidos: cuéntalos, revisa una muestra de 5 como máximo y "
                        "amplía solo si lo justificas en DUDA.")
-RE_ENTREGA = re.compile(r"^\s*(DECISI[OÓ]N|DUDA|PENDIENTE)\s*:\s*(.+)$", re.M | re.I)
+RE_ENTREGA = re.compile(r"^\s*(DECISI[OÓ]N|DUDA|PENDIENTE|LECCI[OÓ]N)\s*:\s*(.+)$", re.M | re.I)
+NADA = {"ninguna", "ninguno", "nada", "-", "—", "no", "n/a"}
 MAX_TRASPASO = 700  # caracteres del resumen de un fallo que pasan al siguiente intento
 # Señales de falta de cuota en el estado o la respuesta de una CLI (Gemini/agy, Claude Code, OpenCode...).
 RE_CUOTA = re.compile(r"quota|cuota|rate.?limit|\b429\b|usage limit|resource.?exhausted|credit balance|"
@@ -184,7 +185,8 @@ def entrega_de(respuesta):
     out = {}
     for m in RE_ENTREGA.finditer(respuesta or ""):
         clave = m.group(1).upper().replace("Ó", "O")
-        out[{"DECISION": "decision", "DUDA": "duda", "PENDIENTE": "pendiente"}[clave]] = m.group(2).strip()[:300]
+        out[{"DECISION": "decision", "DUDA": "duda", "PENDIENTE": "pendiente",
+             "LECCION": "leccion"}[clave]] = m.group(2).strip()[:300]
     return out
 
 
@@ -537,11 +539,32 @@ class Supervisor:
             traspaso.append("- Los cambios de los intentos anteriores están en tu worktree (en archivos o en commits "
                             "provisionales de la rama): revísalos antes de seguir.")
             partes.append("\n".join(traspaso))
-        partes.append(INSTRUCCION_ENTREGA)
-        texto = "\n\n".join(partes)
+        texto = "\n\n".join(self._instrucciones() + partes)
         conf = (self.cfg.get("ejecutores") or {}).get(s.cli, {})
         estilo = ui.texto_estilo(self.cfg, conf) if s.cli != "falso" else ""
         return f"{estilo}\n\n{texto}".strip() if estilo else texto
+
+    def _instrucciones(self):
+        """Lo que va antes de cada tarea: la base del harness (config/instrucciones/base.md, igual para todos los
+        proyectos, con las lecciones que aprobaste) y lo propio del proyecto (<datos>/instrucciones.md, si existe).
+        Se leen en cada lanzamiento: un cambio rige desde la próxima tarea."""
+        out = []
+        for ruta in (rutas.archivo("config", "instrucciones", "base.md"), os.path.join(self.datos, "instrucciones.md")):
+            texto = self._leer(ruta).strip()
+            if texto.endswith("## Lecciones aprobadas"):  # sin lecciones todavía: el título solo no aporta
+                texto = texto[: -len("## Lecciones aprobadas")].strip()
+            if texto:
+                out.append(texto)
+        return out or [INSTRUCCION_ENTREGA]
+
+    def _anotar_leccion(self, s, entrega):
+        """La LECCIÓN que propuso el ejecutor va a <datos>/LECCIONES.md; el usuario decide si pasa a la base."""
+        texto = (entrega.get("leccion") or "").strip()
+        if not texto or texto.lower().strip(" .«»\"") in NADA:
+            return
+        anotar_leccion(self.datos, texto, s.tarea["id"], s.nombre)
+        self._ev("leccion", f"{s.tarea['id']}: {s.nombre} propone una lección (flujo.cmd lecciones)", s.tarea["id"],
+                 s.nombre)
 
     def _archivar_prompt(self, s, tarea, n, texto):
         """Prompts/prompts-<fecha>-<tarea>[-<n>].md en el repo del proyecto: lo que se envió, tal cual."""
@@ -621,6 +644,7 @@ class Supervisor:
         entrega = entrega_de(self._leer(est.get("respuesta"))) or entrega_del_registro(s.log)
         if entrega:
             self.db.poner_entrega(s.intento, entrega)
+            self._anotar_leccion(s, entrega)
         if s.parada:
             tipo, motivo = s.parada
             if tipo == "tiempo":
@@ -914,6 +938,100 @@ class Supervisor:
         self.db.evento(tipo, texto, tarea, ejecutor)
 
 
+# ----------------------------------------------------------------------------------------------- lecciones
+CABECERA_LECCIONES = ("# Lecciones propuestas por los ejecutores\n\n"
+                      "Las anota el harness desde la línea LECCIÓN de cada entrega. Tú decides: "
+                      "«flujo.cmd leccion-aprobar <n>» la pasa a las instrucciones base (config/instrucciones/base.md) "
+                      "y «flujo.cmd leccion-descartar <n>» la descarta.\n\n")
+RE_LECCION = re.compile(r"^- \[( |x|-)\] (\S+) · (\S+) · ([^:]+): (.+)$")
+
+
+def _lecciones(datos):
+    path = os.path.join(datos, "LECCIONES.md")
+    try:
+        with open(path, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except OSError:
+        lineas = []
+    return path, lineas
+
+
+def anotar_leccion(datos, texto, tarea, ejecutor):
+    path, lineas = _lecciones(datos)
+    if any(texto in x for x in lineas):
+        return  # ya está (otro intento la repitió)
+    with open(path, "a", encoding="utf-8") as f:
+        if not lineas:
+            f.write(CABECERA_LECCIONES)
+        f.write(f"- [ ] {datetime.date.today().isoformat()} · {tarea} · {ejecutor}: {texto.replace(chr(10), ' ')}\n")
+
+
+def listar_lecciones(datos, todas=False):
+    """[(n, estado, fecha, tarea, ejecutor, texto)]: n es el número para aprobar o descartar."""
+    _, lineas = _lecciones(datos)
+    out = []
+    for linea in lineas:
+        m = RE_LECCION.match(linea)
+        if m:
+            fila = (len(out) + 1, *m.groups())
+            out.append(fila)
+    return out if todas else [x for x in out if x[1] == " "]
+
+
+def decidir_leccion(datos, n, aprobar):
+    path, lineas = _lecciones(datos)
+    todas = listar_lecciones(datos, todas=True)
+    if not 1 <= n <= len(todas) or todas[n - 1][1] != " ":
+        raise ValueError(f"no hay una lección pendiente con el número {n} (mira «flujo.cmd lecciones»)")
+    _, _, fecha, tarea, ejecutor, texto = todas[n - 1]
+    vistas = 0
+    for i, linea in enumerate(lineas):
+        if RE_LECCION.match(linea):
+            vistas += 1
+            if vistas == n:
+                lineas[i] = linea.replace("- [ ]", "- [x]" if aprobar else "- [-]", 1)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lineas) + "\n")
+    if aprobar:
+        base = rutas.archivo("config", "instrucciones", "base.md")
+        with open(base, "a", encoding="utf-8") as f:
+            f.write(f"- {texto} _(de {tarea}, {fecha})_\n")
+        return f"Lección {n} aprobada: va en las instrucciones base desde la próxima tarea"
+    return f"Lección {n} descartada"
+
+
+# ----------------------------------------------------------------------------------------------- pendientes
+def pendientes(base, cfg, datos):
+    """Lo único que tiene que mirar el orquestador, en pocas líneas: qué revisar, qué está bloqueado y si hay que
+    planear. Así no lee el tablero, los registros ni la cola entera."""
+    repo = os.path.abspath(cfg.get("repo") or ".")
+    rama_base = (cfg.get("supervisor") or {}).get("rama_base") or cfg.get("rama_principal") or "main"
+    out = []
+    revisar = base.tareas("por_revisar")
+    bloqueadas = base.tareas("bloqueada", "fallida")
+    if revisar:
+        out.append(f"POR REVISAR ({len(revisar)}): lee la auditoría y el diff; luego «flujo.cmd veredicto <tarea> "
+                   "acepta|corrige|descarta \"motivo\"»")
+        for t in revisar:
+            aud = os.path.relpath(auditoria.ruta(repo, t["id"]), repo)
+            stat = (auditoria._git(repo, "diff", "--shortstat", f"{rama_base}...{t.get('rama') or 'tarea/' + t['id']}")
+                    or "sin cambios").strip()
+            out.append(f"  {t['id']}  {t['titulo']}  ·  {stat}  ·  {aud}")
+    if bloqueadas:
+        out.append(f"BLOQUEADAS ({len(bloqueadas)}): decide (corrige, reasigna o descarta)")
+        for t in bloqueadas:
+            out.append(f"  {t['id']}  {t['titulo']}  ·  {(t.get('nota') or '').splitlines()[0][:120] if t.get('nota') else ''}")
+    lecciones = listar_lecciones(datos)
+    if lecciones:
+        out.append(f"LECCIONES PROPUESTAS ({len(lecciones)}): las decide el usuario (flujo.cmd lecciones)")
+    activas = base.tareas("pendiente", "corriendo", "verificando")
+    if not activas and not revisar and not bloqueadas:
+        out.append("COLA VACÍA: planea las siguientes tareas (entrada/*.md)")
+    elif not out:
+        out.append(f"Nada para ti: {len(activas)} tarea(s) en curso o en cola.")
+    return "\n".join(out)
+
+
 # ----------------------------------------------------------------------------------------------- ejecutores y CLIs
 def _leer_config(datos):
     path = os.path.join(datos, "config.json")
@@ -1076,6 +1194,12 @@ def main(argv=None):
     g.add_argument("ejecutor", help="nombre o CLI; «cualquiera» para el que convenga")
     g.add_argument("motivo", nargs="?", default="pedido del orquestador")
     g.add_argument("--ya", action="store_true", help=argparse.SUPPRESS)  # aceptado; ya es el comportamiento
+    sub.add_parser("pendientes", help="lo que necesita al orquestador: por revisar, bloqueadas, cola vacía")
+    sub.add_parser("lecciones", help="las lecciones que propusieron los ejecutores y esperan tu decisión")
+    la = sub.add_parser("leccion-aprobar", help="pasa una lección a las instrucciones base")
+    la.add_argument("n", type=int)
+    ld = sub.add_parser("leccion-descartar", help="descarta una lección propuesta")
+    ld.add_argument("n", type=int)
     au = sub.add_parser("auditoria", help="escribe (o reescribe) la auditoría de una tarea y muestra dónde quedó")
     au.add_argument("tarea")
     v = sub.add_parser("veredicto", help="el veredicto del orquestador, escrito en la auditoría que ya existe")
@@ -1141,6 +1265,13 @@ def main(argv=None):
             sup_cfg = cfg.get("supervisor") or {}
             print(auditoria.escribir(base, t, os.path.abspath(cfg.get("repo") or "."),
                                      sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"))
+        elif a.cmd == "pendientes":
+            print(pendientes(base, cfg, ui.DATOS))
+        elif a.cmd == "lecciones":
+            ls = listar_lecciones(ui.DATOS)
+            print("\n".join(f"{n}. [{t} · {e}] {x}" for n, _, _, t, e, x in ls) if ls else "No hay lecciones pendientes.")
+        elif a.cmd in ("leccion-aprobar", "leccion-descartar"):
+            print(decidir_leccion(ui.DATOS, a.n, a.cmd == "leccion-aprobar"))
         elif a.cmd == "veredicto":
             print(dar_veredicto(base, cfg, a.tarea, a.decision, a.motivo))
         elif a.cmd == "ejecutor-agregar":
@@ -1159,7 +1290,7 @@ def main(argv=None):
     except ValueError as e:
         sys.exit(str(e))
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
-                 "ejecutor-quitar", "cli-agregar"):
+                 "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar"):
         return 0
     elif a.cmd == "cola":
         for x in base.tareas():

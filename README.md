@@ -22,8 +22,8 @@ una interfaz de terminal.
 | `harness/interfaz/` | La interfaz de Textual (`app.py`) |
 | `harness/hooks/` | Hooks de Claude Code: estado de sesiones (`sesion.py`), muestra de imágenes (`limite_lecturas.py`) y los del flujo anterior |
 | `harness/legado/` | El tablero anterior (`dispatch.py`) |
-| `config/` | Lo que leen las CLIs: reglas de comandos para Claude y el plugin «caveman» de AGY |
-| `docs/` | `INSTALAR.md` (instalar y usar), `flujo-autonomo.md` (el protocolo), `ARQUITECTURA.md` (cómo está hecho) |
+| `config/` | Lo que leen las CLIs: instrucciones base (`instrucciones/base.md`), reglas de comandos para Claude y el plugin «caveman» de AGY |
+| `docs/` | `INSTALAR.md` (instalar y usar), `flujo-autonomo.md` (el protocolo), `ARQUITECTURA.md` (cómo está hecho), `PLAN-mecanizacion.md` (próximo paso propuesto) |
 | `pruebas/` | Las pruebas del harness, con ejecutores falsos |
 
 Los datos de cada proyecto (`config.json`, `flujo.db`, `estado/`, `logs/`, `entrada/`) van en su carpeta de datos, nunca

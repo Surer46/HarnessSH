@@ -86,6 +86,7 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 | Lo mismo desde la terminal | `flujo.cmd entrada <archivo.md>` o `flujo.cmd tarea "título" --desc "..." --ejecutor Gemini --archivos src/a.py` |
 | Emergencia: pasar una tarea a otro ejecutor | `flujo.cmd asignar T003 Claude "motivo"`. Si corre, se detiene limpio y su avance (commit provisional en `tarea/T003`) pasa al otro; no gasta intento. `cualquiera` en lugar del nombre: el que convenga |
 | Ejecutor sin cuota | automático: su avance pasa a otro (`respaldo` en config.json) y él queda fuera `espera_cuota_min`; `flujo.cmd reactivar <ejecutor>` lo regresa antes |
+| Qué necesita de mí (lo primero en cada sesión) | `flujo.cmd pendientes`: qué revisar (con su auditoría y el tamaño del diff), qué está bloqueado, si hay lecciones esperando y si la cola quedó vacía (hay que planear). Unas líneas: no hace falta leer el tablero ni los registros |
 | Ver la cola | `flujo.cmd cola` |
 | Auditoría de una tarea | automática al quedar «por revisar», «bloqueada» o «aceptada»: `Auditorias/auditoria-<fecha>-<tarea>.md` en el repo del proyecto, con estado y motivo, rama y commit, cada intento (ejecutor, modelo, resultado, duración, tokens o «no reportado», verificación), `git diff --stat`, permisos negados, DECISIÓN/DUDA/PENDIENTE del ejecutor y los prompts enviados. **El orquestador no crea otra auditoría ni la reescribe a mano:** lee la existente y deja su veredicto con el comando de abajo. `flujo.cmd auditoria T003` la regenera y dice dónde está |
 | Veredicto del orquestador | `flujo.cmd veredicto T003 acepta "motivo"` (o `corrige`: vuelve a la cola con el motivo como traspaso; o `descarta`). Se escribe en la última sección de la auditoría existente; nunca en un archivo nuevo |
@@ -96,6 +97,21 @@ Cola), `d` detiene, `p` pausa, `q` sale (las tareas en curso vuelven a la cola).
 La interfaz tiene cuatro pestañas fijas (1 Tablero, 2 Ejecutores, 3 Cola, 4 Auditorías), sin importar cuántos
 ejecutores tenga el proyecto. En Ejecutores hay una lista con todos; se cambia de uno a otro con `[` y `]`, con la rueda
 del ratón o con un clic. En ventanas angostas, la lista se vuelve un selector de una línea (◀ ▶).
+
+### Instrucciones y lecciones
+
+- **Base, igual para todos los proyectos:** `config/instrucciones/base.md`. Trae las reglas del harness, el formato de
+  la entrega (DECISIÓN, DUDA, PENDIENTE, LECCIÓN) y las lecciones aprobadas.
+- **Del proyecto:** `<datos>/instrucciones.md`, opcional, por ejemplo con el estilo del código o los comandos propios.
+- **Orden en cada prompt:** las dos van antes de cada tarea, en ese orden. Se leen en cada lanzamiento, así que un
+  cambio rige desde la próxima tarea.
+- **Lecciones:** si un ejecutor deja `LECCIÓN: ...` en su entrega, el harness la anota en `<datos>/LECCIONES.md`. Las
+  decide el usuario:
+  - `flujo.cmd lecciones` las lista;
+  - `flujo.cmd leccion-aprobar <n>` la pasa a la base;
+  - `flujo.cmd leccion-descartar <n>` la descarta.
+
+  Los ejecutores no escriben en la base ni en el harness.
 
 ### Ejecutores y CLIs nuevas (sin tocar código)
 

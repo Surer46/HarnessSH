@@ -12,6 +12,7 @@ Instrucciones dentro del prompt (un renglón cada una, opcionales):
                           (FLUJO_EJECUTOR, lo pone el supervisor); sin nombre, cualquiera
   FALSO: segundos <n>     duración aproximada del turno (por omisión 6)
   FALSO: imagenes <n>     lee n imágenes (para probar la muestra máxima)
+  FALSO: leccion <texto>  propone esa lección en su entrega
   FALSO: lento <n> [nombre]   tras la primera edición espera n segundos de verdad (aunque FLUJO_FALSO_VEL sea 0);
                           con nombre, solo ese ejecutor
   TAREA: <id>             nombre de la tarea (lo pone el supervisor)
@@ -92,7 +93,9 @@ def main():
     e(tipo="tool", id="c1", nombre="Bash", params={"command": "pruebas del proyecto"})
     pausa(0.2)
     e(tipo="tool_fin", id="c1")
-    e(tipo="texto", texto="Listo.\nDECISIÓN: cambio mínimo en un archivo.\nDUDA: ninguna.\nPENDIENTE: nada.")
+    leccion = ins.get("leccion") or "ninguna"
+    e(tipo="texto", texto=f"Listo.\nDECISIÓN: cambio mínimo en un archivo.\nDUDA: ninguna.\nPENDIENTE: nada.\n"
+                          f"LECCIÓN: {leccion}")
     pausa(0.1)
 
     falla = "falla" in ins

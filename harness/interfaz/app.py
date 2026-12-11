@@ -37,7 +37,8 @@ from textual.widgets.option_list import Option
 from harness.comun import estilo, ui
 from harness.ejecutores import ejecutor
 from harness.nucleo import auditoria, recarga
-from harness.nucleo.supervisor import Supervisor, agregar_ejecutor, dar_veredicto, resolver_ejecutor
+from harness.nucleo.supervisor import (Supervisor, agregar_ejecutor, dar_veredicto, listar_lecciones,
+                                       resolver_ejecutor)
 
 MAX_RENGLONES = 800   # historial por ejecutor
 FPS = 30
@@ -867,6 +868,7 @@ class FlujoApp(App):
             self.ultimo_evento = nuevos[-1]["id"]
             self.eventos = (self.eventos + nuevos)[-60:]
         self._cache["tareas"] = db.tareas()
+        self._cache["lecciones"] = len(listar_lecciones(self.sup.datos))
         self._cache["consumo"] = db.consumo()
         tabla = self.query_one("#cola", DataTable)
         intentos = {}
@@ -1098,8 +1100,11 @@ class FlujoApp(App):
         # Para ti: un renglón por tarea; si no caben, «… y N más».
         caja = panel.query_one("#parati", Caja)
         bloq = [x for x in tareas if x["estado"] == "bloqueada"]
-        if not bloq:
+        n_lec = self._cache.get("lecciones", 0)
+        if not bloq and not n_lec:
             pt = [estilo.pinta("tenue", "Nada pendiente.")]
+        elif not bloq:
+            pt = []
         else:
             cabe = caja.alto if len(bloq) <= caja.alto else caja.alto - 1
             pt = []
@@ -1109,6 +1114,9 @@ class FlujoApp(App):
                           + (estilo.pinta("tenue", " · " + nota) if nota else ""))
             if len(bloq) > cabe:
                 pt.append(estilo.pinta("tenue", f"… y {len(bloq) - cabe} más (pestaña Cola)"))
+        if n_lec:
+            pt.insert(0, f"{estilo.pinta('marca_clara', '✎')} {estilo.pinta('texto', f'{n_lec} lección(es) propuesta(s)')}"
+                         f"{estilo.pinta('tenue', ' · flujo.cmd lecciones')}")
         caja.poner(pt, f"Para ti · {len(bloq)}" if bloq else "Para ti")
         # Eventos: los últimos que caben, el más nuevo abajo.
         caja = panel.query_one("#eventos", Caja)
