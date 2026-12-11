@@ -1,4 +1,8 @@
-# Plan: mini harness (satélite) que colabora por GitHub (propuesta)
+# Plan: mini harness (satélite) que colabora por GitHub
+
+_Implementado el 2026-12-11 (S1 a S6). Cómo se usa: «Mini harness» en `INSTALAR.md`. Decisiones del usuario: trabajo
+propio permitido (siempre pasa por el veredicto del orquestador), revisión cada 2 minutos, y el repositorio del harness
+lo crea el usuario al final. Probado con un remoto local y tres máquinas a la vez. Falta probarlo contra GitHub real._
 
 ## Propósito
 

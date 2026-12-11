@@ -1641,6 +1641,90 @@ def prueba_mini_harness_principal_y_dos_satelites():
             shutil.rmtree(b, ignore_errors=True)
 
 
+def prueba_satelite_unirse_trabajo_propio_y_externos():
+    """«satelite registrar» y «satelite unirse» preparan las dos puntas; el trabajo propio del satélite llega al
+    principal, se verifica aquí y queda por revisar; lo que un satélite anuncia que toca no se asigna."""
+    sys.path.insert(0, RAIZ)
+    from harness.nucleo import db as dbmod
+    d = tempfile.mkdtemp(prefix="flujo-externos-")
+    try:
+        b = dbmod.Base(os.path.join(d, "flujo.db"))
+        b.agregar("toca a", archivos=["a/"])
+        assert b.siguiente("X", "falso", externos=[["a/x.py"]]) is None
+        assert b.siguiente("X", "falso", externos=[["b/"]])["titulo"] == "toca a"
+        b.cerrar()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    P, A = copia(), copia()
+    try:
+        repo = proyecto_con_limites(P, ["Falso A"], {"intentos_sin_avance": 0}, [])
+        remoto = os.path.join(P, "remoto.git")
+        g = lambda *a, cwd=repo: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True,  # noqa: E731
+                                                encoding="utf-8", errors="replace")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remoto], check=True, capture_output=True)
+        g("remote", "add", "origin", remoto)
+        g("push", "-q", "origin", "main")
+        cod, out = correr(P, "supervisor.py", "satelite", "registrar", "Ana", "--alias", "ana")
+        assert cod == 0 and "registrado" in out, out
+        config(P, lambda c: c["coordinacion"].update(intervalo_s=0.5))
+        shutil.rmtree(os.path.join(A, "repo"))
+        config(A, lambda c: c.__setitem__("repo", ""))
+        cod, out = correr(A, "supervisor.py", "satelite", "unirse", remoto, "--nombre", "Ana", "--carpeta",
+                          os.path.join(A, "repo"))
+        assert cod == 0 and "satélite «Ana»" in out and os.path.isdir(os.path.join(A, "repo", ".git")), out
+
+        def ajustar(c):
+            assert c["rol"] == "satelite" and c["satelite"]["nombre"] == "Ana", c
+            c["coordinacion"].update(intervalo_s=0.5, esperar=False)
+            c["verificacion"].update(pruebas=[sys.executable, "check.py"], compilar=[], variantes=[], candado="",
+                                     interfaz=[])
+            c["supervisor"] = {"ejecutores": [{"nombre": "Falso X", "cli": "falso"}], "worktrees": os.path.join(A, "wt")}
+        config(A, ajustar)
+        cod, out = correr(A, "supervisor.py", "tarea", "Propia de Ana", "--archivos", "falso/")
+        assert cod == 0 and out.strip() == "S-ana-001", out  # sus números no chocan con los del principal
+        cod, out = correr(A, "supervisor.py", "correr", timeout=180)
+        assert cod == 0 and "S-ana-001: resultado subido para el principal (por_revisar)" in out, out[-1500:]
+        cod, out = correr(P, "supervisor.py", "correr", timeout=180)
+        assert cod == 0 and "trabajo propio de Ana" in out, out[-1500:]
+        t = leer_base(P, "SELECT * FROM tareas WHERE id='S-ana-001'")[0]
+        assert t["estado"] == "por_revisar" and t["ejecutor"] == "Ana", t
+        it = leer_base(P, "SELECT * FROM intentos WHERE tarea='S-ana-001'")[0]
+        assert it["cli"] == "satelite" and it["total"] == 1540, it
+        assert "propio/" not in g("ls-tree", "-r", "--name-only", "flujo/coord/ana", cwd=remoto).stdout  # ya no en curso
+    finally:
+        for b_ in (P, A):
+            subprocess.run(["git", "-C", os.path.join(b_, "repo"), "worktree", "prune"], capture_output=True)
+            shutil.rmtree(b_, ignore_errors=True)
+
+
+def prueba_harness_se_actualiza_desde_su_repositorio():
+    """Un harness clonado de su repositorio se pone al día solo (fast-forward); nunca encima de cambios locales."""
+    sys.path.insert(0, RAIZ)
+    from harness.nucleo import satelites as sat
+    d = tempfile.mkdtemp(prefix="flujo-harness-repo-")
+    try:
+        g = lambda cwd, *a: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True)  # noqa: E731
+        bare, c1, c2 = (os.path.join(d, x) for x in ("h.git", "c1", "c2"))
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", bare], check=True, capture_output=True)
+        id_ = ["-c", "user.name=p", "-c", "user.email=p@p"]
+        subprocess.run(["git", "clone", "-q", bare, c2], capture_output=True)
+        open(os.path.join(c2, "x.py"), "w").write("v = 0\n")
+        g(c2, "add", "-A"); g(c2, *id_, "commit", "-qm", "v0"); g(c2, "push", "-q", "origin", "HEAD:main")
+        subprocess.run(["git", "clone", "-q", bare, c1], capture_output=True)  # el harness instalado desde su repo
+        open(os.path.join(c2, "x.py"), "w").write("v = 1\n")
+        g(c2, *id_, "commit", "-qam", "v1"); g(c2, "push", "-q", "origin", "HEAD:main")
+        assert sat.actualizar_harness(c1)[0] == "actualizado" and open(os.path.join(c1, "x.py")).read() == "v = 1\n"
+        assert sat.actualizar_harness(c1)[0] == "al día"
+        open(os.path.join(c2, "x.py"), "w").write("v = 2\n")
+        g(c2, *id_, "commit", "-qam", "v2"); g(c2, "push", "-q", "origin", "HEAD:main")
+        open(os.path.join(c1, "x.py"), "w").write("v = local\n")  # cambio local: no se pisa
+        estado, texto = sat.actualizar_harness(c1)
+        assert estado == "no" and "cambios locales" in texto and open(os.path.join(c1, "x.py")).read() == "v = local\n"
+        assert sat.actualizar_harness(d)[0] == "sin repositorio"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def main():
     sys.path.insert(0, RAIZ)
     from harness.comun import ui

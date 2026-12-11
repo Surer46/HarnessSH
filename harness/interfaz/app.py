@@ -1063,6 +1063,8 @@ class FlujoApp(App):
             f" de {sup.tope_dia:,}".replace(",", " ") if sup.tope_dia else "") + (f" · {sin} sin reportar" if sin else "")
         pub = publicar.config_publicar(self.sup.cfg)
         sube = estilo.pinta("tenue", f"   ↑ publica en {pub['remoto']}/{pub['rama']}") if pub["activo"] else ""
+        if sup.rol == "satelite":
+            sube = estilo.pinta("tenue", f"   satélite «{sup.mi_nombre}» · revisa GitHub cada {sup.intervalo:.0f} s")
         izq = (f"{estilo.pinta('marca', '▌')} {estilo.pinta('texto', 'FLUJO')} "
                f"{estilo.pinta('tenue', '· ' + self.sup.cfg.get('proyecto', ''))}   {est}{sube}")
         der = estilo.pinta("tenue", f"{tokens}   {time.strftime('%H:%M:%S')}")

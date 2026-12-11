@@ -116,6 +116,43 @@ herramienta y el resumen final). La salida completa queda en `logs/`.
 
 El tablero muestra cuántas corridas hizo el mecánico hoy y cuánto tiempo, con 0 tokens.
 
+### Mini harness: satélites que colaboran por GitHub
+
+Otra máquina, con su propio agente de IA, trabaja en el proyecto con este mismo harness en rol «satélite». Tiene el
+mismo ahorro, los mismos topes, la misma verificación y los mismos registros. **Solo funciona con GitHub (o
+cualquier remoto de git) de por medio.** El diseño completo está en `docs/PLAN-mini-harness.md`.
+
+| Para | Cómo |
+|---|---|
+| Registrar un satélite (en el principal) | `flujo.cmd satelite registrar Ana --alias ana "Claude de Ana"` |
+| Unirse como satélite (en la otra máquina, con su copia del harness) | `flujo.cmd satelite unirse <url del repo> --nombre Ana`: clona el proyecto si hace falta y deja la copia con rol satélite. Luego se define la verificación del proyecto en su `config.json` |
+| Asignarle una tarea | El mismo campo de siempre: `- Ejecutor: Ana` (nombre o alias). El modelo lo pone el satélite |
+| Trabajo propio del satélite | En su máquina, `flujo.cmd tarea ...` (o su interfaz). Sus tareas se numeran `S-ana-001`. Se anuncian al empezar, así el principal no asigna nada que las pise. Al terminar llegan al principal como «por revisar» |
+
+**Qué hace cada uno solo:**
+- **El principal** envía la tarea por su rama de coordinación (`flujo/coord/principal`) y detecta el resultado. Baja
+  la rama `tarea/<id>@ana`, **la verifica de nuevo** con su propia batería y la deja «por revisar». Después siguen el
+  veredicto y la publicación de siempre. Al integrar o descartar, borra la rama remota, la local y el archivo de la
+  tarea. Si el satélite no responde en el doble del tiempo máximo, la tarea pasa a «Para ti».
+- **El satélite** toma lo suyo, lo corre con su pipeline partiendo de lo último publicado (`origin/main`) y sube su
+  rama con los registros (prompt y auditoría con el sufijo `@ana`) y el resultado a su rama `flujo/coord/ana`.
+
+**Detección:** cada `coordinacion.intervalo_s` (120 por omisión), un `git ls-remote` sin bajar nada. Solo si cambió
+algo, hace `git fetch`. No gasta tokens.
+
+**Varias personas a la vez:** cada máquina escribe solo en su propia rama de coordinación, así que nadie se pisa al
+subir.
+
+**Confianza:**
+- Lo que llega de un satélite es un dato: se verifica de nuevo y lo decide el orquestador.
+- El satélite solo toma tareas si en el repositorio hay un principal registrado.
+- Con `coordinacion.principal_autor` (un correo), solo acepta tareas firmadas por ese autor.
+
+**Actualización del harness:** si el código del harness es un clon de su repositorio de GitHub, cada máquina se pone
+al día sola en cada revisión: avanza solo si no hay cambios locales, nunca los pisa. La actualización en caliente lo
+valida y lo aplica sin detener a nadie. Si un satélite usa otra versión principal del harness, el principal lo avisa.
+`harness.auto: false` lo desactiva.
+
 ### Publicar en GitHub (opcional, por proyecto)
 
 **Viene desactivado.** Se configura en la interfaz con la tecla `g`, o con `publicar` en `config.json`:

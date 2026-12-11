@@ -186,7 +186,7 @@ class Base:
                 return False
         return True
 
-    def siguiente(self, ejecutor, cli=None):
+    def siguiente(self, ejecutor, cli=None, externos=()):
         """La tarea pendiente de mayor prioridad que puede tomar ese ejecutor sin pisar archivos de las que corren.
         Una tarea con «ejecutor» solo la toma ese ejecutor (por nombre o por CLI). El mecánico solo toma tareas de
         comando y los ejecutores de IA solo tareas de IA; ninguna sale antes que sus dependencias."""
@@ -202,6 +202,8 @@ class Base:
                 if not self.dependencias_listas(t):
                     continue
                 if any(conflicto(t["archivos"], a["archivos"]) for a in activas):
+                    continue
+                if any(conflicto(t["archivos"], x) for x in externos):  # trabajo propio anunciado por un satélite
                     continue
                 return t
             return None

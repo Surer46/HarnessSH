@@ -12,7 +12,9 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   ├── harness/nucleo/supervisor.py         reparte, lanza, vigila, verifica, reintenta, audita, topes
   │     ├── db.py                          cola, intentos, eventos, valores sueltos (SQLite)
   │     ├── auditoria.py                   la auditoría de cada tarea
-  │     └── recarga.py                     actualización en caliente
+  │     ├── recarga.py                     actualización en caliente
+  │     ├── publicar.py                    integrar y subir lo aceptado a GitHub
+  │     └── satelites.py                   mini harness: coordinación por GitHub entre máquinas
   │
   ├── harness/ejecutores/ejecutor.py       un turno de un ejecutor (otro proceso por turno)
   │     └── adaptadores.py                 lo que cambia de una CLI a otra

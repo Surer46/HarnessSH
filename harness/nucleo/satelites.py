@@ -164,5 +164,29 @@ def borrar_rama_remota(repo, rama, remoto="origin"):
     return cod == 0 or "remote ref does not exist" in out, out
 
 
+def actualizar_harness(raiz, remoto="origin"):
+    """Si el código del harness es un clon de su repositorio, se pone al día solo con lo publicado (fast-forward).
+    Nunca pisa cambios locales: si los hay, o si la rama local tiene commits propios, no actualiza y lo dice. La
+    actualización en caliente (recarga.py) valida el código nuevo con su autoprueba antes de aplicarlo.
+    Devuelve (estado, texto): «sin repositorio», «al día», «actualizado» o «no»."""
+    if not os.path.exists(os.path.join(raiz, ".git")):
+        return "sin repositorio", ""
+    if _git(raiz, "remote", "get-url", remoto, timeout=20)[0]:
+        return "sin repositorio", ""
+    rama = _git(raiz, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
+    if _git(raiz, "fetch", "-q", remoto, rama)[0]:
+        return "no", f"no se pudo traer {remoto}/{rama}"
+    detras = int(_git(raiz, "rev-list", "--count", f"HEAD..{remoto}/{rama}")[1] or 0)
+    if not detras:
+        return "al día", ""
+    if int(_git(raiz, "rev-list", "--count", f"{remoto}/{rama}..HEAD")[1] or 0) \
+            or _git(raiz, "status", "--porcelain", "--untracked-files=no")[1].strip():
+        return "no", "hay cambios locales en el código del harness: se actualiza a mano"
+    cod, out = _git(raiz, "merge", "-q", "--ff-only", f"{remoto}/{rama}")
+    if cod:
+        return "no", out[-200:]
+    return "actualizado", _git(raiz, "rev-parse", "--short", "HEAD")[1]
+
+
 def ahora():
     return time.time()
