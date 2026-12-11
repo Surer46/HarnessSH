@@ -875,6 +875,10 @@ async def main():
         assert app.query_one(TabbedContent).active == "p-ej0"
         texto = "\n".join(app.seguidores[0].pant.renglones)
         assert "Edita" in texto and "SUCCESS" in texto, texto[-800:]
+        for ancho in (48, 30, 140):  # el banner se rehace al ancho real: nunca se parte en dos renglones
+            await pilot.resize_terminal(ancho, 44); await pilot.pause(0.4)
+            texto = app.query_one("#ej0 #banner-ej").render()
+            assert max(len(x) for x in texto.plain.splitlines()) <= ancho, (ancho, texto.plain)
         await pilot.press("tab"); await pilot.pause(0.2)
         assert app.query_one(TabbedContent).active == "p-ej1"
         estados = {t["id"]: t["estado"] for t in app.sup.db.tareas()}
@@ -895,6 +899,72 @@ asyncio.run(main())
         cod, out = correr(base, "pilot.py", timeout=300)
         assert cod == 0 and "interfaz ok" in out, out[-2500:]
     finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_escribir_la_tarea_la_asigna_y_emergencia_por_cuota():
+    """Un solo paso: el orquestador deja la tarea en entrada/ con su ejecutor y el harness la lanza. Si ese ejecutor
+    se queda sin cuota a mitad, el avance se guarda en la rama y otro ejecutor la termina sin gastar un intento."""
+    base = copia()
+    try:
+        repo = os.path.join(base, "repo")
+        open(os.path.join(repo, "check.py"), "w").write("print('1 passed')\n")
+        for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                     ["-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "inicio"]):
+            subprocess.run(["git", "-C", repo] + args, check=True, capture_output=True)
+
+        def ajustar(c):
+            c["repo"] = repo
+            c["verificacion"].update(pruebas=[sys.executable, "check.py"], compilar=[], variantes=[], candado="",
+                                     interfaz=[])
+            c["supervisor"] = {"ejecutores": [{"nombre": "Falso A", "cli": "falso"}, {"nombre": "Falso B", "cli": "falso"}],
+                               "worktrees": os.path.join(base, "wt"), "espera_cuota_min": 60}
+        config(base, ajustar)
+        entrada = os.path.join(base, "entrada")
+        os.makedirs(entrada)
+        tareas = {
+            "01.md": "# Uno\n- Ejecutor: falso b\n- Archivos: falso/T001.md\n```text\nhaz uno\n```\n",
+            "02.md": ("# Dos\n- Ejecutor: Falso A\n- Modelo: falso-2\n- Archivos: falso/T002.md\n"
+                      "```text\nFALSO: sin-cuota Falso A\nhaz dos\n```\n"),
+            "03.md": "# Sin prompt\n- Ejecutor: Falso A\n",
+            "04.md": "# Ejecutor raro\n- Ejecutor: Nadie\n```text\nx\n```\n",
+        }
+        for i, (nombre, texto) in enumerate(tareas.items()):
+            open(os.path.join(entrada, nombre), "w", encoding="utf-8").write(texto)
+            os.utime(os.path.join(entrada, nombre), (time.time() + i, time.time() + i))
+        cod, out = correr(base, "supervisor.py", "correr", timeout=240)
+        assert cod == 0 and "No queda trabajo" in out, out[-2000:]
+        assert "pasa a Falso B" in out, out[-2000:]
+        import sqlite3
+        cx = sqlite3.connect(os.path.join(base, "flujo.db"))
+        cx.row_factory = sqlite3.Row
+        t = {r["id"]: dict(r) for r in cx.execute("SELECT * FROM tareas")}
+        assert set(t) == {"T001", "T002"}, t
+        assert t["T001"]["ejecutor"] == "Falso B" and t["T001"]["estado"] == "por_revisar", t["T001"]
+        assert t["T002"]["estado"] == "por_revisar" and t["T002"]["ejecutor"] == "Falso B", (t["T002"], out[-1500:])
+        assert t["T002"]["max_intentos"] == 4, t["T002"]  # la emergencia no gasta un intento
+        it = [dict(r) for r in cx.execute("SELECT * FROM intentos WHERE tarea='T002' ORDER BY id")]
+        assert [(x["ejecutor"], x["estado"]) for x in it] == [("Falso A", "CUOTA"), ("Falso B", "SUCCESS")], it
+        assert it[0]["modelo"] == "falso-2" and it[1]["modelo"] == "falso-2", it
+        assert float(cx.execute("SELECT valor FROM meta WHERE clave='sin_cuota:Falso A'").fetchone()[0]) > time.time()
+        cx.close()
+        r = subprocess.run(["git", "-C", repo, "log", "tarea/T002", "--format=%s"], capture_output=True, text=True)
+        assert "WIP T002" in r.stdout and "T002: Dos" in r.stdout, r.stdout
+        r = subprocess.run(["git", "-C", repo, "show", "tarea/T002:falso/T002.md"], capture_output=True, text=True)
+        assert r.stdout.count("T002: cambio") == 2, r.stdout  # el avance de A más el de B
+        rech = sorted(os.listdir(os.path.join(entrada, "rechazadas")))
+        assert rech == ["03.md", "03.md.error.txt", "04.md", "04.md.error.txt"], rech
+        assert "no hay un ejecutor «Nadie»" in open(os.path.join(entrada, "rechazadas", "04.md.error.txt"), encoding="utf-8").read()
+        assert len(os.listdir(os.path.join(entrada, "procesadas"))) == 2
+        prompt = next(x for x in os.listdir(os.path.join(repo, "Prompts")) if x.endswith("T002.md"))
+        texto = open(os.path.join(repo, "Prompts", prompt), encoding="utf-8").read()
+        assert "asignada por el orquestador a Falso A" in texto and "Modelo: falso-2" in texto, texto
+        cod, out = correr(base, "supervisor.py", "reactivar", "falso a")
+        assert cod == 0 and "Falso A vuelve" in out, out
+        cod, out = correr(base, "supervisor.py", "tarea", "x", "--ejecutor", "Nadie")
+        assert cod != 0 and "no hay un ejecutor" in out, out
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
         shutil.rmtree(base, ignore_errors=True)
 
 

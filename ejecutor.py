@@ -640,17 +640,18 @@ class Screen:
 def mostrar_banner(palabra, cfg=None):
     """Banner del agente con el brillo de entrada (una pasada de ~0.8 s si la salida es una terminal)."""
     ancho = cols()
-    filas = estilo.banner(palabra, ancho, cfg=cfg)
+    filas = estilo.banner_adaptativo(palabra, ancho, cfg=cfg)
     if not filas:
         return
     print()
-    if sys.stdout.isatty():
-        w = estilo.ancho_banner(palabra, 2 if estilo.ancho_banner(palabra, 2) + 4 <= ancho else 1)
+    escala = estilo.escala_banner(palabra, ancho)
+    if sys.stdout.isatty() and escala:
+        w = estilo.ancho_banner(palabra, escala)
         sys.stdout.write("\033[?25l")
         pasos = 40
         for i in range(pasos + 1):
             banda = -8 + (w + 16) * i / pasos
-            sys.stdout.write("".join("  " + x + "\n" for x in estilo.banner(palabra, ancho, banda, cfg)))
+            sys.stdout.write("".join("  " + x + "\n" for x in estilo.banner_adaptativo(palabra, ancho, banda, cfg)))
             sys.stdout.flush()
             time.sleep(0.8 / pasos)
             if i < pasos:

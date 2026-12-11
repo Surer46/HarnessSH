@@ -8,6 +8,8 @@ Instrucciones dentro del prompt (un renglón cada una, opcionales):
   FALSO: sin-uso          no informa tokens (el harness debe anotarlo como «no reportado»)
   FALSO: edita <ruta>     agrega un renglón a ese archivo (por omisión, falso/<tarea>.md)
   FALSO: rompe <ruta>     escribe «ROTO» en ese archivo (para que fallen las pruebas del proyecto)
+  FALSO: sin-cuota [nombre]   a mitad del turno se queda «sin cuota» (429), solo si es ese ejecutor
+                          (FLUJO_EJECUTOR, lo pone el supervisor); sin nombre, cualquiera
   FALSO: segundos <n>     duración aproximada del turno (por omisión 6)
   TAREA: <id>             nombre de la tarea (lo pone el supervisor)
 Variable FLUJO_FALSO_VEL: multiplica las esperas (0 = sin esperas, para las pruebas).
@@ -67,6 +69,12 @@ def main():
             f.write(f"- {tarea}: cambio del ejecutor falso\n" if ruta == destino else "ROTO\n")
         pausa(0.05)
         e(tipo="tool_fin", id=f"w{i}")
+        cuota = ins.get("sin-cuota")
+        if "sin-cuota" in ins and (not cuota or cuota.lower() == os.environ.get("FLUJO_EJECUTOR", "").lower()):
+            e(tipo="texto", texto="Error: Quota exceeded for this model (429 RESOURCE_EXHAUSTED).")
+            e(tipo="fin", status="CUOTA", respuesta="Quota exceeded (429)", uso={}, duracion=round(time.time() - t0, 2),
+              conv=conv)
+            sys.exit(4)
 
     e(tipo="tool", id="c1", nombre="Bash", params={"command": "pruebas del proyecto"})
     pausa(0.2)

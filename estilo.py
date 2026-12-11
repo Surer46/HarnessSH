@@ -268,7 +268,7 @@ def banner(palabra, columnas=80, banda=None, cfg=None):
     """Tres renglones de medios bloques (6 px de alto): degradado continuo por columna, luz desde arriba y sombra
     de 1 px. Trazo doble si cabe en `columnas`; si no, sencillo. `banda`: posición del brillo de entrada (o None)."""
     _, paleta = datos_banner(palabra, cfg)
-    escala = 2 if ancho_banner(palabra, 2) + 4 <= columnas else 1
+    escala = 2 if ancho_banner(palabra, 2) + 4 <= columnas else 1  # banner_adaptativo decide si ni el 1 cabe
     px = _mapa(palabra, escala)
     if not px[0]:
         return []
@@ -302,6 +302,25 @@ def banner(palabra, columnas=80, banda=None, cfg=None):
                 out.append(" ")
         renglones.append("".join(out) + R)
     return renglones
+
+
+def escala_banner(palabra, columnas, margen=4):
+    """2 (trazo doble), 1 (sencillo) o 0 (no cabe: va el título en una línea) según el ancho disponible."""
+    for escala in (2, 1):
+        if ancho_banner(palabra, escala) + margen <= columnas:
+            return escala
+    return 0
+
+
+def banner_adaptativo(palabra, columnas, banda=None, cfg=None, margen=4):
+    """El banner que cabe en `columnas`: grande, chico o, si ni el chico cabe, una sola línea en degradado.
+    Hay que volver a llamarlo cuando cambia el ancho (la ventana se achica o se agranda)."""
+    escala = escala_banner(palabra, columnas, margen)
+    if escala:
+        return banner(palabra, ancho_banner(palabra, escala) + margen, banda, cfg)
+    _, paleta = datos_banner(palabra, cfg)
+    letras = " ".join(palabra.upper())
+    return ["".join(fg(_degradado(paleta, i / max(1, len(letras) - 1)), ch) for i, ch in enumerate(letras)) + R]
 
 
 def subtitulo_banner(palabra, cfg=None):

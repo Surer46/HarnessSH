@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 
-VERSION = 1
+VERSION = 2
 ESTADOS = ("pendiente", "corriendo", "verificando", "por_revisar", "aceptada", "bloqueada", "fallida", "cancelada")
 ACTIVOS = ("corriendo", "verificando")
 
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS tareas (
     id TEXT PRIMARY KEY, titulo TEXT NOT NULL, descripcion TEXT DEFAULT '', archivos TEXT DEFAULT '[]',
     estado TEXT NOT NULL DEFAULT 'pendiente', prioridad INTEGER DEFAULT 0, intentos INTEGER DEFAULT 0,
     max_intentos INTEGER DEFAULT 3, ejecutor TEXT, asignada TEXT, rama TEXT, nota TEXT DEFAULT '',
-    creada REAL, actualizada REAL);
+    creada REAL, actualizada REAL, modelo TEXT, esfuerzo TEXT);
 CREATE TABLE IF NOT EXISTS intentos (
     id INTEGER PRIMARY KEY AUTOINCREMENT, tarea TEXT NOT NULL, n INTEGER NOT NULL, ejecutor TEXT, cli TEXT,
     modelo TEXT, esfuerzo TEXT, inicio REAL, fin REAL, estado TEXT, log TEXT, prompt TEXT, prompt_hash TEXT,
@@ -72,7 +72,10 @@ class Base:
         v = int(self.meta("version") or 0)
         if v > VERSION:
             raise RuntimeError(f"{self.ruta}: esquema versión {v}, este harness entiende hasta {VERSION}.")
-        # (futuras migraciones: if v < 2: ALTER TABLE ...)
+        if v < 2:  # 2026-12-10: modelo y esfuerzo por tarea; entrega por intento
+            for tabla, col in (("tareas", "modelo"), ("tareas", "esfuerzo"), ("intentos", "entrega")):
+                if col not in {r["name"] for r in self.q(f"PRAGMA table_info({tabla})")}:
+                    self.x(f"ALTER TABLE {tabla} ADD COLUMN {col} TEXT")
         self.poner_meta("version", VERSION)
 
     def q(self, sql, args=()):
@@ -116,14 +119,16 @@ class Base:
         self.poner_meta("siguiente_tarea", n + 1)
         return f"T{n:03d}"
 
-    def agregar(self, titulo, descripcion="", archivos=(), prioridad=0, ejecutor=None, max_intentos=3, id=None):
+    def agregar(self, titulo, descripcion="", archivos=(), prioridad=0, ejecutor=None, max_intentos=3, id=None,
+                modelo=None, esfuerzo=None):
         with self.lock:
             id = id or self.nuevo_id()
             ahora = time.time()
             self.x("INSERT INTO tareas(id, titulo, descripcion, archivos, prioridad, ejecutor, max_intentos, creada, "
-                   "actualizada) VALUES(?,?,?,?,?,?,?,?,?)",
-                   (id, titulo, descripcion, json.dumps(list(archivos)), prioridad, ejecutor, max_intentos, ahora, ahora))
-            self.evento("tarea", f"Nueva tarea {id}: {titulo}", tarea=id)
+                   "actualizada, modelo, esfuerzo) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (id, titulo, descripcion, json.dumps(list(archivos)), prioridad, ejecutor, max_intentos, ahora, ahora,
+                    modelo, esfuerzo))
+            self.evento("tarea", f"Nueva tarea {id}: {titulo}" + (f" → {ejecutor}" if ejecutor else ""), tarea=id)
             return id
 
     def tarea(self, id):
@@ -159,6 +164,17 @@ class Base:
                     continue
                 return t
             return None
+
+    # ------------------------------------------------------------------------------------------- cuota
+    def sin_cuota(self, ejecutor, ahora=None):
+        """Hasta cuándo (epoch) ese ejecutor está fuera por falta de cuota; None si está disponible."""
+        v = self.meta(f"sin_cuota:{ejecutor}")
+        if v and float(v) > (ahora or time.time()):
+            return float(v)
+        return None
+
+    def poner_sin_cuota(self, ejecutor, hasta):
+        self.poner_meta(f"sin_cuota:{ejecutor}", hasta)
 
     # ------------------------------------------------------------------------------------------- intentos
     def nuevo_intento(self, tarea, ejecutor, cli, modelo="", esfuerzo="", log="", prompt="", prompt_hash=""):

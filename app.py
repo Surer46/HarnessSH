@@ -25,7 +25,7 @@ from textual.widgets import Button, DataTable, Footer, Input, Label, Static, Tab
 import ejecutor
 import estilo
 import ui
-from supervisor import Supervisor
+from supervisor import Supervisor, resolver_ejecutor
 
 MAX_RENGLONES = 800   # historial por ejecutor
 FPS = 30
@@ -165,13 +165,19 @@ class PanelEjecutor(Vertical):
         self.version = -1
 
     def compose(self):
-        ad = self.seg.ad
-        filas = estilo.banner(ad.banner if ad else self.seg.slot.cli.upper(), 200)
-        yield Static(ansi("\n".join("  " + x for x in filas) + "\n\n  "
-                          + estilo.subtitulo_banner(ad.banner if ad else "")), classes="banner-ejecutor")
+        yield Static(id="banner-ej", classes="banner-ejecutor")
         yield Static(id="cabecera", classes="cabecera")
         yield Flujo(classes="flujo")
         yield Static(id="vivo", classes="vivo")
+
+    def on_resize(self, ev):
+        """El banner se arma para el ancho real del panel (grande, chico o una línea) y se rehace al cambiar."""
+        ad = self.seg.ad
+        palabra = ad.banner if ad else self.seg.slot.cli.upper()
+        filas = estilo.banner_adaptativo(palabra, ev.size.width)
+        sub = estilo.subtitulo_banner(palabra)
+        texto = "\n".join("  " + x for x in filas) + ("\n\n  " + sub if len(filas) > 1 else "\n  " + sub)
+        self.query_one("#banner-ej", Static).update(ansi(texto))
 
     def refrescar(self):
         if self.seg.pant.version != self.version:
@@ -197,6 +203,9 @@ class PanelEjecutor(Vertical):
                          f"{estilo.pinta('tenue', '  ' + estilo.duracion(t - s.inicio))}")
         elif s.fase == "deteniendo":
             filas.append(f"  {estilo.pulso('Deteniendo · ' + s.detalle, t)}")
+        elif self.app.sup.db.sin_cuota(s.nombre):
+            hasta = time.strftime("%H:%M", time.localtime(self.app.sup.db.sin_cuota(s.nombre)))
+            filas.append("  " + estilo.pinta("aviso", f"⊘   sin cuota hasta {hasta} · sus tareas pasan a otro ejecutor"))
         else:
             filas.append("  " + estilo.pinta("tenue", "○   libre · esperando una tarea de la cola"))
         fondo = self.seg.fondo_activo(t) if s.fase in ("trabajando", "deteniendo") else []
@@ -396,6 +405,8 @@ class FlujoApp(App):
     def _etiqueta(self, i, seg):
         s = seg.slot
         marca = {"trabajando": "●", "verificando": "◐", "deteniendo": "◌"}.get(s.fase, "○")
+        if not s.ocupado and self.sup.db.sin_cuota(s.nombre):
+            marca = "⊘"
         texto = f"{i + 2} {marca} {s.nombre}"
         if self._cache.get(f"tab{i}") != texto:
             self._cache[f"tab{i}"] = texto
@@ -436,14 +447,17 @@ class FlujoApp(App):
     def _tablero(self, t):
         panel = self.query_one(PanelTablero)
         # Banner con el brillo de entrada (una pasada), después fijo.
-        if t < self.banner_hasta or not self._cache.get("banner_fijo"):
-            w = estilo.ancho_banner("FLUJO", 2)
+        ancho = panel.size.width or self.size.width
+        if t < self.banner_hasta or self._cache.get("banner_ancho") != ancho:
+            escala = estilo.escala_banner("FLUJO", ancho)
+            w = estilo.ancho_banner("FLUJO", escala or 1)
             k = (t - self.t0) / max(0.01, self.banner_hasta - self.t0)
             banda = -8 + (w + 16) * k if t < self.banner_hasta else None
-            filas = estilo.banner("FLUJO", self.size.width, banda, self.sup.cfg)
+            filas = estilo.banner_adaptativo("FLUJO", ancho, banda, self.sup.cfg)
+            sub = estilo.subtitulo_banner("FLUJO", self.sup.cfg)
             panel.query_one("#banner", Static).update(
-                ansi("\n".join("  " + x for x in filas) + "\n\n  " + estilo.subtitulo_banner("FLUJO", self.sup.cfg)))
-            self._cache["banner_fijo"] = t >= self.banner_hasta
+                ansi("\n".join("  " + x for x in filas) + ("\n\n  " + sub if len(filas) > 1 else "\n  " + sub)))
+            self._cache["banner_ancho"] = ancho if t >= self.banner_hasta else None
         filas = ["  " + estilo.pinta("texto", "Ejecutores"), ""]
         for seg in self.seguidores:
             s = seg.slot
@@ -460,6 +474,11 @@ class FlujoApp(App):
                              f"   {estilo.brillo('verificando', t)}")
             elif s.fase == "deteniendo":
                 filas.append(f"  {estilo.pinta('aviso', '◌')}   {nombre}{estilo.pulso('deteniendo', t)}")
+            elif self.sup.db.sin_cuota(s.nombre):
+                hasta = time.strftime("%H:%M", time.localtime(self.sup.db.sin_cuota(s.nombre)))
+                filas.append(f"  {estilo.pinta('aviso', '⊘')}   {nombre}"
+                             f"{estilo.pinta('aviso', f'sin cuota hasta {hasta}')}"
+                             f"{estilo.pinta('tenue', '  (flujo.cmd reactivar ' + s.nombre + ')')}")
             else:
                 filas.append(f"  {estilo.pinta('tenue', '○')}   {nombre}{estilo.pinta('tenue', 'libre')}")
         panel.query_one("#ejecutores", Static).update(ansi("\n".join(filas)))
@@ -490,7 +509,7 @@ class FlujoApp(App):
         ev = ["  " + estilo.pinta("texto", "Eventos"), ""]
         for e in self.eventos[-12:]:
             col = {"bloqueo": "aviso", "error": "error", "verificado": "ok", "detenido": "aviso",
-                   "limite": "aviso"}.get(e["tipo"], "tenue")
+                   "limite": "aviso", "emergencia": "aviso"}.get(e["tipo"], "tenue")
             ev.append(f"  {estilo.pinta('tenue', time.strftime('%H:%M:%S', time.localtime(e['ts'])))}   "
                       f"{estilo.pinta(col if col != 'tenue' else 'texto', e['texto'])}")
         panel.query_one("#eventos", Static).update(ansi("\n".join(ev)))
@@ -523,7 +542,12 @@ class FlujoApp(App):
     def action_agregar(self):
         def listo(r):
             if r:
-                tid = self.sup.db.agregar(r["titulo"], r["desc"], r["archivos"], ejecutor=r["ejecutor"])
+                try:
+                    ejecutor_ = resolver_ejecutor(self.sup.cfg, r["ejecutor"])
+                except ValueError as e:
+                    self.notify(str(e), severity="error")
+                    return
+                tid = self.sup.db.agregar(r["titulo"], r["desc"], r["archivos"], ejecutor=ejecutor_)
                 self.notify(f"{tid} agregada a la cola")
                 if self.sup.terminado:  # el supervisor se había detenido sin trabajo: vuelve a arrancar
                     self.sup.terminado = False
