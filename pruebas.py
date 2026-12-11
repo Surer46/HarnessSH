@@ -894,15 +894,15 @@ async def main():
         await pilot.press("down", "down", "enter"); await pilot.pause(0.3)
         t5 = app.sup.db.tarea("T005")
         assert t5["ejecutor"] == "Falso C" and t5["estado"] in ("pendiente", "corriendo"), t5
-        app.sup.detener(next((x for x in app.sup.slots if x.tarea and x.tarea["id"] == "T005"), app.sup.slots[0]),
-                        "fin de la prueba", "salida")
-        app.sup.db.actualizar("T005", estado="bloqueada")
         await pilot.press("a"); await pilot.pause(0.3)
         await pilot.press(*"Desde la interfaz"); await pilot.press("enter")
         t0 = time.time()
-        while app.sup.db.tarea("T007") is None or app.sup.db.tarea("T007")["estado"] != "por_revisar":
-            assert time.time() - t0 < 60, app.sup.db.tarea("T007")
+        # T005 vuelve a correr en Falso C (rompe las pruebas: queda bloqueada otra vez) y T007 se completa.
+        while not (app.sup.db.tarea("T007") and app.sup.db.tarea("T007")["estado"] == "por_revisar"
+                   and app.sup.db.tarea("T005")["estado"] == "bloqueada" and not app.sup.ocupados()):
+            assert time.time() - t0 < 90, (app.sup.db.tarea("T005"), app.sup.db.tarea("T007"))
             await pilot.pause(0.3)
+        assert [i["ejecutor"] for i in app.sup.db.intentos("T005")][-1] == "Falso C"
         await pilot.press("q"); await pilot.pause(0.5)
     assert not app.sup.ocupados()
     print("interfaz ok", datos)
