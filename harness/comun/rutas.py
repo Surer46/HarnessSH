@@ -9,18 +9,13 @@ import sys
 
 RAIZ = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 PAQUETE = os.path.join(RAIZ, "harness")
-CONFIG = os.path.join(RAIZ, "config")      # archivos que leen las CLIs (reglas, plugins)
-DOCS = os.path.join(RAIZ, "docs")
 
 MODULOS = {
     "ejecutor": "harness.ejecutores.ejecutor",
     "verificar": "harness.verificacion.verificar",
     "supervisor": "harness.nucleo.supervisor",
     "app": "harness.interfaz.app",
-    "tablero": "harness.legado.dispatch",
-    "sesion": "harness.hooks.sesion",
-    "aviso-fin": "harness.hooks.avisar_fin",
-    "no-parar": "harness.hooks.no_parar",
+    "mantenimiento": "harness.nucleo.mantenimiento",
 }
 
 

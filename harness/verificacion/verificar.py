@@ -93,7 +93,7 @@ class Bateria:
         self.env["PATH"] = os.pathsep.join(extra + [self.env.get("PATH", "")])
 
     def latido(self, tipo="comando"):
-        """Progreso para el tablero, con el mismo formato que ejecutor.py."""
+        """Progreso en vivo, con el mismo formato que ejecutor.py."""
         ok = sum(1 for p in self.pasos if p["codigo"] == 0)
         data = {"cli": "verificar", "nombre": "Orquestador", "bloque": f"verificación {self.nombre}",
                 "modelo": "", "esfuerzo": "", "inicio": self.inicio, "actualizado": time.time(), "tipo": tipo,
@@ -140,7 +140,7 @@ class Bateria:
                 while proc.poll() is None:
                     self.latido()
                     motivo = ui.motivo_para_detener(ui.load_config(), self.detener_path)
-                    if motivo:  # «dispatch.py detener verificacion-<nombre>» o las 03:00 sin tiempo extra
+                    if motivo:  # estado/verificacion-<nombre>.detener o las 03:00 sin tiempo extra (en el principal)
                         self.detenida = motivo
                         ui.matar_arbol(proc)
                     time.sleep(1)

@@ -6,12 +6,13 @@ r"""Punto de entrada único del harness. Lo llama el flujo.cmd del proyecto.
   flujo.cmd tarea "título" [--desc ...] [--archivos ...] [--ejecutor ...]   agrega una tarea a la cola
   flujo.cmd cola                     lista la cola
   flujo.cmd respaldar <destino.db>   copia consistente de la base (flujo.db), aunque el harness corra
-  flujo.cmd tablero|dispatch [...]   tablero anterior o sus comandos (evento, ejecutor, esperar, revisar, uso, ...)
+  flujo.cmd revisar                  diagnóstico: configuración, CLI, verificación, restos de turnos y horario
+  flujo.cmd nuevo-proyecto <carpeta> --nombre "..." --repo <repo>     datos de otro proyecto
+  flujo.cmd uso [--dias 7]           tokens por día, ejecutor y tarea
+  flujo.cmd pausa | reanudar | extension | fin-extension               horario nocturno (solo en el principal)
   flujo.cmd ejecutor [...]           un turno de un ejecutor de IA
   flujo.cmd verificar [...]          una batería de verificación
   flujo.cmd pruebas [...]            pruebas del propio harness
-  flujo.cmd hook <Nombre>            estado en vivo de una sesión de Claude Code (lo llaman sus hooks; ver sesion.py)
-  flujo.cmd aviso-fin | no-parar     hooks del orquestador del flujo anterior (sin supervisor)
   flujo.cmd empaquetar [--salida <carpeta>] [--sin-pruebas]
                                      arma el ZIP portátil (flujo-<versión>.zip) para extraer en otro proyecto
 
@@ -29,8 +30,9 @@ sys.path.insert(0, HERE)  # el paquete harness/ vive junto a este archivo
 from harness.comun import rutas  # noqa: E402
 
 # comando -> parte del harness (rutas.MODULOS); se corre como módulo en este mismo proceso
-SCRIPTS = {"tablero": "tablero", "dispatch": "tablero", "ejecutor": "ejecutor", "verificar": "verificar",
-           "hook": "sesion", "app": "app", "aviso-fin": "aviso-fin", "no-parar": "no-parar"}
+SCRIPTS = {"ejecutor": "ejecutor", "verificar": "verificar", "app": "app"}
+# Rescatados del tablero anterior; «tablero <comando>» sigue funcionando como alias.
+MANTENIMIENTO = ("revisar", "nuevo-proyecto", "uso", "pausa", "reanudar", "extension", "fin-extension", "tablero")
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
               "ejecutor-agregar", "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar",
               "leccion-descartar", "receta", "publicar", "satelite")
@@ -164,6 +166,9 @@ def main():
         sys.exit(con_recarga("app", args[1:]))
     if nombre == "correr":
         sys.exit(con_recarga("supervisor", args))
+    if nombre in MANTENIMIENTO:
+        from harness.nucleo import mantenimiento
+        sys.exit(mantenimiento.main(args))
     if nombre in SUPERVISOR:
         from harness.nucleo import supervisor
         sys.exit(supervisor.main(args))
@@ -173,7 +178,7 @@ def main():
         return
     if nombre not in SCRIPTS:
         sys.exit(f"«{nombre}» no es un comando del harness. Usa: {', '.join(sorted(set(SCRIPTS)))}, "
-                 f"{', '.join(SUPERVISOR)}, pruebas, demo o empaquetar.")
+                 f"{', '.join(SUPERVISOR)}, {', '.join(MANTENIMIENTO[:-1])}, pruebas, demo o empaquetar.")
     modulo = rutas.MODULOS[SCRIPTS[nombre]]
     sys.argv = [modulo] + args[1:]
     runpy.run_module(modulo, run_name="__main__", alter_sys=True)

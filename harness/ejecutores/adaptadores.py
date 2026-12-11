@@ -183,12 +183,14 @@ class AdaptadorClaude(Adaptador):
             cmd += ["--effort", esfuerzo]
         if conv:
             cmd += ["--resume", conv]
-        # «reglas_sistema» de config.json: archivo (relativo a flujo/) con las formas de comando permitidas; se añade
-        # al prompt del sistema para que el ejecutor no gaste cuota en órdenes que se van a negar.
+        # «reglas_sistema» de config.json: archivo propio del proyecto (relativo a su carpeta de datos) con las formas
+        # de comando permitidas; se añade al prompt del sistema para que el ejecutor no gaste cuota en órdenes que se
+        # van a negar.
         reglas_md = conf.get("reglas_sistema")
         if reglas_md:
             ruta = reglas_md if os.path.isabs(reglas_md) else next(
-                (x for x in (rutas.archivo("config", reglas_md), rutas.archivo(reglas_md)) if os.path.isfile(x)), "")
+                (x for x in (os.path.join(ui.DATOS, reglas_md), rutas.archivo("config", reglas_md))
+                 if os.path.isfile(x)), "")
             if os.path.isfile(ruta):
                 with open(ruta, encoding="utf-8") as f:
                     cmd += ["--append-system-prompt", f.read()]
@@ -197,8 +199,8 @@ class AdaptadorClaude(Adaptador):
         reglas = {k: conf[c] for k, c in (("allow", "permitidos"), ("deny", "prohibidos")) if conf.get(c)}
         datos = {"permissions": reglas} if reglas else {}
         # Cada bloque es una conversación nueva y desechable: usa la ventana entera («ventana» de config.json, 1M
-        # con «sonnet[1m]») en vez de la compactación al 45 % de 300 k que «hook --instalar» deja en la carpeta, y
-        # sin los hooks de la sesión interactiva de esa carpeta (el estado lo lleva estado/<prefijo>-<bloque>).
+        # con «sonnet[1m]») en vez de la compactación que tenga la carpeta, y sin los hooks de una sesión
+        # interactiva de esa carpeta (el estado lo lleva estado/<prefijo>-<bloque>).
         # --settings pesa más que el .claude/settings.local.json de la carpeta.
         if conf.get("ventana"):
             datos["env"] = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(conf["ventana"]),

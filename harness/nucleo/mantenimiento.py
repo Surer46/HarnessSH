@@ -1,0 +1,241 @@
+"""Mantenimiento del harness: diagnóstico, datos de otro proyecto, uso de tokens y el horario nocturno.
+
+Lo que el supervisor no hace por sí mismo y sigue haciendo falta (rescatado del tablero anterior):
+  flujo.cmd revisar                       diagnóstico: configuración, CLI, verificación, restos de turnos, horario
+  flujo.cmd nuevo-proyecto <carpeta> --nombre "Proyecto X" --repo <carpeta del repo>
+  flujo.cmd uso [--dias 7]                tokens por día, ejecutor y tarea (uso-*.csv que escribe cada turno)
+  flujo.cmd pausa ["motivo"] | reanudar | extension | fin-extension      horario (solo en el principal)
+
+El horario es el del usuario del principal: un satélite no lo aplica (ui.horario_aplica).
+"""
+import argparse
+import csv
+import datetime
+import glob
+import json
+import os
+import shutil
+import sys
+import time
+
+from harness.comun import ui
+
+VIVO_VIEJO = 60  # segundos sin actualizarse para dar por muerto un progreso en vivo
+
+
+def nuevo_proyecto(carpeta, nombre, repo, subtitulo):
+    """Crea la carpeta de datos de otro proyecto. Copia de la configuración actual lo que no depende del proyecto
+    (ejecutores, horario, paleta) y deja la sección «verificacion» como plantilla marcada para revisar."""
+    carpeta, repo = os.path.abspath(carpeta), os.path.abspath(repo)
+    if os.path.exists(os.path.join(carpeta, "config.json")):
+        print(f"Ya existe {os.path.join(carpeta, 'config.json')}: no se toca.")
+        return 1
+    if not os.path.isdir(repo):
+        print(f"Aviso: el repo {repo} no existe todavía.")
+    hay_actual = os.path.exists(os.path.join(ui.DATOS, "config.json"))
+    actual = ui.load_config() if hay_actual else {}
+    cfg = {"proyecto": nombre, "subtitulo": subtitulo, "repo": repo,
+           "cli_por_omision": actual.get("cli_por_omision") or ui.PLANTILLA["cli_por_omision"],
+           "ejecutores": actual.get("ejecutores") or ui.PLANTILLA["ejecutores"]}
+    # La verificación no se copia: depende del lenguaje y las herramientas de cada proyecto.
+    cfg["verificacion"] = dict(ui.PLANTILLA["verificacion"], _nota=ui.NOTA_VERIFICACION)
+    cfg["horario"] = actual.get("horario") or ui.PLANTILLA["horario"]
+    if actual.get("paleta"):
+        cfg["paleta"] = actual["paleta"]
+    for sub in ("", "estado", "logs"):
+        os.makedirs(os.path.join(carpeta, sub), exist_ok=True)
+    with open(os.path.join(carpeta, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    lanzador = ui.escribir_lanzador(carpeta)
+    print(f"Datos de «{nombre}» creados en {carpeta}")
+    print("Siguientes pasos:")
+    print(f"  & '{lanzador}' revisar   # ajustar config.json hasta que diga «Todo listo»")
+    print(f"  & '{lanzador}'           # interfaz de ese proyecto")
+    print("El lanzador fija FLUJO_DATOS solo para su comando: no afecta a otras pestañas ni a otros proyectos.")
+    return 0
+
+
+def revisar():
+    """Diagnóstico rápido. Código 0 si no hay problemas (los avisos no cuentan), 1 si hay alguno."""
+    R = ui.RESET
+    problemas, avisos = 0, 0
+
+    def linea(nivel, texto):
+        nonlocal problemas, avisos
+        sym, col = {"ok": ("✔", "ok"), "aviso": ("!", "aviso"), "mal": ("✖", "error")}[nivel]
+        problemas += nivel == "mal"
+        avisos += nivel == "aviso"
+        print(f"  {ui.c(col)}{sym}{R} {texto}")
+
+    print(f"{ui.c('marca')}▌{R} {ui.BOLD}Revisión del harness{R}  {ui.c('tenue')}{datetime.datetime.now():%H:%M}{R}")
+    print(f"  {ui.c('tenue')}código {ui.HERE}{R}")
+    print(f"  {ui.c('tenue')}datos  {ui.DATOS}{' (FLUJO_DATOS)' if os.environ.get('FLUJO_DATOS') else ''}{R}")
+    if not os.path.isdir(ui.DATOS):
+        linea("mal", f"la carpeta de datos no existe: {ui.DATOS}")
+    try:
+        with open(os.path.join(ui.DATOS, "config.json"), encoding="utf-8") as f:
+            json.load(f)
+        linea("ok", "config.json se lee bien")
+    except (OSError, ValueError) as e:
+        linea("mal", f"config.json: {e}")
+    cfg = ui.load_config()
+    if (cfg.get("rol") or "").lower() == "satelite":
+        linea("ok", f"rol: satélite «{(cfg.get('satelite') or {}).get('nombre', '?')}» (sin horario nocturno)")
+
+    repo = cfg.get("repo", "")
+    linea("ok" if repo and os.path.isdir(repo) else "mal", f"repo: {repo or '(sin definir)'}")
+
+    for clave, conf in (cfg.get("ejecutores") or {}).items():
+        exe = conf.get("exe", clave)
+        ruta = exe if os.path.exists(exe) else shutil.which(exe)
+        linea("ok" if ruta else "mal", f"ejecutor {clave}: {exe}{'' if ruta else ' (no se encuentra)'} · modelo {conf.get('modelo', '?')}")
+        if clave == "claude" and not conf.get("permitidos"):
+            linea("aviso", "ejecutor claude sin «permitidos»: en modo automático se negará todo comando que pida aprobación")
+    if cfg.get("cli_por_omision") not in (cfg.get("ejecutores") or {}):
+        linea("mal", f"cli_por_omision «{cfg.get('cli_por_omision')}» no está en ejecutores")
+
+    ver = ui.verificacion(cfg)
+    if ver.get("_nota"):
+        linea("aviso", f"verificacion: {ver['_nota']}")
+    if not ver:
+        linea("aviso", "sin sección «verificacion»: no se podrá verificar")
+    else:
+        for d in ver.get("path_extra", []):
+            linea("ok" if os.path.isdir(os.path.expandvars(d)) else "mal", f"toolchain: {d}")
+        candado = ver.get("candado", "")
+        if candado and os.path.exists(candado):
+            edad = (time.time() - os.path.getmtime(candado)) / 60
+            linea("aviso", f"candado ocupado desde hace {edad:.0f} min: {candado}")
+        elif candado:
+            linea("ok" if os.path.isdir(os.path.dirname(candado)) else "mal", f"candado libre: {candado}")
+        else:
+            linea("aviso", "sin candado: las baterías no esperan turno (bien solo si nada más corre pruebas)")
+        linea("ok", f"compilar: {' '.join(ver['compilar'])}" if ver.get("compilar")
+              else "sin paso de compilación (bien si el lenguaje no lo necesita)")
+        if ver.get("pruebas"):
+            linea("ok", f"pruebas automáticas: {' '.join(ver['pruebas'])}")
+        else:
+            linea("mal", "sin pruebas automáticas (verificacion.pruebas): ninguna tarea se acepta sin ellas; si el "
+                         "proyecto aún no tiene, la primera tarea las crea")
+        linea("ok", f"pruebas de interfaz: {' '.join(ver['interfaz'])}" if ver.get("interfaz")
+              else "sin pruebas de interfaz (bien si el proyecto no tiene interfaz)")
+        for d in ver.get("variantes", []):
+            linea("ok" if os.path.isdir(os.path.join(repo, d)) else "aviso", f"variante {d}"
+                  + ("" if os.path.isdir(os.path.join(repo, d)) else " (la carpeta no existe todavía)"))
+
+    est = os.path.join(ui.DATOS, "estado")
+    for path in glob.glob(os.path.join(est, "*.vivo.json")):
+        viejo = time.time() - os.path.getmtime(path) > VIVO_VIEJO
+        linea("aviso" if viejo else "ok", f"{os.path.basename(path)}: "
+              + ("resto de un turno que ya no corre (se puede borrar)" if viejo else "turno en curso"))
+    for path in glob.glob(os.path.join(est, "*.detener")) + glob.glob(os.path.join(est, "*.ajustes.json")):
+        linea("aviso", f"{os.path.basename(path)}: resto de un turno anterior (se puede borrar)")
+
+    if os.path.exists(ui.PAUSA):
+        linea("aviso", f"flujo en pausa: {ui.motivo_pausa()} · se quita con «flujo.cmd reanudar»")
+    else:
+        linea("ok", "sin pausa")
+    if ui.horario_aplica(cfg):
+        if ui.extension_activa():
+            linea("aviso", "tiempo extra activo (el corte nocturno no aplica) · se quita con «flujo.cmd fin-extension»")
+        h = cfg.get("horario") or {}
+        linea("ok" if h.get("cierre_desde") and h.get("todo_detenido") else "aviso",
+              f"horario: nada nuevo desde {h.get('cierre_desde', '?')}, todo detenido a {h.get('todo_detenido', '?')}")
+
+    ok = problemas == 0
+    print(f"{ui.c('ok' if ok else 'error')}▌{R} {'Todo listo' if ok else f'{problemas} problema(s)'}"
+          f"{f' · {avisos} aviso(s)' if avisos else ''}")
+    return 0 if ok else 1
+
+
+def reporte_uso(dias):
+    """Tokens por día y ejecutor, con el detalle por tarea, de los últimos `dias` días (uso-*.csv)."""
+    desde = (datetime.date.today() - datetime.timedelta(days=dias - 1)).isoformat()
+    filas = []
+    for path in sorted(glob.glob(os.path.join(ui.DATOS, "uso-*.csv"))):
+        cli = os.path.basename(path)[4:-4].capitalize()
+        with open(path, encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                if row.get("fin", "")[:10] >= desde:
+                    filas.append((row["fin"][:10], cli, row))
+    if not filas:
+        print(f"Sin turnos registrados en los últimos {dias} días.")
+        return
+    R = ui.RESET
+    total = 0
+    for dia in sorted({x[0] for x in filas}):
+        print(f"{ui.c('marca_clara')}{dia}{R}")
+        for cli in sorted({x[1] for x in filas if x[0] == dia}):
+            rows = [r for d, c, r in filas if d == dia and c == cli]
+            tok = sum(int(r.get("total_tokens") or 0) for r in rows)
+            seg = sum(float(r.get("duracion_s") or 0) for r in rows)
+            total += tok
+            print(f"  {ui.BOLD}{cli:<12}{R} {tok:>12,} tokens  {len(rows)} turno{'s' if len(rows) != 1 else ''}  "
+                  f"{int(seg // 60)} min")
+            for bloque in dict.fromkeys(r.get("bloque", "") for r in rows):
+                rb = [r for r in rows if r.get("bloque", "") == bloque]
+                ult = rb[-1]
+                print(f"    {ui.c('tenue')}{ult.get('fin', '')[11:16]}  {bloque or '(sin tarea)':<12} "
+                      f"{sum(int(r.get('total_tokens') or 0) for r in rb):>10,}  {len(rb)} turno{'s' if len(rb) != 1 else ''}"
+                      f" · {ult.get('modelo', '')} · {ult.get('esfuerzo', '')} · {ult.get('estado', '')}{R}")
+    print(f"{ui.c('ia')}Total {total:,} tokens en {len(filas)} turnos (últimos {dias} días){R}")
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "tablero":  # nombre anterior: «flujo.cmd tablero revisar» sigue funcionando
+        argv = argv[1:]
+    ap = argparse.ArgumentParser(prog="flujo.cmd", description="Mantenimiento del harness.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("revisar")
+    n = sub.add_parser("nuevo-proyecto")
+    n.add_argument("carpeta", help="carpeta de datos del proyecto nuevo (se crea)")
+    n.add_argument("--nombre", required=True)
+    n.add_argument("--repo", required=True, help="carpeta del repo del proyecto")
+    n.add_argument("--subtitulo", default="")
+    sub.add_parser("uso").add_argument("--dias", type=int, default=7)
+    sub.add_parser("pausa").add_argument("motivo", nargs="?", default="pausa pedida por el usuario")
+    sub.add_parser("reanudar")
+    sub.add_parser("extension")
+    sub.add_parser("fin-extension")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "nuevo-proyecto":  # (aquí es normal no tener datos todavía)
+        return nuevo_proyecto(a.carpeta, a.nombre, a.repo, a.subtitulo)
+    cfg = ui.load_config()  # copia portátil recién extraída: crea su config.json antes de cualquier comando
+    if a.cmd == "revisar":
+        return revisar()
+    if a.cmd == "uso":
+        reporte_uso(a.dias)
+        return 0
+    if a.cmd == "pausa":
+        ui.pausar(a.motivo)
+        print(f"Pausa creada: {ui.motivo_pausa()}")
+        return 0
+    if a.cmd == "reanudar":
+        try:
+            os.remove(ui.PAUSA)
+            print("Pausa quitada: el flujo sigue.")
+        except OSError:
+            print("No había pausa.")
+        return 0
+    if not ui.horario_aplica(cfg):
+        print("Este harness es un satélite: el horario nocturno no aplica aquí.")
+        return 0
+    if a.cmd == "extension":
+        os.makedirs(os.path.dirname(ui.EXTENSION), exist_ok=True)
+        with open(ui.EXTENSION, "w", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M} el usuario dio más tiempo\n")
+        print(f"Tiempo extra activo: el corte de las {(cfg.get('horario') or {}).get('cierre_desde', '02:45')} "
+              "no aplica hasta fin-extension (o 24 h).")
+        return 0
+    try:  # fin-extension
+        os.remove(ui.EXTENSION)
+        print("Tiempo extra terminado.")
+    except OSError:
+        print("No había tiempo extra.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

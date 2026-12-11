@@ -6,8 +6,9 @@ completo está en `flujo-autonomo.md`, en esta misma carpeta.
 
 ## Qué es
 
-Un orquestador asigna bloques de trabajo a ejecutores de IA (Gemini por la CLI `agy`, Claude Code…), los ve trabajar,
-verifica, audita e integra. El usuario solo interviene en lo que aparece en «Para ti» del tablero. El orquestador no
+Un orquestador escribe tareas para ejecutores de IA (Gemini por la CLI `agy`, Claude Code…) y el harness las reparte,
+las lanza, las verifica y las audita. El orquestador decide sobre el resultado. El usuario solo interviene en lo que
+aparece en «Para ti». El orquestador no
 escribe código de producción.
 
 ## Requisitos
@@ -25,7 +26,7 @@ escribe código de producción.
 2. **Primer uso:**
 
    ```powershell
-   & '<proyecto>\flujo\flujo.cmd' tablero revisar
+   & '<proyecto>\flujo\flujo.cmd' revisar
    ```
 
    La primera vez crea `config.json` con el nombre del proyecto y su repo, detectados solos: la primera carpeta con
@@ -42,14 +43,14 @@ escribe código de producción.
      «caveman» no está instalada en la CLI de un ejecutor, pedir permiso al usuario para instalarla; mientras tanto, la
      instrucción resumida funciona igual. Para AGY, el ZIP la trae como plugin:
      `agy plugin install <proyecto>\flujo\config\plugins\caveman` (comprobar con `agy plugin list`).
-   - `horario`: `cierre_desde` (02:45), `todo_detenido` (03:00), `red_seguridad_hasta` (06:00).
-   - Repetir `flujo.cmd tablero revisar` hasta que diga «Todo listo».
+   - `horario`: `cierre_desde` (02:45), `todo_detenido` (03:00), `red_seguridad_hasta` (06:00). Solo rige en el
+     principal: un satélite no tiene horario.
+   - Repetir `flujo.cmd revisar` hasta que diga «Todo listo».
 4. **Comprobar el harness:** `& '<proyecto>\flujo\flujo.cmd' pruebas`. Deben salir todas en verde; no usan IA.
-5. **Abrir el tablero** en una pestaña que el usuario pueda ver: `& '<proyecto>\flujo\flujo.cmd'`.
-6. **Registrar a los ejecutores:** `flujo.cmd tablero ejecutor Gemini --terminal "ejecutor --cli gemini"
-   --modelo gemini-4-neon-medium --esfuerzo medium --fase libre`.
+5. **Abrir la interfaz** en una pestaña que el usuario pueda ver: `& '<proyecto>\flujo\flujo.cmd'`.
+6. **Registrar a los ejecutores:** `flujo.cmd ejecutor-agregar <nombre> --cli <cli>`, o la tecla `n` en la interfaz.
 
-Todo lo del proyecto (configuración, tablero, estado, logs y uso) queda dentro de esa carpeta `flujo\`. Para quitarlo,
+Todo lo del proyecto (configuración, base, estado, logs y uso) queda dentro de esa carpeta `flujo\`. Para quitarlo,
 basta con borrarla.
 
 **Nueva versión del harness:** se arma desde una copia que funcione con `flujo.cmd empaquetar --salida <carpeta>`.
@@ -61,19 +62,17 @@ trae `config.json` ni datos, así que no los pisa.
 Desde PowerShell: `& '<proyecto>\flujo\flujo.cmd' <comando>`. Desde Bash:
 `FLUJO_DATOS=<proyecto>/flujo python <proyecto>/flujo/flujo.py <comando>`.
 
+Con el supervisor, el orquestador escribe tareas y da veredictos (ver la sección siguiente). Además:
+
 | Para | Comando |
 |---|---|
-| Lanzar un bloque | `ejecutor --cli gemini --bloque T1 --prompt <repo>\Prompts\prompts-<fecha>-T1.md` (en una pestaña visible) |
-| Continuar la misma conversación | lo mismo con `--conv <id>` (el id está en `estado\gemini-T1.json`) |
-| Esperar a que termine | `tablero esperar estado:gemini-T1 --max-min 120` (en segundo plano) |
-| Verificar | `verificar T1` (compilar y pruebas automáticas), con `--interfaz <pruebas>` si el proyecto las tiene |
-| Tabla de la auditoría | `tablero fila gemini-T1` |
-| Borrar la conversación de un bloque aceptado | `ejecutor --cli gemini --limpiar T1` |
-| Anotar en el tablero | `tablero evento "..."`, `tablero ejecutor <nombre> --fase ... --detalle ...`, `tablero para-ti <id> --que ... --por-que ...` |
-| Parar algo en curso | `tablero detener gemini-T1` |
-| Horario | `tablero pausa`, `tablero reanudar`, `tablero extension`, `tablero fin-extension` |
-| Diagnóstico y consumo | `tablero revisar`, `tablero uso` |
-| Estado en vivo de una sesión de Claude Code | `flujo.cmd hook --instalar <Nombre> --carpeta <carpeta de la sesión>`: deja los hooks y la compactación al 45 % de 300 k en su `.claude/settings.local.json`, lo saca de git y la registra para `tablero revisar`. Cuenta sus tokens en `uso-<nombre>.csv` |
+| Diagnóstico | `revisar` |
+| Consumo por día, ejecutor y tarea | `uso [--dias 7]` |
+| Horario (solo en el principal) | `pausa`, `reanudar`, `extension`, `fin-extension` |
+| Datos de otro proyecto | `nuevo-proyecto <carpeta> --nombre "..." --repo <repo>` |
+| Un turno suelto, a mano | `ejecutor --cli gemini --bloque T1 --prompt <archivo>` (con `--conv <id>` continúa la conversación) |
+| Una batería suelta, a mano | `verificar T1`, con `--interfaz <pruebas>` si el proyecto las tiene |
+| Borrar la conversación de una tarea aceptada | `ejecutor --cli gemini --limpiar T1` |
 
 ## Con el supervisor (desde 2026-12-10): escribir es lanzar
 
@@ -259,39 +258,39 @@ Lo que no se actualiza en caliente:
   aspecto, subir a GitHub (salvo que el proyecto tenga activa la publicación automática, ver abajo), y el mismo fallo
   dos veces seguidas.
 - **Horario:** desde `cierre_desde` no se lanza nada; a `todo_detenido` todo está detenido (el harness lo hace solo).
-  Se reanuda solo cuando el usuario escribe que se retoma (`tablero reanudar`). Un proyecto a la vez.
-- **Horas:** siempre del reloj, nunca estimadas (los comandos del tablero ya lo hacen).
-- **Registros en el repo del proyecto:** cada prompt en `Prompts/prompts-<fecha>-<bloque>.md` (ejecutor, modelo,
-  esfuerzo y el texto en un bloque ```text) y cada auditoría en `Auditorias/auditoria-<fecha>-<bloque>.md` (con la
-  tabla de `tablero fila`). Un archivo nuevo por bloque. El harness no va en el repo.
-- **Pruebas:** ningún bloque se acepta sin pruebas automáticas que pasen, corridas por el orquestador con `verificar`
-  (si el proyecto no tiene, el primer bloque las crea). Lenguaje y herramientas los elige el orquestador según el
+  Se reanuda solo cuando el usuario escribe que se retoma (`flujo.cmd reanudar`). Un proyecto a la vez. Solo en el
+  principal: un satélite trabaja con su propio horario.
+- **Horas:** siempre del reloj, nunca estimadas (el harness ya lo hace).
+- **Registros en el repo del proyecto:** cada prompt en `Prompts/` y cada auditoría en `Auditorias/`. Los escribe el
+  harness, un archivo nuevo por tarea. El harness no va en el repo.
+- **Pruebas:** ninguna tarea se acepta sin pruebas automáticas que pasen, corridas por el harness con la verificación
+  del proyecto (si el proyecto no tiene, la primera tarea las crea). Lenguaje y herramientas los elige el orquestador según el
   proyecto. Las pruebas que se pisan entre sí van una a la vez, con el candado; las que escriben con el teclado, solo
   con la PC sin tocar (`verificar --sin-tocar`).
 - **Después de cambiar el harness:** `flujo.cmd pruebas`; si se cambió un adaptador, además una corrida real corta con
   `--repo` en una carpeta temporal.
 
-## Si el orquestador no puede mandar mensajes a otra sesión
+## Claude Code como ejecutor
 
-En Cafetería ITCH, Claude Terminal recibe los prompts por mensajes entre sesiones de Claude Code. Un orquestador sin esa
-función puede lanzar los bloques de Claude con `ejecutor --cli claude` (necesita que el usuario defina antes sus
-`permitidos`), o pedir al usuario que pegue el prompt en la terminal de Claude.
+El harness lanza a Claude Code con `claude -p`, como a cualquier otra CLI: el usuario define antes sus `permitidos` en
+`config.json`. Opciones de su entrada en `ejecutores`:
+- `ventana` y `porcentaje`: la compactación automática;
+- `sin_hooks`: no hereda los hooks de la carpeta;
+- `reglas_sistema`: un archivo de la carpeta de datos con las formas de comando permitidas, que se añade al prompt
+  del sistema.
 
-En Sonic XG+ Classic (desde 2026-12-05) el Ejecutor A va siempre por `ejecutor --cli claude`: una conversación nueva
-por bloque, modelo `sonnet[1m]` (ventana de 1M), y en `config.json` las claves `ventana`/`porcentaje` (compacta solo al
-95 % de 1M) y `sin_hooks` (no hereda los hooks de la sesión interactiva). Al aceptar el bloque se borra su conversación
-con `ejecutor --cli claude --limpiar <B>`.
+Ejemplo de Sonic XG+ Classic: modelo `sonnet[1m]` (ventana de 1 M) y compactación al 95 %.
 
 ## Otra forma: un solo código para varios proyectos
 
 En vez de extraer una copia por proyecto, el código puede vivir en un clon de `Surer46/HarnessSH` y cada proyecto
-tener solo su carpeta de datos: `flujo.cmd tablero nuevo-proyecto <carpeta de datos> --nombre "..." --repo <repo>` la
+tener solo su carpeta de datos: `flujo.cmd nuevo-proyecto <carpeta de datos> --nombre "..." --repo <repo>` la
 crea con su propio `flujo.cmd`. Así un arreglo al código sirve para todos, y el clon se actualiza solo cuando se
 publica en el repositorio.
 
 ## Primera sesión, en orden
 
-1. `tablero revisar` en «Todo listo» y `pruebas` en verde.
+1. `revisar` en «Todo listo» y `pruebas` en verde.
 2. Leer `flujo-autonomo.md` (el ciclo de una tarea) y las reglas del proyecto (`AGENTS.md` o equivalente).
 3. Abrir la interfaz (`flujo.cmd`) y correr `flujo.cmd pendientes`.
 4. Escribir las primeras tareas en `entrada/`: el harness las lanza solo.

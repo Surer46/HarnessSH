@@ -1,4 +1,4 @@
-"""Estilo común de las herramientas de flujo: paleta azul, cajas, indicadores de carga.
+"""Común a todo el harness: configuración del proyecto, carpeta de datos, paleta, horario y utilidades de terminal.
 
 Reutilizable en otros proyectos: se reparte como un ZIP portátil («flujo.cmd empaquetar») que se extrae dentro del
 proyecto; o, con el código en un solo lugar, cada proyecto con su carpeta de datos (FLUJO_DATOS).
@@ -11,10 +11,10 @@ import sys
 from harness.comun import rutas  # noqa: E402
 
 HERE = rutas.RAIZ  # carpeta del código del harness (donde está flujo.py), compartida por todos los proyectos
-# Datos del proyecto (config.json, tasks.js, estado/, logs/, uso-*.csv). Por omisión, junto al código; para otro
-# proyecto, la carpeta que diga la variable FLUJO_DATOS (la prepara «dispatch.py nuevo-proyecto»).
+# Datos del proyecto (config.json, flujo.db, estado/, logs/, uso-*.csv). Por omisión, junto al código; para otro
+# proyecto, la carpeta que diga la variable FLUJO_DATOS (la prepara «flujo.cmd nuevo-proyecto»).
 DATOS = os.path.abspath(os.environ.get("FLUJO_DATOS") or HERE)
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 # Copia portátil (extraída de un ZIP): lleva el archivo .portatil y crea su configuración sola al primer uso.
 PORTATIL = os.path.exists(os.path.join(HERE, ".portatil"))
 
@@ -31,7 +31,7 @@ PLANTILLA = {
                      "compilar": [], "pruebas": [], "interfaz": [], "sin_tocar_s": 210},
     "horario": {"cierre_desde": "02:45", "todo_detenido": "03:00", "red_seguridad_hasta": "06:00",
                 "nota": "Desde cierre_desde no se inicia nada nuevo y se crea estado/PAUSA. Lo que esté en curso "
-                        "termina ordenadamente. Se reanuda solo cuando el usuario lo indica (tablero reanudar)."},
+                        "termina ordenadamente. Se reanuda solo cuando el usuario lo indica (flujo.cmd reanudar). No aplica en un satélite."},
     "estilo_ejecutores": "caveman",
 }
 
@@ -148,15 +148,9 @@ PALETA = {
     "error": "#F87171",
 }
 
-# Indicadores elegidos por el usuario (2026-11-30): rombo = pensando, arco = comando en curso.
-SPIN_PENSANDO = list("◇◈◆◈")
-SPIN_COMANDO = list("◜◠◝◞◡◟")
-SPIN_PASO = {"pensando": 0.15, "comando": 0.10}
-
-
 LANZADOR = """@echo off
 rem Harness de flujo autonomo. Datos de este proyecto: esta carpeta. Codigo: {codigo}
-rem Uso: flujo.cmd [tablero|ejecutor|verificar|pruebas] [opciones]   (sin nada abre el tablero)
+rem Uso: flujo.cmd [comando] [opciones]   (sin nada abre la interfaz; flujo.cmd ayuda lista los comandos)
 setlocal
 set "FLUJO_DATOS=%~dp0."
 python "{codigo}\\flujo.py" %*
@@ -165,7 +159,7 @@ python "{codigo}\\flujo.py" %*
 
 LANZADOR_PORTATIL = """@echo off
 rem Harness de flujo autonomo (copia portatil). Codigo y datos: esta carpeta.
-rem Uso: flujo.cmd [tablero|ejecutor|verificar|pruebas|empaquetar] [opciones]   (sin nada abre el tablero)
+rem Uso: flujo.cmd [comando] [opciones]   (sin nada abre la interfaz; flujo.cmd ayuda lista los comandos)
 setlocal
 set "FLUJO_DATOS=%~dp0."
 set "PY=python"
@@ -191,11 +185,11 @@ def load_config():
     path = os.path.join(DATOS, "config.json")
     aviso = primera_vez()
     if aviso:
-        sys.stderr.write(aviso + " Siguiente: «flujo.cmd tablero revisar».\n")
+        sys.stderr.write(aviso + " Siguiente: «flujo.cmd revisar».\n")
     if not os.path.exists(path) and not _avisado and "nuevo-proyecto" not in sys.argv:
         _avisado = True
         sys.stderr.write(f"Sin datos de proyecto en {DATOS}: usa el flujo.cmd de la carpeta del proyecto "
-                         "(o $env:FLUJO_DATOS) o créala con «flujo.py tablero nuevo-proyecto».\n")
+                         "(o $env:FLUJO_DATOS) o créala con «flujo.py nuevo-proyecto».\n")
     try:
         with open(path, encoding="utf-8") as f:
             cfg.update(json.load(f))
@@ -225,30 +219,6 @@ def visible_len(s):
     return len(_ANSI.sub("", s))
 
 
-def pad(s, width):
-    return s + " " * max(0, width - visible_len(s))
-
-
-def spinner(kind, t):
-    kind = kind if kind in SPIN_PASO else "pensando"
-    frames = SPIN_PENSANDO if kind == "pensando" else SPIN_COMANDO
-    return frames[int(t / SPIN_PASO[kind]) % len(frames)]
-
-
-def box(lines, width, title="", color="borde"):
-    """Caja de esquinas redondeadas. `lines` ya puede traer colores."""
-    b = c(color)
-    inner = width - 4
-    head = f"{b}╭─{RESET}" + (f" {BOLD}{c('marca')}{title}{RESET} " if title else "")
-    fill = width - 1 - visible_len(head)
-    top = head + f"{b}{'─' * max(0, fill)}╮{RESET}"
-    out = [top]
-    for ln in lines:
-        out.append(f"{b}│{RESET} {pad(ln, inner)} {b}│{RESET}")
-    out.append(f"{b}╰{'─' * (width - 2)}╯{RESET}")
-    return out
-
-
 def wrap(text, width):
     """Parte el texto en renglones de `width` columnas visibles. Una palabra más larga que el renglón (una ruta, por
     ejemplo) se corta en pedazos si no trae colores; si los trae, se deja entera para no partir un código ANSI."""
@@ -273,7 +243,7 @@ def wrap(text, width):
 
 
 def reemplazar(tmp, destino, obligatorio=True):
-    """os.replace con reintentos: en Windows falla con «Acceso denegado» si otro proceso (el tablero) tiene abierto el
+    """os.replace con reintentos: en Windows falla con «Acceso denegado» si otro proceso (la interfaz) tiene abierto el
     destino justo en ese instante. Si no es obligatorio (archivos de progreso en vivo), se omite esa escritura."""
     import time
     for intento in range(40):  # hasta ~2 s
@@ -291,30 +261,19 @@ def reemplazar(tmp, destino, obligatorio=True):
     return False
 
 
-def wrap_por_partes(text, width, sep=" · "):
-    """Como wrap, pero corta entre las partes separadas por « · » (sin partir una parte si cabe en un renglón)."""
-    out, line = [], ""
-    for parte in str(text).split(sep):
-        prueba = f"{line}{sep}{parte}" if line else parte
-        if visible_len(prueba) <= width:
-            line = prueba
-            continue
-        if line:
-            out.append(line)
-        piezas = wrap(parte, width)
-        out += piezas[:-1]
-        line = piezas[-1]
-    if line:
-        out.append(line)
-    return out or [""]
-
-
 PAUSA = os.path.join(DATOS, "estado", "PAUSA")
+
+
+def horario_aplica(cfg):
+    """El horario nocturno es el del usuario del principal: un satélite (la máquina de otra persona) no lo aplica."""
+    return (cfg.get("rol") or "").lower() != "satelite"
 
 
 def en_cierre(cfg, ahora=None):
     """True entre cierre_desde y red_seguridad_hasta (red de seguridad por si nadie creó la pausa)."""
     import datetime
+    if not horario_aplica(cfg):
+        return False
     h = cfg.get("horario") or {}
     ini, fin = h.get("cierre_desde"), h.get("red_seguridad_hasta")
     if not ini or not fin:
@@ -329,7 +288,7 @@ def hora_de_detener(cfg, ahora=None):
     import datetime
     h = cfg.get("horario") or {}
     ini, fin = h.get("todo_detenido"), h.get("red_seguridad_hasta")
-    if not ini or not fin or extension_activa():
+    if not ini or not fin or extension_activa() or not horario_aplica(cfg):
         return False
     ahora = (ahora or datetime.datetime.now()).strftime("%H:%M")
     return (ini <= ahora < fin) if ini < fin else (ahora >= ini or ahora < fin)
@@ -337,7 +296,7 @@ def hora_de_detener(cfg, ahora=None):
 
 def motivo_para_detener(cfg, archivo):
     """Por qué hay que detener un turno o una batería ya en curso, o "" si sigue. `archivo` es su estado/<x>.detener,
-    que crea «dispatch.py detener <x>»."""
+    que crea el supervisor al detener una tarea."""
     if os.path.exists(archivo):
         try:
             with open(archivo, encoding="utf-8") as f:

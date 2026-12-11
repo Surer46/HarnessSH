@@ -63,9 +63,8 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
   intervención.
 - **A mano:** `flujo.cmd asignar <tarea> <ejecutor> "motivo"`, o la tecla `e` en la interfaz.
 
-**Sin supervisor (flujo anterior):** el orquestador lanza con `flujo.cmd ejecutor --cli <cli> --bloque <B> --prompt
-<archivo>`, espera con `flujo.cmd tablero esperar`, verifica con `flujo.cmd verificar` y escribe la auditoría a mano
-(`flujo.cmd tablero fila`). Sigue disponible, pero el ciclo de arriba lo reemplaza.
+**A mano:** `flujo.cmd ejecutor --cli <cli> --bloque <B> --prompt <archivo>` corre un turno suelto y `flujo.cmd
+verificar` una batería suelta. Sirve para probar una CLI; el trabajo del proyecto va siempre por el ciclo de arriba.
 
 ## La interfaz
 
@@ -179,16 +178,18 @@ Classic, donde un recorte puede esconder la causa. Ahí el ejecutor de IA corre 
 
 ## Horario
 
+- **Es el horario del usuario del principal.** Un satélite (la máquina de otra persona) no lo aplica: ni pausa ni
+  corte nocturno.
 - Desde las 02:45 (`cierre_desde`) no se lanza nada nuevo. La pausa (`estado/PAUSA` de la carpeta de datos) la crea el
-  tablero mientras esté abierto; si no, `ejecutor.py` o `verificar.py` al intentar arrancar entre las 02:45 y las 06:00.
-  Mientras exista, los dos se niegan a arrancar y el tablero muestra «En pausa».
+  supervisor; si no está corriendo, la crean `ejecutor.py` o `verificar.py` al intentar arrancar entre las 02:45 y las
+  06:00. Mientras exista, no arranca nada y la interfaz muestra la pausa.
 - A las 03:00 (`todo_detenido`), sin tiempo extra, `ejecutor.py` y `verificar.py` detienen solos lo que siga corriendo:
   matan la CLI o el paso con los procesos que lanzó, liberan el candado y dejan el estado como `DETENIDO` con el motivo.
   El orquestador lo anota y lo retoma cuando el usuario diga que se sigue.
-- **Se reanuda solo cuando el usuario escribe que se retoma:** `flujo.cmd tablero reanudar`. No hay hora automática,
+- **Se reanuda solo cuando el usuario escribe que se retoma:** `flujo.cmd reanudar`. No hay hora automática,
   para no correr el flujo en varios proyectos a la vez; cada proyecto tiene su propia pausa.
-- **Excepción, más tiempo:** si el usuario dice que hay más tiempo, `flujo.cmd tablero extension`. Esa noche el corte no
-  aplica (el tablero muestra «Tiempo extra») hasta que el usuario diga que se finaliza: `fin-extension` y `pausa`, y se
+- **Excepción, más tiempo:** si el usuario dice que hay más tiempo, `flujo.cmd extension`. Esa noche el corte no
+  aplica hasta que el usuario diga que se finaliza: `fin-extension` y `pausa`, y se
   cierra igual que a las 02:45. La extensión caduca sola a las 24 horas.
 - Las horas están en `config.json` (`horario`). En Cafetería, la misma regla está en `AGENTS.md` para todos los agentes.
 
@@ -198,14 +199,14 @@ Un proyecto a la vez (decisión del usuario): el flujo no corre en dos proyectos
 
 1. **El código:** clonar `Surer46/HarnessSH` (se actualiza solo) o extraer el ZIP dentro del proyecto. Para probar sin
    gastar cuota, `flujo.cmd demo` abre la interfaz con ejecutores falsos.
-2. **Los datos del proyecto:** el primer `flujo.cmd tablero revisar` crea `config.json` (en una copia portátil), o se
-   crean con `flujo.cmd tablero nuevo-proyecto <carpeta> --nombre "..." --repo <repo>`.
+2. **Los datos del proyecto:** el primer `flujo.cmd revisar` crea `config.json` (en una copia portátil), o se
+   crean con `flujo.cmd nuevo-proyecto <carpeta> --nombre "..." --repo <repo>`.
 3. **Ajustar `config.json`:**
    - `verificacion`, que depende del lenguaje (ver «Pruebas y verificación»);
    - los ejecutores: `flujo.cmd ejecutor-agregar <nombre> --cli <cli>`, o la tecla `n`;
    - si hace falta, los límites, los satélites y la publicación.
 
-   Repetir `flujo.cmd tablero revisar` hasta que diga «Todo listo».
+   Repetir `flujo.cmd revisar` hasta que diga «Todo listo».
 4. **Otra CLI de IA:** `flujo.cmd cli-agregar <clave> --comando "{exe} ... {prompt}"` la deja funcionando sin
    programar (adaptador genérico). Para ver sus herramientas y su consumo, se le escribe un adaptador propio en
    `harness/ejecutores/adaptadores.py`. Después, `flujo.cmd pruebas` y una corrida real corta.
@@ -238,8 +239,7 @@ El mapa está en `README.md` y el detalle en `ARQUITECTURA.md`. Estas son las pi
 - **Estilo caveman:** antes del prompt va la instrucción de `estilo_ejecutores` de `config.json` (por omisión
   `caveman`: usar la skill «caveman» si el ejecutor la tiene y, si no, responder corto conservando todo dato técnico;
   el código, los comentarios, la documentación y los textos de la app no cambian). Cada ejecutor puede tener su propio
-  `estilo` (un nombre, un texto o `""` para ninguno), y `--sin-estilo` la quita en un turno. A un ejecutor que recibe
-  los prompts por mensaje (Claude Terminal), el orquestador le pide el modo caveman al empezar. Si la skill no está
+  `estilo` (un nombre, un texto o `""` para ninguno), y `--sin-estilo` la quita en un turno. Si la skill no está
   instalada en la CLI de un ejecutor, instalarla va a «Para ti».
 - Un evento con formato inesperado se avisa y no detiene el turno. Ctrl+C o una parada dejan el estado igual.
 
@@ -255,80 +255,14 @@ El mapa está en `README.md` y el detalle en `ARQUITECTURA.md`. Estas son las pi
   paso muestra una línea de resumen (reconoce la de CTest, cargo, dotnet, Maven, Jest/Vitest, pytest y go test; si no,
   la última línea de la salida).
 
-### Sesiones interactivas de Claude Code (`harness/hooks/sesion.py`)
+### Mantenimiento (`harness/nucleo/mantenimiento.py`)
 
-- Las sesiones interactivas de Claude Code (un ejecutor como CafeCH2 y el propio orquestador) no pasan por
-  `ejecutor.py`. Sus hooks llaman a `flujo.cmd hook <Nombre>` en cada evento, y esa llamada escribe
-  `estado/sesion-<nombre>.json`. El tablero mezcla ese archivo con la fila del mismo nombre en `tasks.js`.
-- **Fases automáticas:**
-  - prompt recibido u otra herramienta: «trabajando»;
-  - Bash o PowerShell: «ejecutando»;
-  - pide permiso o termina su turno: «esperando respuesta»;
-  - sesión cerrada: «libre».
-
-  Debajo del detalle aparecen la acción en curso (`› Bash: CTest en Release · 3m 12s`) y el estado git de la carpeta
-  de la sesión (`git frontend/b25 · 44 archivos sin commit (+534 −79) · 0 commits sobre main`, leído cada 20 s;
-  la rama base es `rama_principal` en config.json, por omisión `main`).
-- **Qué fase manda:** la de un `tablero ejecutor --fase` escrito a mano manda hasta el siguiente evento del hook, y
-  el detalle escrito a mano no se pierde nunca.
-- **Otras fases automáticas:**
-  - la batería de `verificar.py` se ve como «verificando»;
-  - `ejecutor --limpiar <bloque>` pasa la fila a «integrado» y agrega el evento.
-- **Instalación:** en `.claude/settings.local.json` de la carpeta donde corre la sesión (sacarlo de git con
-  `.git/info/exclude`), los eventos `UserPromptSubmit`, `PreToolUse` (matcher `*`), `Notification`, `Stop` y
-  `SessionEnd` con el comando `python <código>/flujo.py hook <Nombre> --datos <datos>`. El comando es el mismo en
-  Bash, PowerShell y cmd.
-- **Tokens de Claude (desde 2026-12-01, v1.4.0):** al terminar cada turno (`Stop`), el hook lee el transcript de
-  la sesión y los de sus subagentes, que traen el `usage` de cada mensaje. Suma lo nuevo desde el último corte y
-  agrega una fila a `uso-<nombre>.csv`, con las mismas columnas que los turnos de `ejecutor.py`:
-  - la entrada incluye la escritura de caché;
-  - la lectura de caché va aparte;
-  - el razonamiento sale de `thinking_tokens`;
-  - el bloque es el que tenga esa fila en `tasks.js`.
-
-  Un mensaje repetido en varias líneas cuenta una vez. Lo anterior a instalar los hooks no se cuenta. Después:
-  - el encabezado del tablero muestra «Tokens hoy» de cada ejecutor con su ventana de 5 h (la de la cuota de Claude);
-  - `tablero uso` agrupa por bloque;
-  - `tablero fila claude-B25` arma la fila de la auditoría sumando los turnos del bloque.
-- **Contexto y compactación (v1.4.1):**
-  - En cada `Stop` el hook guarda cuánto contexto tenía el último mensaje del hilo principal, y el tablero lo
-    muestra en la línea `›` («contexto 242 k»).
-  - De un transcript enorme (CafeCH2 llegó a 62 MB) la primera lectura toma solo los últimos 8 MB; después, solo lo
-    nuevo.
-  - Para que un ejecutor de Claude no queme cuota con el contexto lleno, su `.claude/settings.local.json` lleva
-    `"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "45"}`: compacta sola al
-    45 % de 300 k (unos 135 k). Hace falta la ventana: con el modelo en «auto», Sonnet usa la de 1 M y el 45 % no
-    llegaba nunca (CafeCH2 siguió en 260 k el 2026-12-01). Claude Code relee el archivo en caliente, así que rige
-    desde el arranque de cada sesión y también en una ya abierta.
-- **Instalar una sesión (v1.4.2):** `flujo.cmd hook --instalar <Nombre> --carpeta <dir> [--ventana 300000]
-  [--porcentaje 45]` deja los cinco hooks y la compactación en `<dir>/.claude/settings.local.json`:
-  - conserva permisos y hooks ajenos, y reinstalar no duplica;
-  - si `<dir>` es la raíz de un repo, agrega el archivo a `.git/info/exclude` para que no se suba;
-  - registra la sesión en `config.json` («sesiones»), y `tablero revisar` avisa si a alguna le faltan los hooks o la
-    compactación.
-  - En Cafetería están instaladas «Claude» (CafeCH2, en el backend) y «Orquestador» (en `C:\Cafeteria_ITCH`).
-- **Comportamiento:** el hook no imprime nada, siempre sale con 0 y tarda unos 100 ms. Un archivo de más de 12 h sin
-  eventos se ignora.
-
-### El tablero anterior (`harness/legado/dispatch.py`)
-
-Se conserva para el flujo sin supervisor (`flujo.cmd tablero ...`); con el supervisor, la interfaz lo reemplaza.
-
-
-- **Sin argumentos:** el tablero (pestaña «Tablero»). Se redibuja cuando cambia `tasks.js`, muestra en vivo el turno de
-  `ejecutor.py` o la batería de `verificar.py` en curso, suma los tokens del día y crea la pausa de las 02:45. Si cambia
-  su código, se reinicia solo (salvo que el código nuevo tenga un error).
-- **Actualizar el tablero** (nunca a mano; la hora sale del reloj y los eventos quedan en orden): `evento "texto"`,
-  `ronda "texto"`, `ejecutor <nombre> --fase --bloque --detalle --modelo --esfuerzo --terminal --evento`,
-  `para-ti <id> --que --por-que --estado pendiente|aviso|hecho`.
-- **Horario:** `pausa`, `reanudar`, `extension`, `fin-extension`.
-- **Esperar:** `esperar estado:<cli>-<bloque>` (o `verificacion:<nombre>`, `archivo:<ruta>`) `--max-min 120`; código 0
-  si llegó (y resume el resultado), 2 si se venció.
-- **Parar:** `detener <cli>-<bloque>` (o `verificacion-<nombre>`): para de forma limpia, con los procesos que lanzó.
-- **Auditorías y cuota:** `fila <cli>-<bloque> ...` imprime la tabla de la auditoría lista para pegar; `uso --dias 7`
-  resume tokens por día, ejecutor y bloque.
-- **Mantenimiento:** `revisar` (diagnóstico: configuración, CLI, toolchain, candado, restos de turnos, pausa,
-  `tasks.js`); `nuevo-proyecto <carpeta> --nombre --repo` (datos de otro proyecto).
+- `flujo.cmd revisar`: diagnóstico. Revisa la configuración, las CLIs, la verificación, los restos de turnos, la pausa
+  y el horario. Sale con 1 si hay problemas.
+- `flujo.cmd uso [--dias 7]`: tokens por día, ejecutor y tarea, desde los `uso-*.csv` que escribe cada turno.
+- `flujo.cmd nuevo-proyecto <carpeta> --nombre --repo`: datos de otro proyecto.
+- `flujo.cmd pausa | reanudar | extension | fin-extension`: el horario (ver «Horario»).
+- `flujo.cmd tablero <comando>` sigue funcionando como nombre anterior de estos comandos.
 
 ## Pruebas y verificación (cualquier lenguaje)
 
@@ -339,7 +273,7 @@ proyecto (Rust, C#, Java, Python, JavaScript, C++…) y lo escribe en `config.js
 **Reglas para cualquier proyecto:**
 
 - **Siempre hay pruebas automáticas.** Si el proyecto no tiene, el primer bloque las crea con las herramientas habituales
-  de su lenguaje, antes de cambiar funcionalidad. `tablero revisar` marca como problema un proyecto sin comando de
+  de su lenguaje, antes de cambiar funcionalidad. `flujo.cmd revisar` marca como problema un proyecto sin comando de
   pruebas.
 - **Cada bloque trae sus pruebas.** Lo que agrega o cambia comportamiento viene con pruebas nuevas o ajustadas; un
   arreglo viene con la prueba que reproduce el fallo. El prompt del bloque dice qué debe quedar probado.

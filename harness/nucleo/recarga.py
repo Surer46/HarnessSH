@@ -15,7 +15,6 @@ Lo que no se actualiza en caliente:
 import glob
 import os
 import subprocess
-import sys
 import time
 
 from harness.comun import rutas

@@ -13,6 +13,7 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   │     ├── db.py                          cola, intentos, eventos, valores sueltos (SQLite)
   │     ├── auditoria.py                   la auditoría de cada tarea
   │     ├── recarga.py                     actualización en caliente
+  │     ├── mantenimiento.py               revisar, nuevo-proyecto, uso y el horario (pausa, reanudar, extensión)
   │     ├── publicar.py                    integrar y subir lo aceptado a GitHub
   │     └── satelites.py                   mini harness: coordinación por GitHub entre máquinas
   │
@@ -22,6 +23,8 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   ├── harness/mecanico/                    comandos sin IA (mecanico_cli.py, lanzado como una CLI más) y extracto.py
   │
   ├── harness/verificacion/verificar.py    la batería del proyecto (otro proceso)
+  │
+  ├── harness/hooks/limite_lecturas.py     hook de Claude Code: corta la muestra de imágenes
   │
   └── harness/comun/                       ui.py (configuración, paleta, horario), estilo.py (dibujo), rutas.py
 ```
@@ -48,14 +51,20 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
 | Otro tope o límite | `limites` en `config.json`; se aplica en `supervisor.py` (`_revisar_topes_del_dia`, `_vigilar_turno`) |
 | Otra pestaña o panel | `harness/interfaz/app.py` (lee la base y los registros; no decide nada) |
 | Otra columna en la auditoría | `harness/nucleo/auditoria.py` (`armar`) |
-| Otro comando de `flujo.cmd` | `main()` de `supervisor.py` (cola, ejecutores) o `SCRIPTS` en `flujo.py` |
+| Otro comando de `flujo.cmd` | `main()` de `supervisor.py` (cola, ejecutores), `mantenimiento.py` (diagnóstico, horario) o `SCRIPTS` en `flujo.py` |
 
 ## Compatibilidad
 
-- **`flujo.py` sigue en la raíz.** Los lanzadores `flujo.cmd` de los proyectos y los hooks de sesión
-  (`python <código>/flujo.py hook <Nombre>`) no cambian.
-- **Rutas relativas en `config.json`:** una ruta relativa, como `reglas_sistema: "reglas_claude.md"`, se busca en
-  `config/` y luego en la raíz.
-- **Hooks del flujo anterior:** si un `settings.json` llamaba a `<código>/avisar_fin.py` o a `<código>/no_parar.py`,
-  hay que cambiarlo por `python <código>/flujo.py aviso-fin` o `python <código>/flujo.py no-parar`. Con el supervisor
-  ya no hacen falta.
+- **`flujo.py` sigue en la raíz.** Los lanzadores `flujo.cmd` de los proyectos no cambian.
+- **`flujo.cmd tablero <comando>`** sigue funcionando para `revisar`, `nuevo-proyecto`, `uso`, `pausa`, `reanudar`,
+  `extension` y `fin-extension`.
+- **Rutas relativas en `config.json`:** una ruta relativa, como `reglas_sistema: "reglas_claude.md"`, se busca en la
+  carpeta de datos del proyecto y luego en `config/`. Las reglas de cada proyecto van en sus datos, no en el harness.
+- **Quitado en la 3.1 (2026-12-11), del flujo por bloques anterior al supervisor:**
+  - el tablero de `tasks.js` (`dispatch.py`), con sus comandos `evento`, `ronda`, `ejecutor`, `para-ti`, `esperar`,
+    `fila` y `detener`;
+  - el estado en vivo de las sesiones interactivas de Claude (`flujo.cmd hook`, `sesion.py`);
+  - los hooks del orquestador `aviso-fin` y `no-parar`.
+
+  Un `settings.json` que todavía llame a esos hooks debe quitarlos. Lo que seguía haciendo falta pasó a
+  `mantenimiento.py`.

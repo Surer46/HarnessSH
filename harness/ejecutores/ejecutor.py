@@ -23,7 +23,6 @@ import argparse
 import csv
 import datetime
 import difflib
-import glob
 import json
 import os
 import re
@@ -33,10 +32,10 @@ import sys
 import threading
 import time
 
-from harness.comun import estilo, rutas, ui
+from harness.comun import estilo, ui
 from harness.ejecutores import adaptadores
 from harness.ejecutores.adaptadores import (  # noqa: F401  (se reexportan: los usan la interfaz y las pruebas)
-    ADAPTADORES, IMAGENES, Adaptador, AdaptadorGenerico, adaptador, clis_disponibles)
+    ADAPTADORES, IMAGENES, adaptador, clis_disponibles)
 
 LOGS = os.path.join(ui.DATOS, "logs")
 ESTADO = os.path.join(ui.DATOS, "estado")
@@ -168,7 +167,7 @@ class Screen:
         self.box = None         # grupo de acciones del mismo tipo: {"cat", "sym", "col", "label", "last", "n", ...}
         self.last_plan = ""
         self.nlines = 0
-        self.on_tick = None     # función que se llama cada segundo (progreso en vivo para el tablero)
+        self.on_tick = None     # función que se llama cada segundo (progreso en vivo)
 
     def set(self, kind, text):
         with self.lock:
@@ -572,8 +571,8 @@ def procesar(ad, ev, scr, acc):
 
 
 def escribir_vivo(path, ad, bloque, model, effort, scr, acc):
-    """Progreso en vivo para el tablero (dispatch.py). Se reescribe cada segundo y se borra al terminar; si queda uno
-    viejo (el proceso murió), el tablero lo ignora porque no se actualiza."""
+    """Progreso en vivo (lo lee el supervisor como latido y la interfaz para mostrar el turno). Se reescribe cada
+    segundo y se borra al terminar; si queda uno viejo (el proceso murió), se ignora porque no se actualiza."""
     data = {"cli": ad.clave, "nombre": ad.nombre, "bloque": bloque, "modelo": model, "esfuerzo": effort,
             "inicio": scr.start, "actualizado": time.time(), "tipo": scr.kind, "accion": scr.text,
             "acciones": acc["tools"], "añadidas": sum(v[0] for v in acc["diff"].values()),
@@ -608,47 +607,6 @@ def limpiar(ad, exe, bloques):
             est["conversacion_borrada"] = True
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(est, f, ensure_ascii=False, indent=2)
-            marcar_integrado(ad.nombre, bloque)
-
-
-def marcar_turno(nombre, bloque, fase, detalle, modelo=None, esfuerzo=None, evento=None):
-    """Fila del ejecutor en el tablero (tasks.js) al empezar y al terminar un turno, para que no dependa de que el
-    orquestador la escriba a mano. El tablero es un extra: si falla, el turno sigue."""
-    try:
-        from harness.legado import dispatch
-        data = dispatch.load()
-        lista = data.setdefault("ejecutores", [])
-        ej = next((x for x in lista if x.get("nombre", "").lower() == nombre.lower()), None)
-        if ej is None:
-            ej = {"nombre": nombre}
-            lista.append(ej)
-        ej.update(fase=fase, bloque=bloque, detalle=detalle, cambio=time.time())
-        if modelo:
-            ej["modelo"] = modelo
-        if esfuerzo:
-            ej["esfuerzo"] = esfuerzo
-        if evento:
-            dispatch.agregar_evento(data, evento)
-        dispatch.guardar(data)
-    except Exception as e:
-        print(f"{ui.c('aviso')}▌{R} {bloque}: no se pudo actualizar el tablero ({type(e).__name__}: {e})")
-
-
-def marcar_integrado(nombre, bloque):
-    """Al limpiar un bloque aceptado, su fila del tablero pasa a «integrado» (si el ejecutor sigue en ese bloque)."""
-    try:
-        from harness.legado import dispatch
-        data = dispatch.load()
-        ej = next((x for x in data.get("ejecutores", []) if x.get("nombre", "").lower() == nombre.lower()), None)
-        if ej is None or (ej.get("bloque") not in (bloque, "", "-", None)):
-            return
-        ahora = datetime.datetime.now().strftime("%H:%M")
-        ej.update(fase="integrado", bloque=bloque, detalle=f"{bloque} aceptado; conversación borrada {ahora}",
-                  cambio=time.time())
-        dispatch.agregar_evento(data, f"{nombre}: {bloque} aceptado y su conversación borrada")
-        dispatch.guardar(data)
-    except Exception as e:  # el tablero es un extra: limpiar ya hizo su trabajo
-        print(f"{ui.c('aviso')}▌{R} {bloque}: no se pudo marcar en el tablero ({type(e).__name__}: {e})")
 
 
 def replay(ad, path, detalle=False):
@@ -767,8 +725,6 @@ def main():
         os.remove(contador_imagenes)
     cmd = ad.comando(exe, prompt, model, effort_flag, args.conv, conf, ajustes)
 
-    marcar_turno(ad.nombre, args.bloque, "trabajando", f"{args.bloque} en curso · {os.path.basename(args.prompt)}",
-                 model, effort, f"{ad.nombre}: {args.bloque} lanzado ({model})")
     header(ad, args.bloque, model, effort, os.path.basename(args.prompt), args.conv)
     scr = Screen(detalle=args.detalle)
     acc = nuevo_acc(args.conv)
@@ -777,7 +733,8 @@ def main():
 
     def latido():
         escribir_vivo(vivo_path, ad, args.bloque, model, effort, scr, acc)
-        # Parada limpia: «dispatch.py detener <prefijo>-<bloque>» o la hora de todo_detenido (03:00) sin tiempo extra.
+        # Parada limpia: estado/<prefijo>-<bloque>.detener (lo crea el supervisor) o la hora de todo_detenido (03:00)
+        # sin tiempo extra (solo en el principal).
         if "proc" in acc and not acc.get("detener"):
             motivo = ui.motivo_para_detener(cfg, detener_path)
             if motivo:
@@ -874,12 +831,6 @@ def main():
                     round(duration, 1), usage.get("input_tokens", 0), usage.get("output_tokens", 0),
                     usage.get("thinking_tokens", 0), usage.get("cache_read_tokens", 0), usage.get("total_tokens", 0),
                     conv_id, os.path.basename(args.prompt)])
-    fase = {"SUCCESS": "entregado", "CUOTA": "sin cuota", "DETENIDO": "detenido",
-            "INTERRUMPIDO": "detenido"}.get(status, "error")
-    total = usage.get("total_tokens", 0) or 0
-    marcar_turno(ad.nombre, args.bloque, fase,
-                 f"{args.bloque}: {status} · {total:,} tokens · {round(duration / 60)} min · {datetime.datetime.now():%H:%M}",
-                 evento=f"{ad.nombre}: {args.bloque} terminó ({status})")
     footer(status == "SUCCESS" and proc.returncode == 0, status, proc.returncode, duration, acc["tools"], usage,
            os.path.relpath(resp_path, ui.DATOS), acc["diff"], acc["negados"])
 
