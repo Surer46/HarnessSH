@@ -26,14 +26,16 @@ from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Footer, Input, Label, OptionList, Static, TabbedContent, TabPane
+from textual.widgets import (Button, DataTable, Footer, Input, Label, Markdown, OptionList, Static, TabbedContent,
+                             TabPane)
 from textual.widgets.option_list import Option
 
+import auditoria
 import ejecutor
 import estilo
 import recarga
 import ui
-from supervisor import Supervisor, resolver_ejecutor
+from supervisor import Supervisor, dar_veredicto, resolver_ejecutor
 
 MAX_RENGLONES = 800   # historial por ejecutor
 FPS = 30
@@ -331,6 +333,52 @@ class PanelTablero(Vertical):
         parati.styles.margin = (1, 0, 0, 0) if apilar else (0, 0, 0, 1)
 
 
+class PanelAuditorias(Vertical):
+    """Lo que hace el harness con las auditorías: verificaciones en curso y sus últimos movimientos (arriba), las
+    tareas cerradas con su veredicto (izquierda) y la auditoría elegida, formateada (derecha)."""
+
+    def compose(self):
+        yield Caja("Lo que hace el harness", id="aud-actividad", classes="caja")
+        with Horizontal(id="aud-fila"):
+            yield DataTable(id="aud-lista", cursor_type="row", zebra_stripes=True)
+            with VerticalScroll(id="aud-visor"):
+                yield Markdown("_Elige una tarea de la lista para ver su auditoría._", id="aud-md")
+
+    def on_resize(self, ev):
+        fila = self.query_one("#aud-fila")
+        apilar = ev.size.width < 110
+        fila.styles.layout = "vertical" if apilar else "horizontal"
+        self.query_one("#aud-lista").styles.width = "100%" if apilar else 64
+        self.query_one("#aud-lista").styles.height = 10 if apilar else "100%"
+        self.query_one("#aud-visor").styles.margin = (1, 0, 0, 0) if apilar else (0, 0, 0, 1)
+
+
+class Veredicto(ModalScreen):
+    """El veredicto del usuario sobre una tarea cerrada (lo mismo que «flujo.cmd veredicto» del orquestador)."""
+    BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
+
+    def __init__(self, tarea):
+        super().__init__()
+        self.tarea = tarea
+
+    def compose(self):
+        with Vertical(id="dialogo"):
+            yield Label(f"Veredicto · {self.tarea['id']} {self.tarea['titulo']}", classes="titulo")
+            yield Label("Se escribe en su auditoría existente. «Corrige» la devuelve a la cola con el motivo.")
+            yield Input(placeholder="Motivo (obligatorio para corregir)", id="motivo")
+            yield OptionList(Option("Acepta", id="acepta"), Option("Corrige", id="corrige"),
+                             Option("Descarta", id="descarta"), id="opciones")
+
+    def on_input_submitted(self, ev):
+        self.query_one("#opciones", OptionList).focus()
+
+    def on_option_list_option_selected(self, ev):
+        self.dismiss({"decision": ev.option.id, "motivo": self.query_one("#motivo", Input).value.strip()})
+
+    def action_cancelar(self):
+        self.dismiss(None)
+
+
 class NuevaTarea(ModalScreen):
     BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
 
@@ -438,7 +486,8 @@ class FlujoApp(App):
     Tab.-active { color: #E2E8F0; text-style: bold; }
     Underline > .underline--bar { color: $acento; background: $apagado; }
     #barra { height: 1; background: $panel; padding: 0 1; }
-    Static { text-wrap: nowrap; text-overflow: ellipsis; }
+    /* Renglones sin partir (se recortan con …) en lo que dibuja el harness; el visor de auditorías sí envuelve. */
+    .caja, #barra, .cabecera, .vivo, #texto, .banner, .banner-ejecutor { text-wrap: nowrap; text-overflow: ellipsis; }
     .banner, .banner-ejecutor { height: auto; padding: 1 0 0 0; }
     .cabecera { height: 3; margin: 1 1 0 1; padding: 1 2; background: $panel; border-left: tall $acento; }
     .flujo { height: 1fr; margin: 1 1 0 1; scrollbar-size-vertical: 1; scrollbar-color: $apagado;
@@ -453,7 +502,14 @@ class FlujoApp(App):
     #parati { width: 1fr; margin: 0 0 0 1; border-left: tall #F59E0B; }
     #eventos { height: 9; margin: 1 0 1 0; border-left: tall $apagado; }
     DataTable { height: 1fr; margin: 1; background: $panel; }
-    NuevaTarea, Confirmar, Reasignar { align: center middle; background: #0B1220 70%; }
+    NuevaTarea, Confirmar, Reasignar, Veredicto { align: center middle; background: #0B1220 70%; }
+    PanelAuditorias { height: 1fr; padding: 0 1; }
+    #aud-actividad { height: 9; margin: 1 0 0 0; }
+    #aud-fila { height: 1fr; margin: 1 0 1 0; }
+    #aud-lista { width: 64; height: 100%; margin: 0; scrollbar-size-horizontal: 0; }
+    #aud-visor { width: 1fr; height: 100%; background: $panel; border-left: tall $apagado; padding: 0 2;
+                 scrollbar-size-vertical: 1; scrollbar-color: $apagado; }
+    #aud-md { background: $panel; }
     #dialogo { width: 90; max-width: 96%; height: auto; padding: 1 3; background: $panel; border: none;
                border-left: tall $acento; }
     .titulo { text-style: bold; color: #E2E8F0; margin: 0 0 1 0; }
@@ -481,6 +537,7 @@ class FlujoApp(App):
         Binding("s", "detener_todo", "Detener todo"),
         Binding("e", "reasignar", "Reasignar"),
         Binding("r", "reintentar", "Reintentar"),
+        Binding("v", "veredicto", "Veredicto"),
         Binding("q", "salir", "Salir"),
         *[Binding(str(i), f"pestana({i})", show=False) for i in range(1, 10)],
         Binding("tab", "siguiente", show=False, priority=True),
@@ -519,11 +576,14 @@ class FlujoApp(App):
                     yield PanelEjecutor(seg, id=f"ej{i}")
             with TabPane(f"{len(self.seguidores) + 2} Cola", id="p-cola"):
                 yield DataTable(id="cola", cursor_type="row", zebra_stripes=True)
+            with TabPane(f"{len(self.seguidores) + 3} Auditorías", id="p-aud"):
+                yield PanelAuditorias()
         yield Footer()
 
     def on_mount(self):
         tabla = self.query_one("#cola", DataTable)
         tabla.add_columns("Tarea", "Estado", "Intentos", "Ejecutor", "Tokens", "Título")
+        self.query_one("#aud-lista", DataTable).add_columns("Tarea", "Estado", "Veredicto", "Int.", "Tokens", "Título")
         self.sup.iniciar()
         self.set_interval(0.1, self.refrescar)
         self.set_interval(1 / FPS, self.animar)
@@ -624,6 +684,7 @@ class FlujoApp(App):
                 tabla.move_cursor(row=min(fila, len(filas) - 1))
         for i, seg in enumerate(self.seguidores):
             self._etiqueta(i, seg)
+        self._lista_auditorias(intentos)
 
     def _etiqueta(self, i, seg):
         s = seg.slot
@@ -650,6 +711,8 @@ class FlujoApp(App):
         activo = self.query_one(TabbedContent).active
         if activo == "p-tablero":
             self._tablero(t)
+        elif activo == "p-aud":
+            self._actividad_auditorias(t)
         for i in range(len(self.seguidores)):
             if activo == f"p-ej{i}":
                 self.query_one(f"#ej{i}", PanelEjecutor).animar(t)
@@ -657,7 +720,9 @@ class FlujoApp(App):
     def _barra(self, t):
         sup = self.sup
         if sup.terminado:
-            est = estilo.pinta("tenue", "sin trabajo · el supervisor se detuvo (a para agregar)")
+            est = estilo.pinta("aviso" if sup.pausado or sup.tope_dia_alcanzado() else "tenue",
+                               (sup.motivo_fin or "sin trabajo").rstrip(".")
+                               + (" · p para reanudar" if sup.pausado else " · a para agregar"))
         elif sup.pausado:
             est = estilo.pulso("en pausa", t)
         else:
@@ -665,7 +730,8 @@ class FlujoApp(App):
             est = estilo.pinta("ok", "en marcha") + estilo.pinta("tenue", f" · {n} trabajando")
         total = sum(c["total"] or 0 for c in self._cache.get("consumo", []))
         sin = sum(c["no_reportados"] or 0 for c in self._cache.get("consumo", []))
-        tokens = f"tokens hoy {total:,}".replace(",", " ") + (f" · {sin} sin reportar" if sin else "")
+        tokens = f"tokens hoy {total:,}".replace(",", " ") + (
+            f" de {sup.tope_dia:,}".replace(",", " ") if sup.tope_dia else "") + (f" · {sin} sin reportar" if sin else "")
         izq = (f"{estilo.pinta('marca', '▌')} {estilo.pinta('texto', 'FLUJO')} "
                f"{estilo.pinta('tenue', '· ' + self.sup.cfg.get('proyecto', ''))}   {est}")
         der = estilo.pinta("tenue", f"{tokens}   {time.strftime('%H:%M:%S')}")
@@ -788,14 +854,17 @@ class FlujoApp(App):
         return izq + " " * max(0, ancho - estilo.visible(izq) - estilo.visible(der)) + der
 
     # ------------------------------------------------------------------------------------------- acciones
+    def _ids(self):
+        return ["p-tablero"] + [f"p-ej{k}" for k in range(len(self.seguidores))] + ["p-cola", "p-aud"]
+
     def action_pestana(self, i):
-        ids = ["p-tablero"] + [f"p-ej{k}" for k in range(len(self.seguidores))] + ["p-cola"]
+        ids = self._ids()
         if 1 <= i <= len(ids):
             self.query_one(TabbedContent).active = ids[i - 1]
             self.refrescar()
 
     def _mover(self, d):
-        ids = ["p-tablero"] + [f"p-ej{k}" for k in range(len(self.seguidores))] + ["p-cola"]
+        ids = self._ids()
         tc = self.query_one(TabbedContent)
         tc.active = ids[(ids.index(tc.active) + d) % len(ids)]
         self.refrescar()
@@ -820,7 +889,8 @@ class FlujoApp(App):
                 except ValueError as e:
                     self.notify(str(e), severity="error")
                     return
-                tid = self.sup.db.agregar(r["titulo"], r["desc"], r["archivos"], ejecutor=ejecutor_)
+                tid = self.sup.db.agregar(r["titulo"], r["desc"], r["archivos"], ejecutor=ejecutor_,
+                                          max_intentos=self.sup.max_intentos)
                 self.notify(f"{tid} agregada a la cola")
                 if self.sup.terminado:  # el supervisor se había detenido sin trabajo: vuelve a arrancar
                     self.sup.terminado = False
@@ -887,6 +957,118 @@ class FlujoApp(App):
                 self.sup.iniciar()
             self._db_cada = 0
         self.push_screen(Reasignar(tarea, actual, [x.nombre for x in self.sup.slots]), listo)
+
+    # ------------------------------------------------------------------------------------------- auditorías
+    CERRADAS = ("por_revisar", "bloqueada", "aceptada", "cancelada", "fallida")
+    VEREDICTOS = {"Aceptada": "aceptada", "Pide corrección": "corrección", "Descartada": "descartada"}
+
+    def _veredicto_de(self, tid):
+        """Último veredicto escrito en la auditoría (se lee del archivo, con caché por fecha de modificación)."""
+        path = auditoria.ruta(self.sup.repo, tid)
+        try:
+            m = os.path.getmtime(path)
+        except OSError:
+            return "sin auditoría", None
+        clave = ("ver", path)
+        if self._cache.get(clave, (None,))[0] != m:
+            sec = auditoria.veredicto_previo(path) or ""
+            ult = [x for x in sec.splitlines() if x.startswith("- **")]
+            texto = "pendiente"
+            if ult:
+                nombre = ult[-1][4:].split("**", 1)[0]
+                texto = self.VEREDICTOS.get(nombre, nombre.lower())
+            self._cache[clave] = (m, texto)
+        return self._cache[clave][1], path
+
+    def _lista_auditorias(self, intentos):
+        tabla = self.query_one("#aud-lista", DataTable)
+        filas = []
+        for t in self._cache.get("tareas", []):
+            hay_veredicto = t["estado"] == "pendiente" and (t.get("nota") or "").startswith("corrección pedida")
+            if t["estado"] not in self.CERRADAS and not hay_veredicto:
+                continue
+            ver, _ = self._veredicto_de(t["id"])
+            it = intentos.get(t["id"]) or {}
+            tok = f"{it['total']:,}".replace(",", " ") if it.get("total") else ("no rep." if it.get("sin") else "—")
+            filas.append((t["id"], t["estado"].replace("_", " "), ver, str(t["intentos"]), tok, t["titulo"]))
+        if filas != self._cache.get("aud-filas"):
+            self._cache["aud-filas"] = filas
+            fila = tabla.cursor_row
+            tabla.clear()
+            for f in filas:
+                tabla.add_row(*f, key=f[0])
+            if filas:
+                tabla.move_cursor(row=min(max(fila, 0), len(filas) - 1))
+        self._mostrar_auditoria()
+
+    def _mostrar_auditoria(self):
+        tabla = self.query_one("#aud-lista", DataTable)
+        if not tabla.row_count:
+            return
+        tid = tabla.get_row_at(tabla.cursor_row)[0]
+        _, path = self._veredicto_de(tid)
+        try:
+            m = os.path.getmtime(path) if path else None
+        except OSError:
+            m = None
+        if self._cache.get("aud-vista") == (tid, m):
+            return
+        self._cache["aud-vista"] = (tid, m)
+        try:
+            with open(path, encoding="utf-8") as f:
+                texto = f.read()
+        except (OSError, TypeError):
+            texto = f"_{tid} todavía no tiene auditoría._"
+        self.query_one("#aud-md", Markdown).update(texto)
+
+    def on_data_table_row_highlighted(self, ev):
+        if ev.data_table.id == "aud-lista":
+            self._mostrar_auditoria()
+
+    def _actividad_auditorias(self, t):
+        caja = self.query_one("#aud-actividad", Caja)
+        filas = []
+        for s in self.sup.slots:
+            if s.fase == "verificando" and s.tarea:
+                filas.append(f"{estilo.arco(t)}   {estilo.brillo('Verificando ' + s.tarea['id'], t)}"
+                             f"{estilo.pinta('tenue', '  en el worktree de ' + s.nombre + ' · ' + estilo.duracion(t - s.inicio))}")
+        if not filas:
+            filas.append(estilo.pinta("tenue", "○   Sin verificaciones en curso"))
+        tipos = {"auditoria": ("✎", "indigo"), "verificado": ("✔", "ok"), "veredicto": ("◆", "marca_clara"),
+                 "reintento": ("↻", "aviso"), "bloqueo": ("⊘", "aviso"), "verificando": ("$", "cielo")}
+        recientes = [e for e in self.eventos if e["tipo"] in tipos][-(caja.alto - len(filas) - 1):]
+        if recientes:
+            filas.append("")
+        for e in recientes:
+            sym, col = tipos[e["tipo"]]
+            filas.append(f"{estilo.pinta(col, sym)}   {estilo.pinta('tenue', time.strftime('%H:%M:%S', time.localtime(e['ts'])))}"
+                         f"  {estilo.pinta('texto', e['texto'])}")
+        ver = sum(1 for s in self.sup.slots if s.fase == "verificando")
+        caja.poner(filas, "Lo que hace el harness" + (f" · {ver} verificando" if ver else ""))
+
+    def action_veredicto(self):
+        if self.query_one(TabbedContent).active != "p-aud":
+            self.notify("En la pestaña Auditorías, elige una tarea y pulsa v", severity="warning")
+            return
+        tabla = self.query_one("#aud-lista", DataTable)
+        if not tabla.row_count:
+            return
+        tarea = self.sup.db.tarea(tabla.get_row_at(tabla.cursor_row)[0])
+
+        def listo(r):
+            if not r:
+                return
+            try:
+                self.notify(dar_veredicto(self.sup.db, self.sup.cfg, tarea["id"], r["decision"], r["motivo"],
+                                          quien="usuario"))
+            except ValueError as e:
+                self.notify(str(e), severity="error")
+                return
+            if r["decision"] == "corrige" and self.sup.terminado:
+                self.sup.terminado = False
+                self.sup.iniciar()
+            self._db_cada = 0
+        self.push_screen(Veredicto(tarea), listo)
 
     def action_reintentar(self):
         tabla = self.query_one("#cola", DataTable)

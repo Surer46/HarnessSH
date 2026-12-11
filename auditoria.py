@@ -91,17 +91,19 @@ def armar(db, tarea, repo, rama_base="main"):
                    f"- **Consumo:** {_miles(sum(reportados)) if reportados else 'no reportado'} tokens"
                    + (f" · {sin} intento(s) sin reportar" if sin else "")]
     lineas += ["", "## Intentos", "",
-               "| # | Ejecutor | Modelo | Esfuerzo | Resultado | Duración | Entrada | Salida | Razonamiento | Caché "
-               "| Total | Verificación |",
-               "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+               "| # | Ejecutor | Modelo · esfuerzo | Resultado | Duración | Tokens | Verificación |",
+               "|---|---|---|---|---|---|---|"]
     for i in intentos:
         verif = (i.get("verificacion") or "—").splitlines()[0]
-        lineas.append(f"| {i['n']} | {_celda(i['ejecutor'])} ({i['cli']}) | {_celda(i['modelo'] or '—')} | "
-                      f"{_celda(i['esfuerzo'] or '—')} | {_celda(i['estado'])} | {_dur(i['duracion_s'])} | "
-                      f"{_miles(i['entrada'])} | {_miles(i['salida'])} | {_miles(i['razonamiento'])} | "
-                      f"{_miles(i['cache'])} | {_miles(i['total'])} | {_celda(verif)} |")
+        tokens = _miles(i["total"])
+        if i["total"] is not None:
+            tokens += (f" (entrada {_miles(i['entrada'])} · salida {_miles(i['salida'])} · razonamiento "
+                       f"{_miles(i['razonamiento'])} · caché {_miles(i['cache'])})")
+        lineas.append(f"| {i['n']} | {_celda(i['ejecutor'])} ({i['cli']}) | {_celda(i['modelo'] or '—')} · "
+                      f"{_celda(i['esfuerzo'] or '—')} | {_celda(i['estado'])} | {_dur(i['duracion_s'])} | {tokens} | "
+                      f"{_celda(verif)} |")
     if not intentos:
-        lineas.append("| — | no llegó a correr | | | | | | | | | | |")
+        lineas.append("| — | no llegó a correr | | | | | |")
 
     lineas += ["", "## Cambios", ""]
     stat = _git(repo, "diff", "--stat", f"{rama_base}...{rama}")

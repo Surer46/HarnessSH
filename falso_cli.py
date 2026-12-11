@@ -11,6 +11,7 @@ Instrucciones dentro del prompt (un renglón cada una, opcionales):
   FALSO: sin-cuota [nombre]   a mitad del turno se queda «sin cuota» (429), solo si es ese ejecutor
                           (FLUJO_EJECUTOR, lo pone el supervisor); sin nombre, cualquiera
   FALSO: segundos <n>     duración aproximada del turno (por omisión 6)
+  FALSO: imagenes <n>     lee n imágenes (para probar la muestra máxima)
   FALSO: lento <n> [nombre]   tras la primera edición espera n segundos de verdad (aunque FLUJO_FALSO_VEL sea 0);
                           con nombre, solo ese ejecutor
   TAREA: <id>             nombre de la tarea (lo pone el supervisor)
@@ -49,6 +50,11 @@ def main():
         e(tipo="tool", id=f"r{i}", nombre="Read", params={"file_path": os.path.abspath(f)})
         pausa(0.03)
         e(tipo="tool_fin", id=f"r{i}")
+    for i in range(int(ins.get("imagenes") or 0)):
+        e(tipo="tool", id=f"img{i}", nombre="Read", params={"file_path": os.path.abspath(f"capturas/c{i}.png")})
+        e(tipo="tool_fin", id=f"img{i}")
+        pausa(0.01)
+    e(tipo="uso", uso={"input": 600, "output": 100})  # consumo parcial, como Claude y OpenCode
     e(tipo="texto", texto=f"Reviso la tarea {tarea} y preparo el cambio.")
     pausa(0.08)
 

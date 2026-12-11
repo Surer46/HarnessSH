@@ -26,7 +26,7 @@ SCRIPTS = {"tablero": "dispatch.py", "dispatch": "dispatch.py", "ejecutor": "eje
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan).
 CONTENIDO = ("flujo.py", "ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "pruebas.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py",
-             "supervisor.py", "app.py", "recarga.py", "auditoria.py",
+             "supervisor.py", "app.py", "recarga.py", "auditoria.py", "limite_lecturas.py",
              "INSTALAR.md", "flujo-autonomo.md",
              # Hooks del orquestador (aviso de fin y ciclo sin pausas) y reglas de comandos para el ejecutor Claude.
              "avisar_fin.py", "no_parar.py", "reglas_claude.md",
@@ -86,7 +86,9 @@ def preparar_demo(d=None):
            "supervisor": {"ejecutores": [{"nombre": "Falso A", "cli": "falso"}, {"nombre": "Falso B", "cli": "falso"},
                                          {"nombre": "Falso C", "cli": "falso"}],
                           "max_intentos": 3, "worktrees": os.path.join(d, "wt"), "detener_si_vacio": True},
-           "estilo_ejecutores": ""}
+           "estilo_ejecutores": "",
+           # La demo falla a propósito (reintentos y «Para ti»); la pausa por racha la cortaría a la mitad.
+           "limites": {"intentos_sin_avance": 0}}
     with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     os.environ["FLUJO_DATOS"] = d

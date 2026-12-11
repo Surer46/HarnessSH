@@ -20,7 +20,7 @@ import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py", "supervisor.py", "app.py", "recarga.py", "auditoria.py")
+CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py", "supervisor.py", "app.py", "recarga.py", "auditoria.py", "limite_lecturas.py")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ENV = {k: v for k, v in os.environ.items() if k != "FLUJO_DATOS"}  # cada prueba usa los datos de su copia
 ENV["PYTHONIOENCODING"] = "utf-8"
@@ -815,6 +815,7 @@ def prueba_supervisor_reparte_verifica_reintenta_y_termina():
             c["verificacion"].pop("_nota", None)
             c["supervisor"] = {"ejecutores": [{"nombre": "Falso A", "cli": "falso"}, {"nombre": "Falso B", "cli": "falso"}],
                                "max_intentos": 3, "worktrees": os.path.join(base, "wt")}
+            c["limites"] = {"intentos_sin_avance": 0}  # aquí fallan a propósito: la pausa por racha se prueba aparte
         config(base, ajustar)
         tareas = [("uno", "", ["falso/T001.md"]), ("dos", "", ["falso/T002.md"]), ("tres", "", ["falso/T001.md"]),
                   ("rompe", "FALSO: rompe roto.txt", ["roto.txt", "falso/T004.md"]),
@@ -945,6 +946,15 @@ async def main():
             assert time.time() - t0 < 90, (app.sup.db.tarea("T005"), app.sup.db.tarea("T007"))
             await pilot.pause(0.3)
         assert [i["ejecutor"] for i in app.sup.db.intentos("T005")][-1] == "Falso C"
+        # Pestaña Auditorías: lista las tareas cerradas y el veredicto con v se escribe en la auditoría existente.
+        await pilot.press("6"); await pilot.pause(1.0)
+        lista = app.query_one("#aud-lista", DataTable)
+        assert app.query_one(TabbedContent).active == "p-aud" and lista.row_count >= 5, lista.row_count
+        tid = lista.get_row_at(0)[0]
+        await pilot.press("v"); await pilot.pause(0.3)
+        await pilot.press(*"bien"); await pilot.press("enter"); await pilot.pause(0.2)
+        await pilot.press("enter"); await pilot.pause(0.8)
+        assert app.sup.db.tarea(tid)["estado"] == "aceptada", app.sup.db.tarea(tid)
         # Actualización en caliente: cambia el código del harness y la interfaz sale pidiendo reinicio (flujo.py la
         # vuelve a lanzar); antes valida el código nuevo con la autoprueba.
         estilo_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "estilo.py")
@@ -1196,6 +1206,127 @@ def prueba_actualizacion_en_caliente():
             proc.kill()
         subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def proyecto_con_limites(base, ejecutores, limites, tareas, max_intentos=3):
+    """Repo con pruebas que fallan si algún archivo empieza por ROTO, ejecutores falsos, límites y tareas en entrada/."""
+    repo = os.path.join(base, "repo")
+    open(os.path.join(repo, "check.py"), "w").write(
+        "import os, sys\nfor r, ds, fs in os.walk('.'):\n    ds[:] = [x for x in ds if x != '.git']\n"
+        "    for f in fs:\n        if open(os.path.join(r, f), errors='replace').read().startswith('ROTO'):\n"
+        "            print('FAILED', f); sys.exit(1)\nprint('1 passed')\n")
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                 ["-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "inicio"]):
+        subprocess.run(["git", "-C", repo] + args, check=True, capture_output=True)
+
+    def ajustar(c):
+        c["repo"] = repo
+        c["verificacion"].update(pruebas=[sys.executable, "check.py"], compilar=[], variantes=[], candado="", interfaz=[])
+        c["supervisor"] = {"ejecutores": [{"nombre": n, "cli": "falso"} for n in ejecutores],
+                           "worktrees": os.path.join(base, "wt"), "max_intentos": max_intentos}
+        c["limites"] = limites
+    config(base, ajustar)
+    os.makedirs(os.path.join(base, "entrada"), exist_ok=True)
+    for i, (titulo, prompt, archivos) in enumerate(tareas):
+        p = os.path.join(base, "entrada", f"{i:02d}.md")
+        open(p, "w", encoding="utf-8").write(f"# {titulo}\n- Archivos: {' '.join(archivos)}\n```text\n{prompt}\n```\n")
+        os.utime(p, (time.time() + i, time.time() + i))
+    return repo
+
+
+def leer_base(base, sql):
+    import sqlite3
+    cx = sqlite3.connect(os.path.join(base, "flujo.db"))
+    cx.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in cx.execute(sql)]
+    finally:
+        cx.close()
+
+
+def prueba_tope_de_tokens_por_tarea_antes_y_durante_el_turno():
+    """Antes de lanzar: con lo gastado ya en el tope, la tarea pasa a Para ti. Durante: con el consumo parcial del
+    latido (CLIs que lo informan por partes) el turno se corta al llegar."""
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A"], {"tokens_por_tarea": 2000, "intentos_sin_avance": 0},
+                             [("Rompe", "FALSO: rompe roto.txt", ["roto.txt", "falso/"])])
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        t = leer_base(base, "SELECT * FROM tareas")[0]
+        assert t["estado"] == "bloqueada" and "tope de tokens por tarea (3 080 de 2 000)" in t["nota"], (t, out[-1500:])
+        assert t["intentos"] == 2, t  # el tercer intento no se lanzó
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A"], {"tokens_por_tarea": 500, "intentos_sin_avance": 0},
+                             [("Larga", "FALSO: lento 30", ["falso/"])])
+        t0 = time.time()
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        assert time.time() - t0 < 25, "no cortó a mitad del turno"
+        t = leer_base(base, "SELECT * FROM tareas")[0]
+        it = leer_base(base, "SELECT estado FROM intentos")
+        assert t["estado"] == "bloqueada" and "tope de tokens por tarea" in t["nota"], (t, out[-1500:])
+        assert [x["estado"] for x in it] == ["DETENIDO"], it
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_tope_diario_y_pausa_sin_avance():
+    """Tope diario: al llegar no se lanza nada nuevo y «correr» termina avisando. Racha: N intentos seguidos sin
+    avance verificado pausan el harness."""
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A"], {"tokens_por_dia": 3000, "tokens_por_tarea": 0},
+                             [("Uno", "uno", ["falso/T001.md"]), ("Dos", "dos", ["falso/T002.md"]),
+                              ("Tres", "tres", ["falso/T003.md"])])
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        assert "Tope diario alcanzado: 1 tarea(s) esperan a mañana" in out, out[-1500:]
+        est = {t["id"]: t["estado"] for t in leer_base(base, "SELECT id, estado FROM tareas")}
+        assert est == {"T001": "por_revisar", "T002": "por_revisar", "T003": "pendiente"}, est
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A"], {"intentos_sin_avance": 3, "tokens_por_tarea": 0},
+                             [("Rompe 1", "FALSO: rompe r1.txt", ["r1.txt", "falso/T001.md"]),
+                              ("Rompe 2", "FALSO: rompe r2.txt", ["r2.txt", "falso/T002.md"])])
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        assert "3 intentos seguidos sin avance verificado" in out and "En pausa" in out, out[-1500:]
+        assert len(leer_base(base, "SELECT id FROM intentos")) == 3
+        assert leer_base(base, "SELECT valor FROM meta WHERE clave='pausa'")[0]["valor"] == "1"
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_muestra_maxima_de_imagenes():
+    """Cualquier CLI: ejecutor.py corta el turno al pasar la muestra. Claude: el hook niega la lectura de más."""
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A"], {"imagenes_por_turno": 5}, [("Fotos", "FALSO: imagenes 8", ["falso/"])],
+                             max_intentos=1)
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        it = leer_base(base, "SELECT estado FROM intentos")
+        t = leer_base(base, "SELECT * FROM tareas")[0]
+        assert [x["estado"] for x in it] == ["DETENIDO"] and t["estado"] == "bloqueada", (it, t, out[-1200:])
+        assert "más de 5 imágenes" in out, out[-1200:]
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    d = tempfile.mkdtemp(prefix="flujo-hook-")
+    try:
+        env = dict(ENV, FLUJO_CONTADOR_IMAGENES=os.path.join(d, "n"), FLUJO_LIMITE_IMAGENES="5")
+        codigos = []
+        for i in range(7):
+            ruta = f"C:/x/foto{i}.png" if i != 3 else "C:/x/codigo.py"
+            r = subprocess.run([sys.executable, os.path.join(HERE, "limite_lecturas.py")], env=env,
+                               input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": ruta}}),
+                               capture_output=True, text=True, encoding="utf-8")
+            codigos.append(r.returncode)
+        assert codigos == [0, 0, 0, 0, 0, 0, 2], codigos  # 6 imágenes y un .py: la sexta imagen se niega
+        assert "muestra máxima 5" in r.stderr, r.stderr
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def main():

@@ -93,6 +93,32 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 El usuario hace lo mismo en la interfaz: `a` agrega, `e` reasigna (en la pestaña del ejecutor o sobre la tarea en
 Cola), `d` detiene, `p` pausa, `q` sale (las tareas en curso vuelven a la cola).
 
+### Límites de cuota (config.json → `limites`)
+
+Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.json` está fuera de sus worktrees.
+
+| Límite | Clave | Qué pasa al llegar |
+|---|---|---|
+| Tokens por tarea (suma de sus intentos) | `tokens_por_tarea` (500000 por omisión; 0 = sin tope) | No se lanza otro intento y la tarea pasa a «Para ti». A mitad del turno, se corta si la CLI informa consumo por partes |
+| Tokens por día, todos juntos | `tokens_por_dia` (sin tope por omisión) | No se lanza nada nuevo hasta mañana; lo que corre termina |
+| Tokens por día de un ejecutor | `tokens_por_dia_ejecutor`: `{"Gemini": 1500000}` | Ese ejecutor queda fuera hasta mañana y sus tareas pasan a otro |
+| Intentos seguidos sin avance verificado | `intentos_sin_avance` (4) | Pausa y aviso en «Para ti»; `p` reanuda |
+| Muestra de imágenes por turno | `imagenes_por_turno` (5; 0 = sin límite) | Se corta el turno; en Claude, un hook niega la lectura de más antes de que ocurra |
+| Tiempo y reintentos | `supervisor.max_min_tarea`, `supervisor.max_intentos` | Se detiene limpio / pasa a «Para ti» |
+
+Dónde no se puede imponer en código:
+- **Tokens a mitad de turno con Gemini (agy):** agy informa el consumo solo al terminar, así que el tope por tarea corta
+  entre intentos, no dentro de uno. Con Claude y OpenCode, sí corta a mitad del turno.
+- **Imágenes en CLIs sin hooks (agy, OpenCode):** el corte llega después de leer la imagen que sobra, no antes.
+- **Archivos en general (no imágenes):** contar y revisar una muestra va como instrucción en el prompt. Cortar por
+  lecturas de código frenaría trabajo legítimo.
+- **Un ejecutor con `sin_hooks`:** se apaga también el hook de imágenes de Claude; queda el corte de `ejecutor.py`.
+- **CLIs que no informan consumo:** el intento queda como «no reportado» y cuenta 0 para los topes. La interfaz y las
+  auditorías lo muestran, para que no pase desapercibido.
+
+Las salidas largas se recortan antes de dárselas a un modelo: el traspaso a otro intento (700 caracteres), la nota de
+una corrección (300), el resumen de la verificación (1200) y el diff en la auditoría (60 renglones).
+
 ### Actualización en caliente
 
 Con la interfaz o `flujo.cmd correr` abiertos, si cambia el código del harness (sus `.py`, menos `pruebas.py`) o el

@@ -72,6 +72,11 @@ CLAVES_DESC = ("CommandLine", "command", "TargetFile", "AbsolutePath", "Path", "
                "SearchPath", "DirectoryPath", "pattern", "Query", "query", "Url", "url", "description")
 CLAVES_RUTA = ("Path", "TargetFile", "AbsolutePath", "file_path", "notebook_path")
 PREVIEW = 4          # renglones cambiados que se ven por edición en la vista compacta
+# Muestra máxima de imágenes que un ejecutor puede leer en un turno («limites.imagenes_por_turno» de config.json;
+# 0 = sin límite). Al pasarla, el turno se detiene: es un tope en código para cualquier CLI (corta en la siguiente
+# imagen, porque la CLI ya la leyó). En Claude, además, un hook la niega antes de leerla (limite_lecturas.py).
+LIMITE_IMAGENES = 5
+IMAGENES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico", ".svg", ".psd")
 MAX_GUARDADAS = 400  # renglones cambiados que se guardan en el log por edición (para --detalle)
 
 
@@ -212,6 +217,7 @@ class AdaptadorClaude(Adaptador):
     }
     edicion = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
     prompt_por_stdin = True
+    _vistos = set()  # ids de mensajes ya contados en el consumo parcial (un turno por proceso)
 
     def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
         cmd = [exe, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
@@ -240,7 +246,11 @@ class AdaptadorClaude(Adaptador):
             datos["env"] = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(conf["ventana"]),
                             "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": str(conf.get("porcentaje", 95))}
         if conf.get("sin_hooks"):
-            datos["disableAllHooks"] = True
+            datos["disableAllHooks"] = True  # también apaga el hook de imágenes: queda el corte de ejecutor.py
+        elif LIMITE_IMAGENES:
+            hook = os.path.join(os.path.dirname(os.path.abspath(__file__)), "limite_lecturas.py")
+            datos["hooks"] = {"PreToolUse": [{"matcher": "Read", "hooks": [
+                {"type": "command", "command": f'"{sys.executable}" "{hook}"'}]}]}
         if datos:
             with open(ajustes, "w", encoding="utf-8") as f:
                 json.dump(datos, f, ensure_ascii=False, indent=2)
@@ -273,6 +283,12 @@ class AdaptadorClaude(Adaptador):
         content = msg.get("content") if isinstance(msg, dict) else None
         if t == "assistant" and isinstance(content, list):
             out = []
+            u, mid = msg.get("usage"), msg.get("id")
+            if u and mid and mid not in self._vistos:  # un mensaje llega en varios eventos con el mismo usage
+                self._vistos.add(mid)
+                out.append({"t": "uso_parcial", "uso": {
+                    "input": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
+                    "output": u.get("output_tokens") or 0, "cache": {"read": u.get("cache_read_input_tokens") or 0}}})
             for c in content:
                 if c.get("type") == "text" and c.get("text"):
                     out += [{"t": "texto", "delta": c["text"]}, {"t": "texto_fin"}]
@@ -391,6 +407,8 @@ class AdaptadorFalso(Adaptador):
             return [{"t": "tool_fin", "id": ev.get("id"), "padre": ev.get("padre")}]
         if t == "texto":
             return [{"t": "texto", "delta": ev.get("texto", "")}, {"t": "texto_fin"}]
+        if t == "uso":
+            return [{"t": "uso_parcial", "uso": ev.get("uso") or {}}]
         if t == "fin":
             return [{"t": "fin", "status": ev.get("status", "SIN_RESULTADO"), "respuesta": ev.get("respuesta", ""),
                      "error": "" if ev.get("status") == "SUCCESS" else ev.get("respuesta", ""),
@@ -808,6 +826,17 @@ def procesar(ad, ev, scr, acc):
                     scr.plan(*p)
                 continue
             acc["descs"][n["id"]] = f"{nombre} {describir(params)}"
+            leida = ruta_editada(params) if label == "Lee" else ""
+            if leida.lower().endswith(IMAGENES):
+                acc["imagenes"] = acc.get("imagenes", 0) + 1
+                if LIMITE_IMAGENES and acc["imagenes"] > LIMITE_IMAGENES and "raw" in acc and not acc.get("detener"):
+                    # Se corta en el momento (no en el próximo latido). Si la CLI ya había terminado, el intento queda
+                    # igual como DETENIDO: superó la muestra aunque no hubiera nada que cortar.
+                    acc["detener"] = (f"leyó más de {LIMITE_IMAGENES} imágenes en el turno (la muestra máxima es "
+                                      f"{LIMITE_IMAGENES}; ampliar requiere justificarlo)")
+                    scr.set("comando", f"Deteniendo: {acc['detener']}")
+                    if "proc" in acc:
+                        ui.matar_arbol(acc["proc"])
             path = ruta_completa(ruta_editada(params)) if nombre in ad.edicion else ""
             if path and "raw" in acc:
                 clave = os.path.normcase(os.path.abspath(path))
@@ -872,7 +901,8 @@ def escribir_vivo(path, ad, bloque, model, effort, scr, acc):
     data = {"cli": ad.clave, "nombre": ad.nombre, "bloque": bloque, "modelo": model, "esfuerzo": effort,
             "inicio": scr.start, "actualizado": time.time(), "tipo": scr.kind, "accion": scr.text,
             "acciones": acc["tools"], "añadidas": sum(v[0] for v in acc["diff"].values()),
-            "quitadas": sum(v[1] for v in acc["diff"].values()), "archivos": len(acc["diff"])}
+            "quitadas": sum(v[1] for v in acc["diff"].values()), "archivos": len(acc["diff"]),
+            "tokens": (acc.get("usage") or {}).get("total_tokens"), "imagenes": acc.get("imagenes", 0)}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
@@ -1003,6 +1033,8 @@ def main():
     ap.add_argument("--sin-estilo", action="store_true",
                     help="no antepone la instrucción de estilo de respuesta (estilo_ejecutores de config.json)")
     args = ap.parse_args()
+    global LIMITE_IMAGENES
+    LIMITE_IMAGENES = int((cfg.get("limites") or {}).get("imagenes_por_turno", LIMITE_IMAGENES) or 0)
     repo = os.path.abspath(args.repo) if args.repo else cfg.get("repo", "")
     REPO_PREFIX = repo
     ui.init_terminal()
@@ -1052,6 +1084,11 @@ def main():
     if os.path.exists(estado_path):
         os.remove(estado_path)
     ajustes = os.path.join(ESTADO, f"{ad.prefijo}-{args.bloque}.ajustes.json")
+    contador_imagenes = os.path.join(ESTADO, f"{ad.prefijo}-{args.bloque}.imagenes")
+    os.environ["FLUJO_CONTADOR_IMAGENES"] = contador_imagenes  # para el hook de Claude (limite_lecturas.py)
+    os.environ["FLUJO_LIMITE_IMAGENES"] = str(LIMITE_IMAGENES)
+    if os.path.exists(contador_imagenes):
+        os.remove(contador_imagenes)
     cmd = ad.comando(exe, prompt, model, effort_flag, args.conv, conf, ajustes)
 
     marcar_turno(ad.nombre, args.bloque, "trabajando", f"{args.bloque} en curso · {os.path.basename(args.prompt)}",
@@ -1122,7 +1159,7 @@ def main():
     scr.stop = True
     th.join(timeout=1)
     sys.stdout.write("\r\033[K")
-    for tmp in (vivo_path, ajustes, detener_path):
+    for tmp in (vivo_path, ajustes, detener_path, contador_imagenes):
         try:
             os.remove(tmp)
         except OSError:

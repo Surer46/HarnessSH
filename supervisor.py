@@ -38,6 +38,21 @@ config.json -> "supervisor" (todo opcional):
   "detener_si_vacio": true   sin tareas pendientes ni en curso, el supervisor termina
   "espera_cuota_min": 60     cuánto queda fuera un ejecutor sin cuota (flujo.cmd reactivar <ejecutor> lo adelanta)
   "respaldo": {"Gemini": ["Claude"], ...}   a quién pasa la tarea en una emergencia (por omisión, a cualquier otro)
+
+config.json -> "limites" (topes en código; los agentes no los pueden cambiar: config.json está fuera de sus worktrees):
+  "tokens_por_tarea": 500000      suma de todos los intentos de una tarea. Antes de lanzar: si ya llegó, la tarea pasa
+                                  a «Para ti». Durante el turno: con las CLIs que informan consumo por partes (Claude,
+                                  OpenCode) se corta al llegar; con las que solo lo informan al final (Gemini/agy) el
+                                  corte es al terminar el turno.
+  "tokens_por_dia": null          tope del día para todos los ejecutores juntos: al llegar no se lanza nada nuevo hasta
+                                  mañana (lo que corre termina). null = sin tope.
+  "tokens_por_dia_ejecutor": {"Gemini": 1500000}   al llegar, ese ejecutor queda fuera hasta mañana y sus tareas pasan
+                                  a otro (como sin cuota).
+  "intentos_sin_avance": 4        tantos intentos seguidos sin avance verificado (fallan, no cambian nada o no pasan las
+                                  pruebas) pausan el harness y lo pasan a «Para ti». Las emergencias no cuentan.
+  "imagenes_por_turno": 5         muestra máxima de imágenes por turno (ejecutor.py corta el turno al pasarla; en Claude
+                                  un hook la niega antes). 0 = sin límite.
+Un intento sin consumo informado cuenta como 0 para los topes: el harness lo marca «no reportado» y no lo inventa.
 """
 import argparse
 import datetime
@@ -60,7 +75,9 @@ PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "fal
 INSTRUCCION_ENTREGA = ("Al terminar, escribe al final de tu respuesta exactamente tres renglones, uno cada uno:\n"
                        "DECISIÓN: <la decisión principal que tomaste>\nDUDA: <lo que no pudiste resolver, o «ninguna»>\n"
                        "PENDIENTE: <lo que queda por hacer, o «nada»>\n"
-                       "No hagas commit ni cambies de rama: el harness integra y verifica.")
+                       "No hagas commit ni cambies de rama: el harness integra y verifica.\n"
+                       "Si hay muchas imágenes o archivos parecidos: cuéntalos, revisa una muestra de 5 como máximo y "
+                       "amplía solo si lo justificas en DUDA.")
 RE_ENTREGA = re.compile(r"^\s*(DECISI[OÓ]N|DUDA|PENDIENTE)\s*:\s*(.+)$", re.M | re.I)
 MAX_TRASPASO = 700  # caracteres del resumen de un fallo que pasan al siguiente intento
 # Señales de falta de cuota en el estado o la respuesta de una CLI (Gemini/agy, Claude Code, OpenCode...).
@@ -246,6 +263,11 @@ class Supervisor:
         self.espera_cuota = float(sup.get("espera_cuota_min", 60)) * 60
         self.respaldo = sup.get("respaldo") or {}
         self.entrada = os.path.join(self.datos, "entrada")
+        lim = self.cfg.get("limites") or {}
+        self.tope_tarea = lim.get("tokens_por_tarea", 500000) or None
+        self.tope_dia = lim.get("tokens_por_dia") or None
+        self.tope_dia_ejecutor = lim.get("tokens_por_dia_ejecutor") or {}
+        self.racha_max = int(lim.get("intentos_sin_avance", 4) or 0)
         confs = sup.get("ejecutores") or [{"nombre": c.get("nombre", k), "cli": k}
                                           for k, c in (self.cfg.get("ejecutores") or {}).items()]
         self.slots = [Slot(c) for c in confs]
@@ -310,11 +332,51 @@ class Supervisor:
 
     def pausar(self, motivo="pedido por el usuario"):
         self.db.poner_meta("pausa", "1")
+        self.db.poner_meta("pausa_motivo", motivo)
         self._ev("pausa", f"En pausa: {motivo}. Lo que está en curso termina; no se lanza nada nuevo.")
 
     def reanudar(self):
         self.db.poner_meta("pausa", "0")
+        self.db.poner_meta("racha_sin_avance", 0)
         self._ev("pausa", "Reanudado")
+        if self.terminado:  # se había detenido por la pausa: vuelve a andar
+            self.terminado = False
+            self.iniciar()
+
+    # ------------------------------------------------------------------------------------------- topes
+    def consumo_tarea(self, tid):
+        return sum(i["total"] or 0 for i in self.db.intentos(tid))
+
+    def consumo_hoy(self):
+        return {c["ejecutor"]: c["total"] or 0 for c in self.db.consumo()}
+
+    def tope_dia_alcanzado(self):
+        return bool(self.tope_dia) and sum(self.consumo_hoy().values()) >= self.tope_dia
+
+    def _revisar_topes_del_dia(self):
+        hoy = self.consumo_hoy()
+        manana = dbmod.inicio_del_dia() + 86400 + 60
+        for nombre, tope in self.tope_dia_ejecutor.items():
+            if tope and hoy.get(nombre, 0) >= tope and not self.db.sin_cuota(nombre):
+                self.db.poner_sin_cuota(nombre, manana)
+                self._ev("limite", f"{nombre} llegó a su tope diario ({hoy[nombre]:,} de {tope:,} tokens): queda "
+                                   f"fuera hasta mañana y sus tareas pasan a otro".replace(",", " "), ejecutor=nombre)
+        if self.tope_dia_alcanzado() and self.db.meta("tope_dia_avisado") != str(int(manana)):
+            self.db.poner_meta("tope_dia_avisado", int(manana))
+            self._ev("limite", f"Tope diario alcanzado ({sum(hoy.values()):,} de {self.tope_dia:,} tokens): no se lanza "
+                               "nada nuevo hasta mañana; lo que corre termina".replace(",", " "))
+
+    def _sin_avance(self, ok):
+        """Cuenta intentos seguidos sin avance verificado; al llegar al máximo, pausa y pasa a «Para ti»."""
+        if ok:
+            self.db.poner_meta("racha_sin_avance", 0)
+            return
+        n = int(self.db.meta("racha_sin_avance") or 0) + 1
+        self.db.poner_meta("racha_sin_avance", n)
+        if self.racha_max and n >= self.racha_max and self.db.meta("pausa") != "1":
+            self.pausar(f"{n} intentos seguidos sin avance verificado")
+            self._ev("bloqueo", f"{n} intentos seguidos sin avance verificado: el harness se pausa para que lo "
+                                "revises (Para ti). Reanuda con p en la interfaz.")
 
     def detener(self, slot, motivo="pedido por el usuario", tipo="usuario"):
         """Parada limpia del turno de ese ejecutor (ejecutor.py mata la CLI con sus procesos hijos).
@@ -379,12 +441,20 @@ class Supervisor:
                     self._vigilar_turno(s)
                 elif s.fase == "verificando":
                     self._vigilar_verificacion(s)
+            self._revisar_topes_del_dia()
             self._tareas_de_ejecutores_sin_cuota()
-            if not self.pausado:
+            if not self.pausado and not self.tope_dia_alcanzado():
                 for s in self.slots:
                     if not s.ocupado and not self.db.sin_cuota(s.nombre):
                         t = self.db.siguiente(s.nombre, s.cli)
-                        if t:
+                        if t and self.tope_tarea and self.consumo_tarea(t["id"]) >= self.tope_tarea:
+                            gasto = self.consumo_tarea(t["id"])
+                            self.db.actualizar(t["id"], estado="bloqueada",
+                                               nota=f"tope de tokens por tarea ({gasto:,} de {self.tope_tarea:,})"
+                                               .replace(",", " "))
+                            self._ev("limite", f"{t['id']}: llegó al tope de tokens por tarea; pasa a «Para ti»",
+                                     t["id"])
+                        elif t:
                             self._lanzar(s, t)
             if self.detener_si_vacio and not self.ocupados():
                 pendientes = self.db.tareas("pendiente")
@@ -393,8 +463,15 @@ class Supervisor:
                     self.terminado = True
                     self.motivo_fin = "No queda trabajo: cola vacía y ningún ejecutor ocupado."
                     self._ev("supervisor", self.motivo_fin)
-                elif self.pausado:
-                    pass  # en pausa con trabajo pendiente: espera a que se reanude
+                elif self.pausado or self.tope_dia_alcanzado():
+                    # Queda trabajo pero no se puede lanzar: el supervisor se detiene con el motivo (la interfaz lo
+                    # muestra y «p» lo reanuda; «correr» termina y avisa).
+                    self._auditar()
+                    self.terminado = True
+                    self.motivo_fin = (f"En pausa ({self.db.meta('pausa_motivo') or 'sin motivo'}): "
+                                       f"{len(pendientes)} tarea(s) esperan" if self.pausado else
+                                       f"Tope diario alcanzado: {len(pendientes)} tarea(s) esperan a mañana")
+                    self._ev("supervisor", self.motivo_fin)
 
     # ------------------------------------------------------------------------------------------- lanzar
     def _git(self, cwd, *args, check=True):
@@ -522,6 +599,15 @@ class Supervisor:
     # ------------------------------------------------------------------------------------------- vigilar
     def _vigilar_turno(self, s):
         if s.proc.poll() is None:
+            if self.tope_tarea and s.fase != "deteniendo":
+                vivo = self._json(os.path.join(self.estado_dir, f"{s.prefijo}-{s.tarea['id']}.vivo.json"))
+                gasto = self.consumo_tarea(s.tarea["id"]) + (vivo.get("tokens") or 0)
+                if vivo.get("tokens") and gasto >= self.tope_tarea:
+                    motivo = f"tope de tokens por tarea ({gasto:,} de {self.tope_tarea:,})".replace(",", " ")
+                    self.detener(s, motivo, "tope")
+                    self._ev("limite", f"{s.nombre}: {s.tarea['id']} llegó al {motivo}; se detiene", s.tarea["id"],
+                             s.nombre)
+                    return
             if time.time() - s.inicio > self.max_seg and s.fase != "deteniendo":
                 self.detener(s, f"tiempo máximo de {self.max_seg / 60:.0f} min", "tiempo")
                 self._ev("limite", f"{s.nombre}: {s.tarea['id']} superó el tiempo máximo; se detiene", s.tarea["id"],
@@ -543,6 +629,12 @@ class Supervisor:
             if tipo == "reasignar":
                 self._pasar_a(s, s.reasignar_a, motivo)
                 return
+            if tipo == "tope":
+                self.db.actualizar(tid, estado="bloqueada", asignada=None, nota=motivo)
+                self._ev("bloqueo", f"{tid}: {motivo}; pasa a «Para ti»", tid, s.nombre)
+                self._sin_avance(False)
+                self._liberar(s)
+                return
             self.db.actualizar(tid, estado="pendiente" if tipo == "salida" else "bloqueada", asignada=None,
                                nota=f"detenido: {motivo}")
             self._ev("detenido", f"{s.nombre}: {tid} detenido ({motivo})"
@@ -553,7 +645,9 @@ class Supervisor:
             self._emergencia_cuota(s, status)
             return
         if status != "SUCCESS":
-            self._fallo(s, f"el ejecutor terminó con {status}")
+            detalle = (self._leer(est.get("respuesta")).strip().splitlines() or [""])[-1]
+            self._fallo(s, f"el ejecutor terminó con {status}"
+                        + (f" ({detalle[:160]})" if status == "DETENIDO" and detalle else ""))
             return
         if not est.get("cambios"):
             self._fallo(s, "el ejecutor no cambió ningún archivo")
@@ -607,6 +701,7 @@ class Supervisor:
                 self._fallo(s, "no se pudo hacer commit en el worktree: " + (r.stderr or r.stdout).strip()[:200])
                 return
             self.db.actualizar(tid, estado="por_revisar", asignada=None)
+            self._sin_avance(True)
             self._ev("verificado", f"{tid}: pruebas en verde; queda en la rama {s.tarea.get('rama')} para revisión",
                      tid, s.nombre)
             self._liberar(s)
@@ -759,7 +854,8 @@ class Supervisor:
 
     def _fallo(self, s, motivo):
         t = self.db.tarea(s.tarea["id"])
-        if (t.get("intentos") or 0) < min(self.max_intentos, t.get("max_intentos") or self.max_intentos):
+        self._sin_avance(False)
+        if (t.get("intentos") or 0) < (t.get("max_intentos") or self.max_intentos):
             self.db.actualizar(t["id"], estado="pendiente", asignada=None)
             self._ev("reintento", f"{t['id']}: {motivo}; vuelve a la cola para otro intento", t["id"], s.nombre)
         else:
@@ -816,6 +912,34 @@ class Supervisor:
 
     def _ev(self, tipo, texto, tarea=None, ejecutor=None):
         self.db.evento(tipo, texto, tarea, ejecutor)
+
+
+def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
+    """Veredicto sobre una tarea cerrada, escrito en su auditoría existente (nunca en otra). Lo usan
+    «flujo.cmd veredicto» (el orquestador) y la tecla v de la interfaz (el usuario). Devuelve una línea."""
+    t = base.tarea(tid)
+    if not t:
+        raise ValueError(f"no existe la tarea {tid}")
+    if t["estado"] not in ("por_revisar", "bloqueada", "fallida", "aceptada"):
+        raise ValueError(f"{tid} está {t['estado'].replace('_', ' ')}: el veredicto va cuando se cierra")
+    if decision == "corrige" and not motivo.strip():
+        raise ValueError("una corrección necesita el motivo: es lo que recibe el ejecutor")
+    repo = os.path.abspath(cfg.get("repo") or ".")
+    sup_cfg = cfg.get("supervisor") or {}
+    rama_base = sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"
+    path = auditoria.ruta(repo, tid)
+    if not os.path.exists(path):
+        path = auditoria.escribir(base, t, repo, rama_base)
+    auditoria.poner_veredicto(path, decision, motivo or "sin motivo", quien)
+    cambio = {"acepta": {"estado": "aceptada"}, "descarta": {"estado": "cancelada"},
+              "corrige": {"estado": "pendiente", "nota": f"corrección pedida por el {quien}: {motivo}",
+                          "max_intentos": (t.get("intentos") or 0) + 1}}[decision]
+    base.actualizar(tid, **cambio)
+    t = base.tarea(tid)  # la auditoría refleja el estado nuevo; la sección del veredicto se conserva
+    path = auditoria.escribir(base, t, repo, rama_base)
+    base.poner_meta(f"auditada:{tid}", repr(t["actualizada"]))
+    base.evento("veredicto", f"{tid}: {auditoria.DECISIONES[decision].lower()} ({quien}) · {motivo}", tid)
+    return f"{tid}: {auditoria.DECISIONES[decision].lower()} · {os.path.relpath(path, repo)}"
 
 
 # ----------------------------------------------------------------------------------------------- comandos
@@ -899,6 +1023,7 @@ def main(argv=None):
     try:
         if a.cmd == "tarea":
             print(base.agregar(a.titulo, a.desc, a.archivos, a.prioridad, resolver_ejecutor(cfg, a.ejecutor),
+                               int((cfg.get("supervisor") or {}).get("max_intentos", 3)),
                                modelo=a.modelo, esfuerzo=a.esfuerzo))
         elif a.cmd == "entrada":
             with open(a.archivo, encoding="utf-8") as f:
@@ -931,26 +1056,7 @@ def main(argv=None):
             print(auditoria.escribir(base, t, os.path.abspath(cfg.get("repo") or "."),
                                      sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"))
         elif a.cmd == "veredicto":
-            t = base.tarea(a.tarea)
-            if not t:
-                raise ValueError(f"no existe la tarea {a.tarea}")
-            if t["estado"] not in ("por_revisar", "bloqueada", "fallida", "aceptada"):
-                raise ValueError(f"{a.tarea} está {t['estado'].replace('_', ' ')}: el veredicto va cuando se cierra")
-            repo = os.path.abspath(cfg.get("repo") or ".")
-            sup_cfg = cfg.get("supervisor") or {}
-            path = auditoria.ruta(repo, a.tarea)
-            if not os.path.exists(path):
-                path = auditoria.escribir(base, t, repo, sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main")
-            auditoria.poner_veredicto(path, a.decision, a.motivo)
-            cambio = {"acepta": {"estado": "aceptada"}, "descarta": {"estado": "cancelada"},
-                      "corrige": {"estado": "pendiente", "nota": f"corrección pedida por el orquestador: {a.motivo}",
-                                  "max_intentos": (t.get("intentos") or 0) + 1}}[a.decision]
-            base.actualizar(a.tarea, **cambio)
-            t = base.tarea(a.tarea)  # la auditoría refleja el estado nuevo; la sección del veredicto se conserva
-            path = auditoria.escribir(base, t, repo, sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main")
-            base.poner_meta(f"auditada:{a.tarea}", repr(t["actualizada"]))
-            base.evento("veredicto", f"{a.tarea}: {auditoria.DECISIONES[a.decision].lower()} · {a.motivo}", a.tarea)
-            print(f"{a.tarea}: {auditoria.DECISIONES[a.decision].lower()} · {os.path.relpath(path, repo)}")
+            print(dar_veredicto(base, cfg, a.tarea, a.decision, a.motivo))
         elif a.cmd == "reactivar":
             n = resolver_ejecutor(cfg, a.ejecutor)
             base.poner_sin_cuota(n, 0)
