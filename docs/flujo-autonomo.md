@@ -1,50 +1,230 @@
-# Flujo autónomo de bloques (desde 2026-11-30)
+# Flujo autónomo de tareas (desde 2026-11-30; con supervisor desde 2026-12-10)
 
-El orquestador asigna, revisa, audita e integra sin que el usuario copie ni pegue. El usuario solo interviene en lo que
-aparece en «Para ti» del tablero.
+El orquestador **escribe** tareas y **decide** sobre lo que ya pasó las pruebas. Todo lo demás lo hace el código (el
+supervisor): repartir, lanzar a los ejecutores, vigilarlos, verificar con las pruebas del proyecto, reintentar,
+auditar, aplicar los topes de cuota y, si el proyecto lo activó, publicar en GitHub. El usuario solo interviene en lo que
+aparece en «Para ti».
 
-Para instalarlo con otro orquestador o en otra PC: `INSTALAR.md`, en esta misma carpeta.
+Para instalarlo o usarlo en otra PC: `INSTALAR.md`, en esta misma carpeta. El mapa del código está en `README.md` y
+`ARQUITECTURA.md`.
 
 ## Dónde está cada cosa
 
-- **Código:** `C:\flujo\` es la copia maestra; con ella se arma el ZIP portátil (`flujo.cmd empaquetar`). Un proyecto
-  puede tener su propia copia extraída del ZIP en `<proyecto>\flujo\` (código y datos juntos, fuera de git), o usar la
-  maestra con una carpeta de datos aparte. Nunca va en el repo de un proyecto.
-- **Datos de cada proyecto:** su propia carpeta, con `config.json`, `tasks.js`, `estado\`, `logs\`, `uso-*.csv` y un
-  lanzador `flujo.cmd`. La de Cafetería ITCH es `C:\Cafeteria_ITCH\flujo\`.
-- **Registros que sí van en el repo del proyecto:** prompts en `Prompts/` y auditorías en `Auditorias/`.
+- **Código del harness:** el repositorio de GitHub `Surer46/HarnessSH` (rama `main`). Una copia que sea clon de ese
+  repositorio se actualiza sola cuando se publican cambios: avanza solo si no hay cambios locales y la actualización en
+  caliente lo valida antes de aplicarlo. También se distribuye como ZIP portátil (`flujo.cmd empaquetar`). El código
+  nunca va en el repositorio de un proyecto.
+- **Datos de cada proyecto:** su carpeta de datos (en una copia portátil, la misma carpeta del harness):
+  - `config.json`: ejecutores, verificación, límites, satélites y publicación;
+  - `flujo.db`: cola, intentos, consumo y eventos;
+  - `entrada/`: donde el orquestador deja las tareas;
+  - `instrucciones.md`: lo propio del proyecto;
+  - `LECCIONES.md`: lecciones propuestas;
+  - `estado/` y `logs/`.
+- **Registros en el repo del proyecto:** cada prompt enviado en `Prompts/` y cada auditoría en `Auditorias/`. Los escribe
+  el harness.
 
-Todo se corre con el lanzador de la carpeta de datos, que fija `FLUJO_DATOS` solo para ese comando. Por ejemplo, para
-Cafetería:
+Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <comando>`. Desde Bash:
+`FLUJO_DATOS=<datos> python <código>/flujo.py <comando>`. Sin comando, abre la interfaz.
 
-```powershell
-& 'C:\Cafeteria_ITCH\flujo\flujo.cmd'                      # tablero
-& 'C:\Cafeteria_ITCH\flujo\flujo.cmd' tablero revisar      # diagnóstico
-& 'C:\Cafeteria_ITCH\flujo\flujo.cmd' ejecutor --cli gemini --bloque T23 --prompt <Prompts\...md>
-```
+## El ciclo de una tarea
 
-Desde Bash (el orquestador): `FLUJO_DATOS=/c/Cafeteria_ITCH/flujo python /c/flujo/flujo.py <comando> ...`.
+1. **Escribir (un solo paso).** El orquestador deja un Markdown en `entrada/` con el título, `- Ejecutor:` (nombre o
+   alias; sin esta línea, el primero libre), y si hace falta `- Modelo:`, `- Esfuerzo:`, `- Archivos:` (lo que toca;
+   sin esta línea corre sola) y `- Depende de:`, seguido del prompt en un bloque ```text. El harness lo encola para ese
+   ejecutor y lo lanza cuando esté libre. Un nombre de ejecutor que no existe se rechaza con el motivo
+   (`entrada/rechazadas/`). **Sin pedir visto bueno:** el orquestador elige y escribe las tareas (también las
+   correcciones) sin mostrarle el prompt al usuario. Solo le pregunta lo de «Cuándo se detiene y pasa a «Para ti»» y
+   las dudas que los datos del proyecto no resuelven.
+2. **Lo que hace el harness solo:**
+   - **Prepara el prompt.** Antepone las instrucciones base (`config/instrucciones/base.md`, con las lecciones
+     aprobadas) y las del proyecto, y archiva el prompt tal cual se envía.
+   - **Lanza al ejecutor** en su worktree, en una rama `tarea/<id>`.
+   - **Verifica** con las pruebas del proyecto. Si fallan, reintenta hasta 2 veces con un traspaso breve y contexto
+     nuevo; si pasan, hace commit.
+   - **Escribe la auditoría** (`Auditorias/auditoria-<fecha>-<tarea>.md`).
+3. **Revisar.** En cada sesión, lo primero es `flujo.cmd pendientes`, que en pocas líneas muestra:
+   - qué está «por revisar», con su auditoría y el tamaño del diff;
+   - qué está bloqueado;
+   - qué no se pudo publicar;
+   - qué lecciones esperan;
+   - si la cola quedó vacía, que es cuando toca planear.
+
+   El orquestador no lee el tablero ni los registros.
+4. **Decidir.** El orquestador lee la auditoría y el diff y da su veredicto:
+   `flujo.cmd veredicto <tarea> acepta|corrige|descarta "motivo"`. **No crea otra auditoría ni la reescribe:** el
+   veredicto se escribe en la última sección de la existente. `corrige` devuelve la tarea a la cola con el motivo como
+   traspaso.
+5. **Publicar (si el proyecto lo activó).** Una tarea aceptada se integra en `main` y sube sola, con sus registros (ver
+   «Publicar en GitHub» en `INSTALAR.md`). Si no está activo, integrar y subir es decisión del usuario.
+
+**Emergencias** (la tarea sigue con su avance y no gasta un intento):
+- **Un ejecutor sin cuota a mitad:** su avance pasa a un commit provisional y la tarea pasa a otro ejecutor, sin
+  intervención.
+- **A mano:** `flujo.cmd asignar <tarea> <ejecutor> "motivo"`, o la tecla `e` en la interfaz.
+
+**Sin supervisor (flujo anterior):** el orquestador lanza con `flujo.cmd ejecutor --cli <cli> --bloque <B> --prompt
+<archivo>`, espera con `flujo.cmd tablero esperar`, verifica con `flujo.cmd verificar` y escribe la auditoría a mano
+(`flujo.cmd tablero fila`). Sigue disponible, pero el ciclo de arriba lo reemplaza.
+
+## La interfaz
+
+`flujo.cmd` abre cuatro pestañas fijas:
+- **1 Tablero:** ejecutores, cola, Para ti y eventos;
+- **2 Ejecutores:** todos los del proyecto en una lista, con la vista en vivo del elegido;
+- **3 Cola;**
+- **4 Auditorías:** lo que hace el harness, las tareas cerradas y el visor.
+
+La barra de abajo muestra las teclas de la pestaña abierta, y `?` las muestra todas:
+
+| Tecla | Qué hace |
+|---|---|
+| `a` | agregar una tarea |
+| `n` | sumar un ejecutor |
+| `e` | reasignar |
+| `d` | detener la tarea |
+| `r` | reintentar |
+| `v` | veredicto |
+| `g` | publicar en GitHub |
+| `p` | pausar |
+| `[` `]` | cambiar de ejecutor |
+
+Se actualiza en caliente cuando cambia el código del harness o `config.json`, sin detener a los ejecutores.
+
+## Límites de cuota (en código, no en el prompt)
+
+Están en `config.json` → `limites`. Los ejecutores no los pueden cambiar:
+- **Tokens por tarea:** antes de lanzar; y a mitad del turno, con las CLIs que informan el consumo por partes.
+- **Tokens por día:** el total, y por ejecutor.
+- **Racha sin avance:** pausa tras varios intentos seguidos sin avance verificado.
+- **Imágenes por turno:** una muestra máxima.
+- **Tiempo y reintentos:** tiempo máximo por intento y 2 reintentos.
+
+Un consumo que la CLI no informa queda como «no reportado», nunca como 0 inventado. El detalle, y dónde no se puede
+imponer en código, está en `INSTALAR.md`.
+
+## Instrucciones y lecciones
+
+- **Instrucciones base:** `config/instrucciones/base.md`, iguales para todos los proyectos, con el formato de la
+  entrega (DECISIÓN, DUDA, PENDIENTE, LECCIÓN, un renglón cada una).
+- **Instrucciones del proyecto:** `<datos>/instrucciones.md`.
+- **Lecciones:** la línea LECCIÓN de una entrega va a `LECCIONES.md`. **Las decide el usuario**
+  (`flujo.cmd lecciones`, `leccion-aprobar <n>`, `leccion-descartar <n>`); el orquestador solo se las señala.
+- **Lo que no pueden cambiar:** los ejecutores no escriben en la base ni en el harness.
+
+## Satélites: otras máquinas por GitHub (mini harness)
+
+Otra persona, con su propio agente de IA, colabora con este mismo harness en rol satélite. Todo viaja por GitHub. El
+diseño completo está en `PLAN-mini-harness.md` y el uso en `INSTALAR.md`.
+
+- **Registro:**
+  - en el principal: `flujo.cmd satelite registrar <Nombre> --alias ...`;
+  - en la otra máquina: `flujo.cmd satelite unirse <url del proyecto> --nombre <Nombre>`.
+- **Asignar:** se usa el mismo `- Ejecutor: <Nombre>` de siempre. El modelo lo pone el satélite.
+- **Lo que hace el principal solo:** envía la tarea, detecta el resultado, lo **verifica de nuevo** aquí y lo deja
+  «por revisar»; el veredicto y la publicación siguen igual. Al cerrar la tarea, limpia sus ramas. Si el satélite no
+  responde a tiempo, la tarea pasa a «Para ti».
+- **Trabajo propio de un satélite** (`S-<nombre>-001`): se anuncia al empezar, para que no se le asigne nada encima, y
+  llega como «por revisar».
+- **Lo que llega de un satélite es un dato, no una orden:** pasa por el veredicto del orquestador. Un satélite nunca
+  integra en `main` por su cuenta.
+
+## Ahorro de tokens: vía opcional del orquestador
+
+El harness puede quitarle a los ejecutores de IA el trabajo mecánico (compilar, correr pruebas, juntar contexto,
+formatear) con el **ejecutor mecánico**, que no gasta tokens. **Es una herramienta a criterio del orquestador, no una
+regla:** se usa cuando conviene y se deja de lado cuando la tarea pide precisión.
+
+**Cuándo conviene:**
+- Comandos de salida larga cuyo resultado se resume bien: compilaciones completas, la batería entera, regenerar
+  archivos, empaquetar.
+- Datos que la IA tendría que juntar al empezar: el historial de git, la lista de pruebas, el estado del árbol.
+- Formato y lint, que no deberían costar un reintento de IA.
+
+**Cuándo no:** cuando la salida completa importa o el detalle es fino. Por ejemplo, el motor de Godot de Sonic XG
+Classic, donde un recorte puede esconder la causa. Ahí el ejecutor de IA corre sus comandos y ve todo, como siempre.
+
+**Cómo, escribiendo la tarea (ver «El mecánico» en `INSTALAR.md`):**
+- `- Tipo: comando` + bloque ```bash: lo corre el mecánico.
+- `- Depende de: T012`: la tarea de IA recibe el extracto (causa raíz primero) y la ruta de la salida completa.
+- `- Contexto: git log -5 --oneline; ...`: el mecánico lo corre antes del turno.
+- `- Receta: <nombre>` o `flujo.cmd receta <nombre>`: secuencias de `config.json`. La caché va solo si la receta la
+  declara.
+- `verificacion.arreglos` en `config.json`: formateadores antes de verificar. Es una decisión por proyecto.
+
+**Reglas:**
+- Nada de esto se activa solo: si la tarea no lo pide, el ejecutor trabaja como siempre.
+- La salida completa queda siempre en `logs/`. Si el extracto no alcanza, se le da la ruta al ejecutor o se le pide que
+  corra el comando él mismo.
+- El orquestador no obliga a los ejecutores a delegar comandos a mitad de su turno. Si algún día hace falta, va por
+  opción en la tarea, nunca por regla general.
+
+## Cuándo se detiene y pasa a «Para ti»
+
+- Instalar herramientas, descargar archivos o agregar repositorios.
+- Un permiso que pida un agente (incluidas las acciones que el ejecutor marque como negadas).
+- Decisiones de producto o de aspecto: icono, textos para el cliente, cambios que el usuario vería distintos.
+- Subir a GitHub, salvo que el proyecto tenga activa la publicación automática (tecla `g`). En ese caso, lo aceptado
+  sube solo, y lo que no se pudo subir (conflicto, credenciales, rama protegida) aparece en `flujo.cmd pendientes`.
+- Una tarea bloqueada por:
+  - quedarse sin intentos;
+  - un tope de tokens;
+  - falta de cuota en todos los ejecutores;
+  - un satélite que no respondió a tiempo.
+- La pausa por varios intentos seguidos sin avance verificado (se reanuda con `p`).
+- Las lecciones propuestas (las decide el usuario).
+- Una prueba que no se puede correr por el entorno (escritorio bloqueado, hardware real).
+- Una duda de un ejecutor (en su entrega o detenido) o del orquestador que los datos del proyecto no resuelven.
+- Baterías largas de noche: se pregunta antes.
+
+## Horario
+
+- Desde las 02:45 (`cierre_desde`) no se lanza nada nuevo. La pausa (`estado/PAUSA` de la carpeta de datos) la crea el
+  tablero mientras esté abierto; si no, `ejecutor.py` o `verificar.py` al intentar arrancar entre las 02:45 y las 06:00.
+  Mientras exista, los dos se niegan a arrancar y el tablero muestra «En pausa».
+- A las 03:00 (`todo_detenido`), sin tiempo extra, `ejecutor.py` y `verificar.py` detienen solos lo que siga corriendo:
+  matan la CLI o el paso con los procesos que lanzó, liberan el candado y dejan el estado como `DETENIDO` con el motivo.
+  El orquestador lo anota y lo retoma cuando el usuario diga que se sigue.
+- **Se reanuda solo cuando el usuario escribe que se retoma:** `flujo.cmd tablero reanudar`. No hay hora automática,
+  para no correr el flujo en varios proyectos a la vez; cada proyecto tiene su propia pausa.
+- **Excepción, más tiempo:** si el usuario dice que hay más tiempo, `flujo.cmd tablero extension`. Esa noche el corte no
+  aplica (el tablero muestra «Tiempo extra») hasta que el usuario diga que se finaliza: `fin-extension` y `pausa`, y se
+  cierra igual que a las 02:45. La extensión caduca sola a las 24 horas.
+- Las horas están en `config.json` (`horario`). En Cafetería, la misma regla está en `AGENTS.md` para todos los agentes.
+
+## Usar el harness en otro proyecto
+
+Un proyecto a la vez (decisión del usuario): el flujo no corre en dos proyectos al mismo tiempo.
+
+1. **El código:** clonar `Surer46/HarnessSH` (se actualiza solo) o extraer el ZIP dentro del proyecto. Para probar sin
+   gastar cuota, `flujo.cmd demo` abre la interfaz con ejecutores falsos.
+2. **Los datos del proyecto:** el primer `flujo.cmd tablero revisar` crea `config.json` (en una copia portátil), o se
+   crean con `flujo.cmd tablero nuevo-proyecto <carpeta> --nombre "..." --repo <repo>`.
+3. **Ajustar `config.json`:**
+   - `verificacion`, que depende del lenguaje (ver «Pruebas y verificación»);
+   - los ejecutores: `flujo.cmd ejecutor-agregar <nombre> --cli <cli>`, o la tecla `n`;
+   - si hace falta, los límites, los satélites y la publicación.
+
+   Repetir `flujo.cmd tablero revisar` hasta que diga «Todo listo».
+4. **Otra CLI de IA:** `flujo.cmd cli-agregar <clave> --comando "{exe} ... {prompt}"` la deja funcionando sin
+   programar (adaptador genérico). Para ver sus herramientas y su consumo, se le escribe un adaptador propio en
+   `harness/ejecutores/adaptadores.py`. Después, `flujo.cmd pruebas` y una corrida real corta.
+5. **Registros:** los prompts y las auditorías van en el repo del proyecto. El harness no.
 
 ## Piezas del código
 
-Desde 2026-12-10 el código está en carpetas por responsabilidad. El mapa está en `README.md` y el detalle en
-`docs/ARQUITECTURA.md`. Las secciones de abajo describen cada pieza por su nombre de archivo:
-- `harness/ejecutores/ejecutor.py` y `harness/ejecutores/adaptadores.py`;
-- `harness/legado/dispatch.py`;
-- `harness/hooks/sesion.py`;
-- `harness/verificacion/verificar.py`.
+El mapa está en `README.md` y el detalle en `ARQUITECTURA.md`. Estas son las piezas que más conviene conocer:
 
-Todo se sigue corriendo con `flujo.cmd <comando>`.
-
-### ejecutor.py: un turno
+### Un turno (`harness/ejecutores/ejecutor.py`)
 
 - Lanza la CLI en modo de aceptar ediciones, nunca saltándose permisos, con el prompt archivado en `Prompts/`: el
   ejecutor recibe solo el bloque ```text del Markdown.
-- `--cli` elige el adaptador: `gemini` (Gemini 4 Neon por `agy -p`; el de por omisión) o `claude` (Claude Code,
-  `claude -p`). Para otra CLI se agrega un adaptador: cómo se lanza, cómo se leen sus eventos y cómo se llaman sus
-  herramientas.
-- Muestra cada acción en recuadros por tipo (lectura, edición, comandos, navegador, agentes…) y las líneas que cambia
-  cada edición (`--detalle` para verlas todas).
+- `--cli` elige el adaptador (`harness/ejecutores/adaptadores.py`): `gemini` (Gemini por `agy -p`), `claude` (Claude
+  Code, `claude -p`), `opencode`, `mecanico` (comandos sin IA), `falso` (pruebas) o una CLI declarada con
+  `flujo.cmd cli-agregar` (adaptador genérico).
+- Muestra cada acción en estilo árbol (icono, etiqueta y objeto; debajo el diff o el resultado) y las líneas que cambia
+  cada edición (`--detalle` para verlas todas). Los cambios del turno se miden con git al terminar: cuentan también los
+  hechos con comandos de shell.
 - Al terminar escribe `estado/<cli>-<bloque>.json` y una fila en `uso-<cli>.csv`; el log completo queda en `logs/`.
 - Otras opciones: `--conv <id>` continúa una conversación, `--limpiar <bloque>` borra la conversación de un bloque
   aceptado (Claude Code no tiene comando para eso), `--replay <log>` repite una corrida sin IA, `--repo <carpeta>`
@@ -63,24 +243,19 @@ Todo se sigue corriendo con `flujo.cmd <comando>`.
   instalada en la CLI de un ejecutor, instalarla va a «Para ti».
 - Un evento con formato inesperado se avisa y no detiene el turno. Ctrl+C o una parada dejan el estado igual.
 
-### dispatch.py: el tablero y sus comandos
+### Verificación (`harness/verificacion/verificar.py`)
 
-- **Sin argumentos:** el tablero (pestaña «Tablero»). Se redibuja cuando cambia `tasks.js`, muestra en vivo el turno de
-  `ejecutor.py` o la batería de `verificar.py` en curso, suma los tokens del día y crea la pausa de las 02:45. Si cambia
-  su código, se reinicia solo (salvo que el código nuevo tenga un error).
-- **Actualizar el tablero** (nunca a mano; la hora sale del reloj y los eventos quedan en orden): `evento "texto"`,
-  `ronda "texto"`, `ejecutor <nombre> --fase --bloque --detalle --modelo --esfuerzo --terminal --evento`,
-  `para-ti <id> --que --por-que --estado pendiente|aviso|hecho`.
-- **Horario:** `pausa`, `reanudar`, `extension`, `fin-extension`.
-- **Esperar:** `esperar estado:<cli>-<bloque>` (o `verificacion:<nombre>`, `archivo:<ruta>`) `--max-min 120`; código 0
-  si llegó (y resume el resultado), 2 si se venció.
-- **Parar:** `detener <cli>-<bloque>` (o `verificacion-<nombre>`): para de forma limpia, con los procesos que lanzó.
-- **Auditorías y cuota:** `fila <cli>-<bloque> ...` imprime la tabla de la auditoría lista para pegar; `uso --dias 7`
-  resume tokens por día, ejecutor y bloque.
-- **Mantenimiento:** `revisar` (diagnóstico: configuración, CLI, toolchain, candado, restos de turnos, pausa,
-  `tasks.js`); `nuevo-proyecto <carpeta> --nombre --repo` (datos de otro proyecto).
+- `verificar <nombre>`: compila (si el proyecto lo define) y corre las pruebas automáticas en cada variante;
+  `--interfaz <pruebas>` agrega las de interfaz, una a la vez. Otras opciones: `--variantes`, `--pruebas <variantes>`
+  (sin nada, ninguna), `--sin-compilar`, `--solo-interfaz`, `--repo`.
+- Espera el turno del candado (si el proyecto usa uno) y lo libera siempre, también si algo falla.
+- `--sin-tocar <pruebas>`: las pruebas de interfaz que escriben con el teclado esperan solas a que la PC lleve
+  `sin_tocar_s` segundos sin uso.
+- Guarda los logs en `logs/verificacion-<nombre>-<fecha>/` y el resultado en `estado/verificacion-<nombre>.json`; cada
+  paso muestra una línea de resumen (reconoce la de CTest, cargo, dotnet, Maven, Jest/Vitest, pytest y go test; si no,
+  la última línea de la salida).
 
-### sesion.py: el tablero se actualiza solo (desde 2026-12-01)
+### Sesiones interactivas de Claude Code (`harness/hooks/sesion.py`)
 
 - Las sesiones interactivas de Claude Code (un ejecutor como CafeCH2 y el propio orquestador) no pasan por
   `ejecutor.py`. Sus hooks llaman a `flujo.cmd hook <Nombre>` en cada evento, y esa llamada escribe
@@ -135,17 +310,25 @@ Todo se sigue corriendo con `flujo.cmd <comando>`.
 - **Comportamiento:** el hook no imprime nada, siempre sale con 0 y tarda unos 100 ms. Un archivo de más de 12 h sin
   eventos se ignora.
 
-### verificar.py: batería del orquestador
+### El tablero anterior (`harness/legado/dispatch.py`)
 
-- `verificar <nombre>`: compila (si el proyecto lo define) y corre las pruebas automáticas en cada variante;
-  `--interfaz <pruebas>` agrega las de interfaz, una a la vez. Otras opciones: `--variantes`, `--pruebas <variantes>`
-  (sin nada, ninguna), `--sin-compilar`, `--solo-interfaz`, `--repo`.
-- Espera el turno del candado (si el proyecto usa uno) y lo libera siempre, también si algo falla.
-- `--sin-tocar <pruebas>`: las pruebas de interfaz que escriben con el teclado esperan solas a que la PC lleve
-  `sin_tocar_s` segundos sin uso.
-- Guarda los logs en `logs/verificacion-<nombre>-<fecha>/` y el resultado en `estado/verificacion-<nombre>.json`; cada
-  paso muestra una línea de resumen (reconoce la de CTest, cargo, dotnet, Maven, Jest/Vitest, pytest y go test; si no,
-  la última línea de la salida).
+Se conserva para el flujo sin supervisor (`flujo.cmd tablero ...`); con el supervisor, la interfaz lo reemplaza.
+
+
+- **Sin argumentos:** el tablero (pestaña «Tablero»). Se redibuja cuando cambia `tasks.js`, muestra en vivo el turno de
+  `ejecutor.py` o la batería de `verificar.py` en curso, suma los tokens del día y crea la pausa de las 02:45. Si cambia
+  su código, se reinicia solo (salvo que el código nuevo tenga un error).
+- **Actualizar el tablero** (nunca a mano; la hora sale del reloj y los eventos quedan en orden): `evento "texto"`,
+  `ronda "texto"`, `ejecutor <nombre> --fase --bloque --detalle --modelo --esfuerzo --terminal --evento`,
+  `para-ti <id> --que --por-que --estado pendiente|aviso|hecho`.
+- **Horario:** `pausa`, `reanudar`, `extension`, `fin-extension`.
+- **Esperar:** `esperar estado:<cli>-<bloque>` (o `verificacion:<nombre>`, `archivo:<ruta>`) `--max-min 120`; código 0
+  si llegó (y resume el resultado), 2 si se venció.
+- **Parar:** `detener <cli>-<bloque>` (o `verificacion-<nombre>`): para de forma limpia, con los procesos que lanzó.
+- **Auditorías y cuota:** `fila <cli>-<bloque> ...` imprime la tabla de la auditoría lista para pegar; `uso --dias 7`
+  resume tokens por día, ejecutor y bloque.
+- **Mantenimiento:** `revisar` (diagnóstico: configuración, CLI, toolchain, candado, restos de turnos, pausa,
+  `tasks.js`); `nuevo-proyecto <carpeta> --nombre --repo` (datos de otro proyecto).
 
 ## Pruebas y verificación (cualquier lenguaje)
 
@@ -191,111 +374,6 @@ proyecto (Rust, C#, Java, Python, JavaScript, C++…) y lo escribe en `config.js
 Los comandos son los del propio proyecto. Por ejemplo, solo como referencia: `cargo build` y `cargo test` (Rust);
 `dotnet build` y `dotnet test` (C#); `mvn -q test` o `gradle test` (Java); `npm test` (JavaScript); `pytest` (Python);
 `go test ./...` (Go); `cmake --build {dir}` y `ctest --test-dir {dir}` (C++, como en Cafetería ITCH).
-
-## Ciclo de un bloque
-
-1. **Redactar.** El prompt se guarda en `Prompts/prompts-<fecha>-<bloque>.md`, con ejecutor, modelo, esfuerzo y el
-   texto en un bloque ```text.
-   **Sin pedir visto bueno:** el orquestador elige, redacta y lanza los bloques (también correcciones y auditorías)
-   sin preguntar al usuario ni mostrarle el prompt antes. Solo le pregunta lo de «Cuándo se detiene y pasa a «Para
-   ti»», las dudas de los ejecutores que no pueda resolver con los datos del proyecto y sus propias dudas de diseño.
-   Después de lanzar, le dice en una o dos líneas qué hace cada ejecutor.
-2. **Lanzar.** Gemini con `flujo.cmd ejecutor --cli gemini` (una conversación nueva por bloque) en su pestaña, y en
-   segundo plano `flujo.cmd tablero esperar estado:gemini-<bloque> --max-min 120`. Claude Terminal (en Cafetería, la
-   sesión `CafeCH2`) recibe el prompt por mensaje entre sesiones, y el orquestador se suscribe a su aviso de «quedó
-   libre».
-3. **Plan (si el bloque lo pide).** El ejecutor responde y se detiene. El orquestador revisa y guarda la respuesta en
-   `Prompts/prompts-<fecha>-<bloque>-respuesta.md`. Gemini la recibe en su misma conversación (`--conv`) y Claude
-   Terminal por mensaje.
-4. **Implementar.** El ejecutor deja la entrega en `entregas/entrega-<fecha>-<bloque>.md`.
-5. **Auditar.** Con el supervisor (desde 2026-12-10) la auditoría ya existe: el harness la escribe sola en
-   `Auditorias/auditoria-<fecha>-<tarea>.md` al cerrar la tarea. **El orquestador no crea otra auditoría ni la reescribe:**
-   lee esa, revisa el diff y deja su veredicto en ella con
-   `flujo.cmd veredicto <tarea> acepta|corrige|descarta "motivo"`, que lo escribe en su última sección (y acumula los
-   veredictos si hubo correcciones). `corrige` devuelve la tarea a la cola con el motivo como traspaso. Si aparece una
-   segunda auditoría de la misma tarea, el harness lo avisa en «Para ti».
-   Sin supervisor (flujo anterior): el orquestador verifica con `flujo.cmd verificar` (una batería a la vez; ver «Pruebas
-   y verificación») y escribe `Auditorias/auditoria-<fecha>-<bloque>.md` con ejecutor, modelo, esfuerzo y tokens
-   (`flujo.cmd tablero fila gemini-<bloque>`).
-   Después hace el commit o la fusión en `main`, actualiza `docs/ORQUESTADOR.md` y, si el bloque era
-   de Gemini y no espera corrección, borra su conversación con `flujo.cmd ejecutor --cli gemini --limpiar <bloque>`.
-6. **Corrección.** Si algo no pasa, se escribe un bloque corto (`<bloque>b`) y se vuelve al paso 2.
-7. **Siguiente.** Al aceptar, el orquestador redacta el siguiente bloque para ese ejecutor. Una ronda es un B (Claude
-   Terminal) y un T (Gemini) en paralelo sobre archivos distintos. Se sigue hasta que el usuario diga que se para.
-
-## Ahorro de tokens: vía opcional del orquestador
-
-El harness puede quitarle a los ejecutores de IA el trabajo mecánico (compilar, correr pruebas, juntar contexto,
-formatear) con el **ejecutor mecánico**, que no gasta tokens. **Es una herramienta a criterio del orquestador, no una
-regla:** se usa cuando conviene y se deja de lado cuando la tarea pide precisión.
-
-**Cuándo conviene:**
-- Comandos de salida larga cuyo resultado se resume bien: compilaciones completas, la batería entera, regenerar
-  archivos, empaquetar.
-- Datos que la IA tendría que juntar al empezar: el historial de git, la lista de pruebas, el estado del árbol.
-- Formato y lint, que no deberían costar un reintento de IA.
-
-**Cuándo no:** cuando la salida completa importa o el detalle es fino. Por ejemplo, el motor de Godot de Sonic XG
-Classic, donde un recorte puede esconder la causa. Ahí el ejecutor de IA corre sus comandos y ve todo, como siempre.
-
-**Cómo, escribiendo la tarea (ver «El mecánico» en `INSTALAR.md`):**
-- `- Tipo: comando` + bloque ```bash: lo corre el mecánico.
-- `- Depende de: T012`: la tarea de IA recibe el extracto (causa raíz primero) y la ruta de la salida completa.
-- `- Contexto: git log -5 --oneline; ...`: el mecánico lo corre antes del turno.
-- `- Receta: <nombre>` o `flujo.cmd receta <nombre>`: secuencias de `config.json`. La caché va solo si la receta la
-  declara.
-- `verificacion.arreglos` en `config.json`: formateadores antes de verificar. Es una decisión por proyecto.
-
-**Reglas:**
-- Nada de esto se activa solo: si la tarea no lo pide, el ejecutor trabaja como siempre.
-- La salida completa queda siempre en `logs/`. Si el extracto no alcanza, se le da la ruta al ejecutor o se le pide que
-  corra el comando él mismo.
-- El orquestador no obliga a los ejecutores a delegar comandos a mitad de su turno. Si algún día hace falta, va por
-  opción en la tarea, nunca por regla general.
-
-## Cuándo se detiene y pasa a «Para ti»
-
-- Instalar herramientas, descargar archivos o agregar repositorios.
-- Un permiso que pida un agente (incluidas las acciones que `ejecutor.py` marque como negadas).
-- Decisiones de producto o de aspecto: icono, textos para el cliente, cambios que el usuario vería distintos.
-- Subir a GitHub, salvo que el proyecto tenga activa la publicación automática (tecla `g`; ver «Publicar en GitHub»
-  en `INSTALAR.md`). En ese caso, lo aceptado sube solo y lo que no se pudo subir aparece en `flujo.cmd pendientes`.
-- Una prueba que no se puede correr por el entorno (escritorio bloqueado, hardware real).
-- El mismo fallo dos veces seguidas en un bloque.
-- Una duda de un ejecutor (en su entrega o detenido) o del orquestador que los datos del proyecto no resuelven.
-- Baterías largas de noche: se pregunta antes.
-
-## Horario
-
-- Desde las 02:45 (`cierre_desde`) no se lanza nada nuevo. La pausa (`estado/PAUSA` de la carpeta de datos) la crea el
-  tablero mientras esté abierto; si no, `ejecutor.py` o `verificar.py` al intentar arrancar entre las 02:45 y las 06:00.
-  Mientras exista, los dos se niegan a arrancar y el tablero muestra «En pausa».
-- A las 03:00 (`todo_detenido`), sin tiempo extra, `ejecutor.py` y `verificar.py` detienen solos lo que siga corriendo:
-  matan la CLI o el paso con los procesos que lanzó, liberan el candado y dejan el estado como `DETENIDO` con el motivo.
-  El orquestador lo anota y lo retoma cuando el usuario diga que se sigue.
-- **Se reanuda solo cuando el usuario escribe que se retoma:** `flujo.cmd tablero reanudar`. No hay hora automática,
-  para no correr el flujo en varios proyectos a la vez; cada proyecto tiene su propia pausa.
-- **Excepción, más tiempo:** si el usuario dice que hay más tiempo, `flujo.cmd tablero extension`. Esa noche el corte no
-  aplica (el tablero muestra «Tiempo extra») hasta que el usuario diga que se finaliza: `fin-extension` y `pausa`, y se
-  cierra igual que a las 02:45. La extensión caduca sola a las 24 horas.
-- Las horas están en `config.json` (`horario`). En Cafetería, la misma regla está en `AGENTS.md` para todos los agentes.
-
-## Usar el harness en otro proyecto
-
-Un proyecto a la vez (decisión del usuario): el flujo no corre en dos proyectos al mismo tiempo.
-
-1. **Crear los datos del proyecto:**
-   `& 'C:\Cafeteria_ITCH\flujo\flujo.cmd' tablero nuevo-proyecto <carpeta de datos> --nombre "Proyecto X" --repo <repo>`.
-   Copia de la configuración actual lo que no depende del proyecto (ejecutores, horario, paleta), deja `verificacion`
-   vacía con una nota y crea el `flujo.cmd` de esa carpeta. No pisa un proyecto que ya existe.
-2. **Ajustar `config.json`** de esa carpeta: `verificacion`, que empieza vacía porque depende del lenguaje (cómo se
-   compila si hace falta, cómo corren las pruebas automáticas y, si hay, las de interfaz; ver «Pruebas y verificación»),
-   y borrar su `_nota`. Repetir `flujo.cmd tablero revisar` hasta que diga «Todo listo».
-3. **Abrir el tablero** de ese proyecto con su `flujo.cmd` y registrar a los ejecutores con `flujo.cmd tablero
-   ejecutor <nombre> ...`.
-4. **Otra CLI de IA:** agregar un adaptador en `ejecutor.py` y su entrada en `ejecutores`, correr `flujo.cmd pruebas` y
-   hacer una corrida real corta con `--repo` en una carpeta temporal.
-5. **Registros:** los prompts y auditorías van en el repo del proyecto, con el mismo formato. El harness no.
 
 ## Lo que no cambia
 

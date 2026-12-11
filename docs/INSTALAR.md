@@ -198,7 +198,8 @@ Con la publicación activa, las tareas nuevas parten de lo último publicado (`o
 | Quitar uno libre | `flujo.cmd ejecutor-quitar "Gemini 2"` |
 | Declarar una CLI nueva (p. ej. ChatGPT por la CLI de Codex) | `flujo.cmd cli-agregar codex --comando "{exe} exec {prompt}" --nombre ChatGPT --banner CHATGPT`. Usa el adaptador genérico: la salida de la CLI se ve como texto, los cambios se miden con git al terminar, el resultado sale del código de salida y el consumo queda «no reportado» |
 
-Para que una CLI nueva muestre sus herramientas y su consumo, se le escribe un adaptador propio en `ejecutor.py`
+Para que una CLI nueva muestre sus herramientas y su consumo, se le escribe un adaptador propio en
+`harness/ejecutores/adaptadores.py`
 (como `AdaptadorGemini` o `AdaptadorClaude`: cómo se lanza, cómo se leen sus eventos y cómo se llaman sus
 herramientas) y se registra en `ADAPTADORES`. Mientras tanto, el genérico la deja funcionando.
 
@@ -283,13 +284,14 @@ con `ejecutor --cli claude --limpiar <B>`.
 
 ## Otra forma: un solo código para varios proyectos
 
-En vez de extraer una copia por proyecto, el código puede vivir en una carpeta (por ejemplo `C:\flujo\`) y cada proyecto
+En vez de extraer una copia por proyecto, el código puede vivir en un clon de `Surer46/HarnessSH` y cada proyecto
 tener solo su carpeta de datos: `flujo.cmd tablero nuevo-proyecto <carpeta de datos> --nombre "..." --repo <repo>` la
-crea con su propio `flujo.cmd`. Así un arreglo al código sirve para todos, pero hay que llevar esa carpeta a cada PC.
+crea con su propio `flujo.cmd`. Así un arreglo al código sirve para todos, y el clon se actualiza solo cuando se
+publica en el repositorio.
 
 ## Primera sesión, en orden
 
 1. `tablero revisar` en «Todo listo» y `pruebas` en verde.
-2. Leer `flujo-autonomo.md` y las reglas del proyecto (`AGENTS.md` o equivalente).
-3. Anotar en el tablero la ronda y los ejecutores.
-4. Redactar el primer bloque, archivar su prompt, lanzarlo y esperar.
+2. Leer `flujo-autonomo.md` (el ciclo de una tarea) y las reglas del proyecto (`AGENTS.md` o equivalente).
+3. Abrir la interfaz (`flujo.cmd`) y correr `flujo.cmd pendientes`.
+4. Escribir las primeras tareas en `entrada/`: el harness las lanza solo.
