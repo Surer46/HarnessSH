@@ -277,10 +277,13 @@ class AdaptadorClaude(Adaptador):
                 if c.get("type") == "text" and c.get("text"):
                     out += [{"t": "texto", "delta": c["text"]}, {"t": "texto_fin"}]
                 elif c.get("type") == "tool_use":
-                    out.append({"t": "tool", "id": c.get("id"), "nombre": c.get("name", ""), "params": c.get("input") or {}})
+                    inp = c.get("input") or {}
+                    out.append({"t": "tool", "id": c.get("id"), "nombre": c.get("name", ""), "params": inp,
+                                "padre": ev.get("parent_tool_use_id"), "fondo": bool(inp.get("run_in_background"))})
             return out
         if t == "user" and isinstance(content, list):
-            return [{"t": "tool_fin", "id": c.get("tool_use_id")} for c in content if c.get("type") == "tool_result"]
+            return [{"t": "tool_fin", "id": c.get("tool_use_id"), "padre": ev.get("parent_tool_use_id")}
+                    for c in content if c.get("type") == "tool_result"]
         if t == "result":
             u = ev.get("usage") or {}
             uso = {"input_tokens": u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0),
@@ -358,7 +361,47 @@ class AdaptadorOpenCode(Adaptador):
         return "SUCCESS" if codigo == 0 else f"ERROR_{codigo}"
 
 
-ADAPTADORES = {a.clave: a for a in (AdaptadorGemini(), AdaptadorClaude(), AdaptadorOpenCode())}
+class AdaptadorFalso(Adaptador):
+    """CLI falsa (falso_cli.py) para probar el harness y la interfaz sin gastar cuota. Sus eventos ya vienen casi
+    normalizados: tool, tool_fin, texto, fin; un subagente es la herramienta «Agent» y sus acciones traen «padre»."""
+    clave, nombre, prefijo, banner = "falso", "Falso", "falso", "FALSO"
+    tools = {"Read": ("Lee", "→", "aqua"), "Grep": ("Busca", "⌕", "aqua"), "Bash": ("Comando", "$", "cielo"),
+             "Edit": ("Edita", "✎", "indigo"), "Agent": ("Agente", "◆", "ia")}
+    edicion = {"Edit"}
+    prompt_por_stdin = True
+
+    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
+        return [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "falso_cli.py")]
+
+    def ajustar(self, modelo, esfuerzo):
+        return modelo or "falso-1", esfuerzo
+
+    def esfuerzo_por_omision(self, modelo, conf):
+        return "simulado"
+
+    def traducir(self, ev):
+        t = ev.get("tipo")
+        if t == "init":
+            return [{"t": "init", "conv": ev.get("conv", ""), "modelo": ev.get("modelo", "")}]
+        if t == "tool":
+            p = ev.get("params") or {}
+            return [{"t": "tool", "id": ev.get("id"), "nombre": ev.get("nombre", ""), "params": p,
+                     "padre": ev.get("padre"), "fondo": bool(p.get("run_in_background"))}]
+        if t == "tool_fin":
+            return [{"t": "tool_fin", "id": ev.get("id"), "padre": ev.get("padre")}]
+        if t == "texto":
+            return [{"t": "texto", "delta": ev.get("texto", "")}, {"t": "texto_fin"}]
+        if t == "fin":
+            return [{"t": "fin", "status": ev.get("status", "SIN_RESULTADO"), "respuesta": ev.get("respuesta", ""),
+                     "error": "" if ev.get("status") == "SUCCESS" else ev.get("respuesta", ""),
+                     "uso": ev.get("uso") or {}, "duracion": ev.get("duracion", 0), "conv": ev.get("conv", "")}]
+        return []
+
+    def fin_por_salida(self, codigo, acc):
+        return "SUCCESS" if codigo == 0 else f"ERROR_{codigo}"
+
+
+ADAPTADORES = {a.clave: a for a in (AdaptadorGemini(), AdaptadorClaude(), AdaptadorOpenCode(), AdaptadorFalso())}
 
 
 def adaptador_de_log(path):
@@ -658,8 +701,8 @@ def nuevo_acc(conv=""):
 # Antes se copiaba el archivo cuando la CLI anunciaba la edición y se comparaba al terminar. AGY (y OpenCode) aplican
 # la edición antes de que el anuncio llegue, así que la copia ya traía el cambio y salía «+0 -0» (35 de 80 ediciones
 # en una muestra de logs de SXGPC, 2026-12-10). Ahora la base de cada archivo no depende de cuándo llega el anuncio:
-# la primera vez es su versión en git al empezar el turno (con los cambios sin commit, vía «git stash create»; vacía
-# si el archivo es nuevo) y después, lo último que se midió. Sin git, o con un archivo sin seguimiento que ya existía,
+# la primera vez es el archivo tal como estaba al empezar el turno (foto del árbol con git, también lo no seguido;
+# vacía si el archivo no existía) y después, lo último que se midió. Sin git (o un archivo ignorado por .gitignore)
 # se usa la copia al anunciar (el método anterior).
 SIN_BASE = object()
 
@@ -673,14 +716,28 @@ def _git(cwd, *args):
 
 
 def preparar_base(acc, repo):
-    """Referencia de git del estado del repo al empezar el turno (sin tocar nada del repo)."""
+    """Foto del árbol de trabajo al empezar el turno, como un «tree» de git: incluye cambios sin commit y archivos sin
+    seguimiento (respeta .gitignore). Se arma con un índice temporal, así no toca el índice ni el árbol del repo."""
     top = (_git(repo, "rev-parse", "--show-toplevel") or "").strip()
-    if not top or _git(repo, "rev-parse", "--verify", "-q", "HEAD") is None:
+    if not top:
         return
-    ref = (_git(top, "stash", "create") or "").strip() or "HEAD"
-    otros = _git(top, "ls-files", "--others", "--exclude-standard", "-z") or ""
-    acc["git"] = {"top": os.path.normcase(os.path.abspath(top)), "ref": ref,
-                  "sin_seguir": {os.path.normcase(os.path.abspath(os.path.join(top, x))) for x in otros.split("\0") if x}}
+    indice = os.path.join(ESTADO, f"indice-{os.getpid()}.tmp")
+    env = dict(os.environ, GIT_INDEX_FILE=indice)
+    try:
+        if _git(top, "rev-parse", "--verify", "-q", "HEAD") is not None:
+            subprocess.run(["git", "-C", top, "read-tree", "HEAD"], env=env, capture_output=True, timeout=60)
+        subprocess.run(["git", "-C", top, "add", "-A"], env=env, capture_output=True, timeout=120)
+        r = subprocess.run(["git", "-C", top, "write-tree"], env=env, capture_output=True, timeout=60)
+        ref = r.stdout.decode().strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        ref = ""
+    finally:
+        try:
+            os.remove(indice)
+        except OSError:
+            pass
+    if ref:
+        acc["git"] = {"top": os.path.normcase(os.path.abspath(top)), "ref": ref, "sin_seguir": set()}
 
 
 def contenido_base(acc, path):
@@ -726,6 +783,17 @@ def procesar(ad, ev, scr, acc):
             acc["tools"] += 1
             nombre, params = n["nombre"], n["params"]
             label, sym, col = ad.estilo(nombre)
+            padre = acc["fondo"].get(n.get("padre"))
+            if padre is not None:  # acción de un subagente: va a su rama del panel de segundo plano, no al flujo
+                padre["ultimo"] = f"{label} {short_path(describir(params))}"
+                if n.get("id") is not None:
+                    padre["hijos"].add(n["id"])
+                continue
+            if label == "Agente" or n.get("fondo"):
+                acc["fondo"][n["id"]] = {"tipo": "Subagente" if label == "Agente" else "Comando",
+                                         "nombre": str(params.get("description") or describir(params)),
+                                         "inicio": time.time(), "fin": None, "ultimo": "", "hijos": set(),
+                                         "persiste": label != "Agente"}
             if label == "Plan":
                 p = plan_de(params)
                 if p:
@@ -746,6 +814,11 @@ def procesar(ad, ev, scr, acc):
                 acc["edits"][n["id"]] = path
             scr.tool(label, sym, col, describir(params))
         elif t == "tool_fin":
+            f = acc["fondo"].get(n["id"])
+            if f is not None and not f["persiste"]:
+                f["fin"] = time.time()  # un comando en segundo plano sigue hasta el final del turno
+            if any(n["id"] in x["hijos"] for x in acc["fondo"].values()):
+                continue
             if "raw" in acc and n["id"] in acc["snap"]:
                 path = acc["edits"].pop(n["id"])
                 ahora = read_lines(path)
@@ -781,6 +854,8 @@ def procesar(ad, ev, scr, acc):
                 for ln in ui.wrap(f"✖ {n['error']}", cols() - 4):
                     scr.line(f"  {ui.c('error')}{ln}{R}")
             acc["conv_id"] = n.get("conv") or acc["conv_id"]
+            for f in acc["fondo"].values():
+                f["fin"] = f["fin"] or time.time()
             acc["status"], acc["response"] = n["status"], n["respuesta"]
             acc["usage"], acc["duration"] = n["uso"], n["duracion"]
 
@@ -918,6 +993,7 @@ def main():
     ap.add_argument("--replay", default="", help="reproduce un logs/*.jsonl sin llamar a la IA")
     ap.add_argument("--detalle", action="store_true", help="muestra todas las líneas cambiadas, no solo las primeras")
     ap.add_argument("--limpiar", nargs="+", metavar="BLOQUE", help="borra la conversación de esos bloques")
+    ap.add_argument("--log", default="", help="ruta del registro jsonl del turno (la elige el supervisor)")
     ap.add_argument("--sin-estilo", action="store_true",
                     help="no antepone la instrucción de estilo de respuesta (estilo_ejecutores de config.json)")
     args = ap.parse_args()
@@ -963,8 +1039,9 @@ def main():
     model, effort_flag = ad.ajustar(model, effort_flag)
     effort = effort_flag or ad.esfuerzo_por_omision(model, conf)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    raw_path = os.path.join(LOGS, f"{ad.prefijo}-{args.bloque}-{stamp}.jsonl")
-    resp_path = os.path.join(LOGS, f"{ad.prefijo}-{args.bloque}-{stamp}.md")
+    raw_path = os.path.abspath(args.log) if args.log else os.path.join(LOGS, f"{ad.prefijo}-{args.bloque}-{stamp}.jsonl")
+    resp_path = raw_path[:-len(".jsonl")] + ".md" if raw_path.endswith(".jsonl") else raw_path + ".md"
+    os.makedirs(os.path.dirname(raw_path), exist_ok=True)
     estado_path = os.path.join(ESTADO, f"{ad.prefijo}-{args.bloque}.json")
     if os.path.exists(estado_path):
         os.remove(estado_path)
@@ -1053,7 +1130,7 @@ def main():
                    "duracion_s": round(duration, 1), "conversation_id": conv_id, "status": status,
                    "exit_code": proc.returncode, "respuesta": resp_path, "log": raw_path,
                    "cambios": {k: {"añadidas": v[0], "quitadas": v[1]} for k, v in acc["diff"].items()},
-                   "negados": acc["negados"],
+                   "negados": acc["negados"], "uso_reportado": bool(usage),
                    "fin": datetime.datetime.now().isoformat(timespec="seconds")}, f, ensure_ascii=False, indent=2)
     uso_csv = os.path.join(ui.DATOS, f"uso-{ad.prefijo}.csv")
     nuevo = not os.path.exists(uso_csv)

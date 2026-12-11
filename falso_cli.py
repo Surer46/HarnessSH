@@ -1,0 +1,86 @@
+r"""CLI de IA falsa para probar el harness sin gastar cuota (adaptador «falso» de ejecutor.py).
+
+Recibe el prompt por la entrada estándar y simula un turno: lee archivos del repo, lanza un subagente y un comando en
+segundo plano, edita de verdad un archivo y termina con un resultado. Imprime un evento JSON por renglón.
+
+Instrucciones dentro del prompt (un renglón cada una, opcionales):
+  FALSO: falla            termina con error (código 3)
+  FALSO: sin-uso          no informa tokens (el harness debe anotarlo como «no reportado»)
+  FALSO: edita <ruta>     agrega un renglón a ese archivo (por omisión, falso/<tarea>.md)
+  FALSO: rompe <ruta>     escribe «ROTO» en ese archivo (para que fallen las pruebas del proyecto)
+  FALSO: segundos <n>     duración aproximada del turno (por omisión 6)
+  TAREA: <id>             nombre de la tarea (lo pone el supervisor)
+Variable FLUJO_FALSO_VEL: multiplica las esperas (0 = sin esperas, para las pruebas).
+"""
+import json
+import os
+import re
+import sys
+import time
+import uuid
+
+
+def e(**x):
+    print(json.dumps(x, ensure_ascii=False), flush=True)
+
+
+def main():
+    try:
+        sys.stdin.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    prompt = sys.stdin.read()
+    ins = {m.group(1).lower(): m.group(2).strip() for m in re.finditer(r"^FALSO:[ \t]*(\S+)[ \t]*(.*)$", prompt, re.M)}
+    tarea = (re.search(r"^TAREA:\s*(\S+)", prompt, re.M) or [None, "x"])[1]
+    vel = float(os.environ.get("FLUJO_FALSO_VEL", "1"))
+    total = float(ins.get("segundos") or 6)
+    pausa = lambda f: time.sleep(max(0.0, total * f * vel))  # noqa: E731
+    t0 = time.time()
+    conv = "falso-" + uuid.uuid4().hex[:8]
+    e(tipo="init", conv=conv, modelo="falso-1")
+
+    archivos = sorted(f for f in os.listdir(".") if os.path.isfile(f))[:3]
+    for i, f in enumerate(archivos):
+        e(tipo="tool", id=f"r{i}", nombre="Read", params={"file_path": os.path.abspath(f)})
+        pausa(0.03)
+        e(tipo="tool_fin", id=f"r{i}")
+    e(tipo="texto", texto=f"Reviso la tarea {tarea} y preparo el cambio.")
+    pausa(0.08)
+
+    # Subagente en segundo plano con dos acciones propias, y un comando en segundo plano.
+    e(tipo="tool", id="sub1", nombre="Agent", params={"description": f"Explora el contexto de {tarea}"})
+    e(tipo="tool", id="bg1", nombre="Bash", params={"command": "pruebas --observar", "run_in_background": True})
+    e(tipo="tool_fin", id="bg1")
+    for i, f in enumerate(archivos[:2] or ["README.md"]):
+        e(tipo="tool", id=f"s{i}", nombre="Grep", params={"pattern": "TODO", "path": f}, padre="sub1")
+        pausa(0.1)
+        e(tipo="tool_fin", id=f"s{i}", padre="sub1")
+    e(tipo="tool_fin", id="sub1")
+
+    destino = ins.get("edita") or os.path.join("falso", f"{tarea}.md")
+    roto = ins.get("rompe")
+    for i, ruta in enumerate([destino] + ([roto] if roto else [])):
+        e(tipo="tool", id=f"w{i}", nombre="Edit", params={"file_path": os.path.abspath(ruta)})
+        os.makedirs(os.path.dirname(os.path.abspath(ruta)), exist_ok=True)
+        with open(ruta, "a" if ruta == destino else "w", encoding="utf-8") as f:
+            f.write(f"- {tarea}: cambio del ejecutor falso\n" if ruta == destino else "ROTO\n")
+        pausa(0.05)
+        e(tipo="tool_fin", id=f"w{i}")
+
+    e(tipo="tool", id="c1", nombre="Bash", params={"command": "pruebas del proyecto"})
+    pausa(0.2)
+    e(tipo="tool_fin", id="c1")
+    e(tipo="texto", texto="Listo.\nDECISIÓN: cambio mínimo en un archivo.\nDUDA: ninguna.\nPENDIENTE: nada.")
+    pausa(0.1)
+
+    falla = "falla" in ins
+    uso = {} if "sin-uso" in ins else {"input_tokens": 1200, "output_tokens": 340, "thinking_tokens": 90,
+                                       "cache_read_tokens": 800, "total_tokens": 1540}
+    e(tipo="fin", status="ERROR" if falla else "SUCCESS", respuesta="falló a propósito" if falla else "Listo.",
+      uso=uso, duracion=round(time.time() - t0, 2), conv=conv)
+    sys.exit(3 if falla else 0)
+
+
+if __name__ == "__main__":
+    main()

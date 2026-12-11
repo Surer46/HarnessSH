@@ -1,0 +1,243 @@
+"""Cola y estado del harness en SQLite (un solo archivo: <datos>/flujo.db).
+
+- Tareas, intentos (con su consumo), eventos y valores sueltos (pausa, versión del esquema).
+- Sobrevive a un cierre o apagado: al abrir, lo que quedó «corriendo» vuelve a la cola y su intento queda como
+  INTERRUMPIDO (recuperar()).
+- Se puede mudar: las rutas se guardan relativas a la carpeta de la base. Para copiarla con el harness andando,
+  respaldar() hace una copia consistente (VACUUM INTO). No dejarla en OneDrive/Dropbox/red mientras corre.
+- Consumo: None = la CLI no lo informó («no reportado»); nunca se inventa un 0.
+"""
+import fnmatch
+import json
+import os
+import sqlite3
+import threading
+import time
+
+VERSION = 1
+ESTADOS = ("pendiente", "corriendo", "verificando", "por_revisar", "aceptada", "bloqueada", "fallida", "cancelada")
+ACTIVOS = ("corriendo", "verificando")
+
+ESQUEMA = """
+CREATE TABLE IF NOT EXISTS meta (clave TEXT PRIMARY KEY, valor TEXT);
+CREATE TABLE IF NOT EXISTS tareas (
+    id TEXT PRIMARY KEY, titulo TEXT NOT NULL, descripcion TEXT DEFAULT '', archivos TEXT DEFAULT '[]',
+    estado TEXT NOT NULL DEFAULT 'pendiente', prioridad INTEGER DEFAULT 0, intentos INTEGER DEFAULT 0,
+    max_intentos INTEGER DEFAULT 3, ejecutor TEXT, asignada TEXT, rama TEXT, nota TEXT DEFAULT '',
+    creada REAL, actualizada REAL);
+CREATE TABLE IF NOT EXISTS intentos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, tarea TEXT NOT NULL, n INTEGER NOT NULL, ejecutor TEXT, cli TEXT,
+    modelo TEXT, esfuerzo TEXT, inicio REAL, fin REAL, estado TEXT, log TEXT, prompt TEXT, prompt_hash TEXT,
+    entrada INTEGER, salida INTEGER, razonamiento INTEGER, cache INTEGER, total INTEGER,
+    duracion_s REAL, verificacion TEXT, cambios TEXT);
+CREATE TABLE IF NOT EXISTS eventos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, tipo TEXT, texto TEXT, tarea TEXT, ejecutor TEXT);
+CREATE INDEX IF NOT EXISTS i_tareas_estado ON tareas(estado);
+CREATE INDEX IF NOT EXISTS i_intentos_tarea ON intentos(tarea);
+"""
+
+# Rutas que se guardan relativas a la carpeta de la base.
+RUTAS = ("log", "prompt")
+
+
+def conflicto(a, b):
+    """¿Dos listas de archivos (rutas o patrones) se pisan? Una lista vacía = no declaró archivos: se pisa con todo."""
+    if not a or not b:
+        return True
+    norm = lambda p: p.replace("\\", "/").strip("/").lower()  # noqa: E731
+    for x in map(norm, a):
+        for y in map(norm, b):
+            if x == y or fnmatch.fnmatch(x, y) or fnmatch.fnmatch(y, x):
+                return True
+            if x.startswith(y + "/") or y.startswith(x + "/"):  # una carpeta contiene a la otra
+                return True
+    return False
+
+
+class Base:
+    def __init__(self, ruta):
+        self.ruta = os.path.abspath(ruta)
+        self.dir = os.path.dirname(self.ruta)
+        os.makedirs(self.dir, exist_ok=True)
+        self.lock = threading.RLock()
+        self.cx = sqlite3.connect(self.ruta, check_same_thread=False, timeout=10, isolation_level=None)
+        self.cx.row_factory = sqlite3.Row
+        self.cx.execute("PRAGMA journal_mode=WAL")
+        self.cx.execute("PRAGMA busy_timeout=10000")
+        self.cx.executescript(ESQUEMA)
+        self._migrar()
+
+    # ------------------------------------------------------------------------------------------- básicos
+    def _migrar(self):
+        v = int(self.meta("version") or 0)
+        if v > VERSION:
+            raise RuntimeError(f"{self.ruta}: esquema versión {v}, este harness entiende hasta {VERSION}.")
+        # (futuras migraciones: if v < 2: ALTER TABLE ...)
+        self.poner_meta("version", VERSION)
+
+    def q(self, sql, args=()):
+        with self.lock:
+            return [dict(r) for r in self.cx.execute(sql, args).fetchall()]
+
+    def x(self, sql, args=()):
+        with self.lock:
+            return self.cx.execute(sql, args)
+
+    def cerrar(self):
+        with self.lock:
+            self.cx.close()
+
+    def meta(self, clave, defecto=None):
+        r = self.q("SELECT valor FROM meta WHERE clave=?", (clave,))
+        return r[0]["valor"] if r else defecto
+
+    def poner_meta(self, clave, valor):
+        self.x("INSERT INTO meta(clave, valor) VALUES(?, ?) ON CONFLICT(clave) DO UPDATE SET valor=excluded.valor",
+               (clave, None if valor is None else str(valor)))
+
+    def rel(self, p):
+        if not p:
+            return p
+        try:
+            return os.path.relpath(os.path.abspath(p), self.dir)
+        except ValueError:  # otra unidad en Windows
+            return os.path.abspath(p)
+
+    def abs(self, p):
+        return p if not p or os.path.isabs(p) else os.path.normpath(os.path.join(self.dir, p))
+
+    # ------------------------------------------------------------------------------------------- tareas
+    def _tarea(self, r):
+        r["archivos"] = json.loads(r.get("archivos") or "[]")
+        return r
+
+    def nuevo_id(self):
+        n = int(self.meta("siguiente_tarea") or 1)
+        self.poner_meta("siguiente_tarea", n + 1)
+        return f"T{n:03d}"
+
+    def agregar(self, titulo, descripcion="", archivos=(), prioridad=0, ejecutor=None, max_intentos=3, id=None):
+        with self.lock:
+            id = id or self.nuevo_id()
+            ahora = time.time()
+            self.x("INSERT INTO tareas(id, titulo, descripcion, archivos, prioridad, ejecutor, max_intentos, creada, "
+                   "actualizada) VALUES(?,?,?,?,?,?,?,?,?)",
+                   (id, titulo, descripcion, json.dumps(list(archivos)), prioridad, ejecutor, max_intentos, ahora, ahora))
+            self.evento("tarea", f"Nueva tarea {id}: {titulo}", tarea=id)
+            return id
+
+    def tarea(self, id):
+        r = self.q("SELECT * FROM tareas WHERE id=?", (id,))
+        return self._tarea(r[0]) if r else None
+
+    def tareas(self, *estados):
+        if estados:
+            marcas = ",".join("?" * len(estados))
+            rs = self.q(f"SELECT * FROM tareas WHERE estado IN ({marcas}) ORDER BY prioridad DESC, creada", estados)
+        else:
+            rs = self.q("SELECT * FROM tareas ORDER BY prioridad DESC, creada")
+        return [self._tarea(r) for r in rs]
+
+    def actualizar(self, id, **campos):
+        if "estado" in campos and campos["estado"] not in ESTADOS:
+            raise ValueError(f"estado no válido: {campos['estado']}")
+        if "archivos" in campos:
+            campos["archivos"] = json.dumps(list(campos["archivos"]))
+        campos["actualizada"] = time.time()
+        sets = ", ".join(f"{k}=?" for k in campos)
+        self.x(f"UPDATE tareas SET {sets} WHERE id=?", (*campos.values(), id))
+
+    def siguiente(self, ejecutor, cli=None):
+        """La tarea pendiente de mayor prioridad que puede tomar ese ejecutor sin pisar archivos de las que corren.
+        Una tarea con «ejecutor» solo la toma ese ejecutor (por nombre o por CLI)."""
+        with self.lock:
+            activas = self.tareas(*ACTIVOS)
+            for t in self.tareas("pendiente"):
+                if t["ejecutor"] and t["ejecutor"] not in (ejecutor, cli):
+                    continue
+                if any(conflicto(t["archivos"], a["archivos"]) for a in activas):
+                    continue
+                return t
+            return None
+
+    # ------------------------------------------------------------------------------------------- intentos
+    def nuevo_intento(self, tarea, ejecutor, cli, modelo="", esfuerzo="", log="", prompt="", prompt_hash=""):
+        with self.lock:
+            n = (self.q("SELECT COALESCE(MAX(n), 0) AS n FROM intentos WHERE tarea=?", (tarea,))[0]["n"]) + 1
+            cur = self.x("INSERT INTO intentos(tarea, n, ejecutor, cli, modelo, esfuerzo, inicio, estado, log, prompt, "
+                         "prompt_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                         (tarea, n, ejecutor, cli, modelo, esfuerzo, time.time(), "corriendo", self.rel(log),
+                          self.rel(prompt), prompt_hash))
+            self.x("UPDATE tareas SET intentos=? WHERE id=?", (n, tarea))
+            return cur.lastrowid
+
+    def cerrar_intento(self, id, estado, uso=None, duracion_s=None, cambios=None, verificacion=None):
+        """uso: dict de la CLI (input_tokens...). Vacío o None = no reportado: los campos quedan NULL."""
+        u = uso or {}
+        val = (lambda k: int(u[k]) if k in u and u[k] is not None else None) if u else (lambda k: None)
+        self.x("UPDATE intentos SET fin=?, estado=?, entrada=?, salida=?, razonamiento=?, cache=?, total=?, "
+               "duracion_s=?, cambios=?, verificacion=? WHERE id=?",
+               (time.time(), estado, val("input_tokens"), val("output_tokens"), val("thinking_tokens"),
+                val("cache_read_tokens"), val("total_tokens"), duracion_s,
+                json.dumps(cambios, ensure_ascii=False) if cambios is not None else None, verificacion, id))
+
+    def poner_verificacion(self, id, verificacion):
+        self.x("UPDATE intentos SET verificacion=? WHERE id=?", (verificacion, id))
+
+    def intentos(self, tarea=None):
+        rs = self.q("SELECT * FROM intentos" + (" WHERE tarea=?" if tarea else "") + " ORDER BY id",
+                    (tarea,) if tarea else ())
+        for r in rs:
+            for k in RUTAS:
+                r[k] = self.abs(r[k])
+            r["cambios"] = json.loads(r["cambios"]) if r.get("cambios") else {}
+        return rs
+
+    def consumo(self, desde=None):
+        """Por ejecutor: tokens sumados de los intentos que informaron y cuántos no informaron."""
+        desde = desde if desde is not None else inicio_del_dia()
+        return self.q("SELECT ejecutor, COUNT(*) AS intentos, COALESCE(SUM(total), 0) AS total, "
+                      "SUM(CASE WHEN total IS NULL AND fin IS NOT NULL THEN 1 ELSE 0 END) AS no_reportados "
+                      "FROM intentos WHERE inicio >= ? GROUP BY ejecutor ORDER BY ejecutor", (desde,))
+
+    # ------------------------------------------------------------------------------------------- eventos
+    def evento(self, tipo, texto, tarea=None, ejecutor=None):
+        self.x("INSERT INTO eventos(ts, tipo, texto, tarea, ejecutor) VALUES(?,?,?,?,?)",
+               (time.time(), tipo, texto, tarea, ejecutor))
+
+    def eventos(self, desde_id=0, limite=200):
+        return self.q("SELECT * FROM (SELECT * FROM eventos WHERE id > ? ORDER BY id DESC LIMIT ?) ORDER BY id",
+                      (desde_id, limite))
+
+    # ------------------------------------------------------------------------------------------- arranque y copia
+    def recuperar(self):
+        """Tras un cierre o apagado: lo que quedó corriendo vuelve a la cola; su intento, INTERRUMPIDO."""
+        with self.lock:
+            sueltos = self.q("SELECT id FROM intentos WHERE fin IS NULL")
+            for r in sueltos:
+                self.cerrar_intento(r["id"], "INTERRUMPIDO")
+            tareas = self.tareas(*ACTIVOS)
+            for t in tareas:
+                self.actualizar(t["id"], estado="pendiente", asignada=None)
+            if tareas:
+                self.evento("arranque", f"{len(tareas)} tarea(s) interrumpida(s) vuelven a la cola: "
+                                        + ", ".join(t["id"] for t in tareas))
+            return len(tareas)
+
+    def respaldar(self, destino):
+        """Copia consistente aunque el harness esté corriendo (no copia los -wal/-shm a mano)."""
+        destino = os.path.abspath(destino)
+        if os.path.exists(destino):
+            raise FileExistsError(destino)
+        with self.lock:
+            self.cx.execute("VACUUM INTO ?", (destino,))
+        return destino
+
+
+def inicio_del_dia(ahora=None):
+    t = time.localtime(ahora or time.time())
+    return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def abrir(datos):
+    return Base(os.path.join(datos, "flujo.db"))

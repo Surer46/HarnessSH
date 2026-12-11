@@ -20,10 +20,11 @@ import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py")
+CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py", "supervisor.py")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ENV = {k: v for k, v in os.environ.items() if k != "FLUJO_DATOS"}  # cada prueba usa los datos de su copia
 ENV["PYTHONIOENCODING"] = "utf-8"
+ENV["FLUJO_FALSO_VEL"] = "0"  # el ejecutor falso sin esperas
 DATOS = os.path.abspath(os.environ.get("FLUJO_DATOS") or HERE)
 
 
@@ -744,6 +745,110 @@ def prueba_limpiar_marca_integrado():
 
 
 # ----------------------------------------------------------------------------------------------- main
+
+# ----------------------------------------------------------------------------------------------- cola y supervisor
+
+def prueba_base_conflictos_recuperacion_y_mudanza():
+    """SQLite: archivos que se pisan, recuperar tras un cierre, consumo no reportado, respaldo y mudanza."""
+    sys.path.insert(0, HERE)
+    import db
+    assert db.conflicto(["src/a.py"], ["src/*.py"]) and db.conflicto(["src"], ["src/b/c.py"])
+    assert not db.conflicto(["src/a.py"], ["docs/x.md"]) and db.conflicto([], ["docs/x.md"])
+    d = tempfile.mkdtemp(prefix="flujo-db-")
+    try:
+        b = db.Base(os.path.join(d, "uno", "flujo.db"))
+        t1 = b.agregar("uno", archivos=["a/"])
+        t2 = b.agregar("dos", archivos=["a/x.py"])
+        t3 = b.agregar("tres", archivos=["b/"])
+        assert b.siguiente("E1")["id"] == t1
+        b.actualizar(t1, estado="corriendo")
+        assert b.siguiente("E2")["id"] == t3  # t2 se pisa con t1, que corre
+        i = b.nuevo_intento(t1, "E1", "falso", log=os.path.join(d, "uno", "logs", "x.jsonl"))
+        i3 = b.nuevo_intento(t3, "E2", "falso")
+        b.cerrar_intento(i3, "SUCCESS", uso={})  # la CLI no informó tokens
+        assert b.intentos(t3)[0]["total"] is None and next(x for x in b.consumo() if x["ejecutor"] == "E2")["no_reportados"] == 1
+        b.cerrar()                                # «apagón» con t1 corriendo
+        b = db.Base(os.path.join(d, "uno", "flujo.db"))
+        assert b.recuperar() == 1                 # lo hace el supervisor al arrancar
+        assert b.tarea(t1)["estado"] == "pendiente" and b.intentos(t1)[0]["estado"] == "INTERRUMPIDO"
+        copia_db = b.respaldar(os.path.join(d, "respaldo.db"))
+        b.cerrar()
+        os.makedirs(os.path.join(d, "otra"))
+        shutil.move(os.path.join(d, "uno", "flujo.db"), os.path.join(d, "otra", "flujo.db"))
+        for extra in ("-wal", "-shm"):
+            if os.path.exists(os.path.join(d, "uno", "flujo.db" + extra)):
+                shutil.move(os.path.join(d, "uno", "flujo.db" + extra), os.path.join(d, "otra", "flujo.db" + extra))
+        b = db.Base(os.path.join(d, "otra", "flujo.db"))
+        assert [t["id"] for t in b.tareas()] == [t1, t2, t3]
+        assert b.intentos(t1)[0]["log"] == os.path.join(d, "otra", "logs", "x.jsonl")  # ruta relativa a la base
+        b.cerrar()
+        r = db.Base(copia_db)
+        assert len(r.tareas()) == 3
+        r.cerrar()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def prueba_supervisor_reparte_verifica_reintenta_y_termina():
+    """El código coordina: dos ejecutores falsos en sus worktrees, sin tareas en paralelo sobre los mismos
+    archivos, verificación del proyecto, máximo 2 reintentos con traspaso, y se detiene sin trabajo."""
+    base = copia()
+    try:
+        repo = os.path.join(base, "repo")
+        open(os.path.join(repo, "README.md"), "w").write("proyecto\n")
+        open(os.path.join(repo, "check.py"), "w").write(
+            "import os, sys\n"
+            "for raiz, dirs, archivos in os.walk('.'):\n"
+            "    dirs[:] = [x for x in dirs if x != '.git']\n"
+            "    for a in archivos:\n"
+            "        if open(os.path.join(raiz, a), errors='replace').read().startswith('ROTO'):\n"
+            "            print('archivo roto:', a); sys.exit(1)\n"
+            "print('1 passed')\n")
+        for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                     ["-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "inicio"]):
+            subprocess.run(["git", "-C", repo] + args, check=True, capture_output=True)
+
+        def ajustar(c):
+            c["repo"] = repo
+            c["verificacion"].update(pruebas=[sys.executable, "check.py"], compilar=[], variantes=[], candado="",
+                                     interfaz=[])
+            c["verificacion"].pop("_nota", None)
+            c["supervisor"] = {"ejecutores": [{"nombre": "Falso A", "cli": "falso"}, {"nombre": "Falso B", "cli": "falso"}],
+                               "max_intentos": 3, "worktrees": os.path.join(base, "wt")}
+        config(base, ajustar)
+        tareas = [("uno", "", ["falso/T001.md"]), ("dos", "", ["falso/T002.md"]), ("tres", "", ["falso/T001.md"]),
+                  ("rompe", "FALSO: rompe roto.txt", ["roto.txt", "falso/T004.md"]),
+                  ("falla", "FALSO: falla\nFALSO: sin-uso", ["x/"])]
+        for titulo, desc, archivos in tareas:
+            cod, out = correr(base, "supervisor.py", "tarea", titulo, "--desc", desc, "--archivos", *archivos)
+            assert cod == 0, out
+        cod, out = correr(base, "supervisor.py", "correr", timeout=240)
+        assert cod == 0 and "No queda trabajo" in out, out[-1500:]
+        import sqlite3
+        cx = sqlite3.connect(os.path.join(base, "flujo.db"))
+        cx.row_factory = sqlite3.Row
+        t = {r["id"]: dict(r) for r in cx.execute("SELECT * FROM tareas")}
+        assert [t[x]["estado"] for x in ("T001", "T002", "T003")] == ["por_revisar"] * 3, (t, out[-1500:])
+        assert t["T004"]["estado"] == "bloqueada" and t["T004"]["intentos"] == 3, (t["T004"], out[-1500:])
+        assert t["T005"]["estado"] == "bloqueada" and t["T005"]["intentos"] == 3, t["T005"]
+        it = [dict(r) for r in cx.execute("SELECT * FROM intentos ORDER BY id")]
+        uno = next(x for x in it if x["tarea"] == "T001")
+        tres = next(x for x in it if x["tarea"] == "T003")
+        assert uno["total"] == 1540 and all(x["total"] is None for x in it if x["tarea"] == "T005"), it
+        assert tres["inicio"] >= uno["fin"], "T003 y T001 tocan el mismo archivo: no pueden correr a la vez"
+        cx.close()
+        r = subprocess.run(["git", "-C", repo, "log", "tarea/T001", "-1", "--name-only", "--format=%s"],
+                           capture_output=True, text=True)
+        assert "T001: uno" in r.stdout and "falso/T001.md" in r.stdout, r.stdout + r.stderr
+        prompts = sorted(os.listdir(os.path.join(repo, "Prompts")))
+        assert len(prompts) == 3 + 3 + 3, prompts
+        p2 = next(x for x in prompts if "T004-2" in x)
+        texto = open(os.path.join(repo, "Prompts", p2), encoding="utf-8").read()
+        assert "Traspaso del intento 1" in texto and "```text" in texto and "FALLÓ" in texto, texto
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
 
 def main():
     sys.path.insert(0, HERE)
