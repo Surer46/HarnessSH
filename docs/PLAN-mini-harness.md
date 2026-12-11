@@ -41,6 +41,17 @@ flujo/coord/ana         satelite.json          nombre, CLIs, versión del harnes
 **Ramas de trabajo:** `tarea/T014@ana`. Llevan el código y, en un commit aparte, los registros (prompt y auditoría),
 igual que la publicación actual.
 
+**Limpieza de ramas:** las ramas de trabajo son de un solo uso. Sin limpieza, en una semana habría cientos en GitHub.
+- **Cuándo:** justo después de que el principal integra una tarea en `main` (o la descarta).
+- **Qué borra:**
+  - la rama remota (`git push origin --delete tarea/T014@ana`);
+  - su copia local, si nadie la tiene abierta;
+  - el archivo de la tarea en `tareas/Ana/`.
+- **Qué no borra:** solo ramas que el harness creó, con el prefijo `tarea/`; nunca otras.
+- **Si falla** (por ejemplo, permisos), se avisa y se reintenta en la siguiente sincronización. No bloquea nada.
+
+Lo mismo vale para las ramas locales `tarea/<id>` del principal cuando la publicación integra una tarea.
+
 **Detección barata de cambios:** cada pocos minutos (configurable), `git ls-remote` compara las puntas de las ramas sin
 bajar nada. Solo si algo cambió hace `git fetch` de lo necesario. Un ciclo sin novedades cuesta una consulta y cero
 tokens.
@@ -69,7 +80,7 @@ sugerencia.
    rama de coordinación (`tareas/Ana/T014.md`) y la sube.
 2. **El satélite la detecta** y la corre con su propio pipeline: su agente de IA (con sus adaptadores y topes), su
    mecánico, su verificación y su auditoría.
-3. **El satélite sube** la rama `tarea/T014@ana` con los registros, más `resultados/T014@ana.json` (consumo, entrega,
+3. **El satélite sube** la rama `tarea/T014@ana` con los registros, más `resultados/T014.json` en su rama `flujo/coord/ana` (consumo, entrega,
    verificación).
 4. **El principal la detecta**, baja la rama, **la verifica de nuevo** con su propia batería (verificación cruzada) y
    la deja «por revisar». En `flujo.cmd pendientes` aparece así: «T014 (de ana) · auditoría · diff».
