@@ -930,6 +930,9 @@ async def main():
         # Barra de teclas contextual: en Ejecutores se ven [ ] d e; v (veredicto) solo en Auditorías.
         assert app.check_action("ejecutor", (1,)) and app.check_action("detener", ())
         assert not app.check_action("veredicto", ())
+        await pilot.press("g"); await pilot.pause(0.3)
+        assert type(app.screen).__name__ == "Publicar"
+        await pilot.press("escape"); await pilot.pause(0.2)
         await pilot.press("question_mark"); await pilot.pause(0.3)
         assert type(app.screen).__name__ == "Ayuda"
         await pilot.press("escape"); await pilot.pause(0.2)
@@ -1510,6 +1513,53 @@ def prueba_extracto_pone_la_causa_raiz_primero():
     assert x.index("totl") < x.index("ticket.cpp") < x.index("12 failed"), x
     assert len(x) <= 1600 and "ruido 100" not in x, x
     assert extracto("todo bien\n1 passed") == "todo bien\n1 passed"
+
+
+def prueba_publicar_tras_el_visto_bueno():
+    """Lo aceptado sube al remoto solo si la publicación está activa y hay remoto; integra en un worktree propio (el
+    checkout del proyecto no se toca), lleva los registros, y un rechazo no se fuerza: queda «sin publicar»."""
+    base = copia()
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [("Uno", "uno", ["falso/T001.md"]),
+                                                             ("Dos", "dos", ["falso/T002.md"])])
+        remoto = os.path.join(base, "remoto.git")
+        g = lambda *a, cwd=repo: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True,  # noqa: E731
+                                                encoding="utf-8", errors="replace")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remoto], check=True, capture_output=True)
+        g("remote", "add", "origin", remoto)
+        g("push", "-q", "origin", "main")
+        cabeza = g("rev-parse", "HEAD").stdout.strip()
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        assert cod == 0, out[-1000:]
+        cod, out = correr(base, "supervisor.py", "veredicto", "T001", "acepta", "bien")
+        assert cod == 0 and "sin publicar (publicación desactivada" in out, out
+        assert "T001" not in g("log", "--format=%s", "main", cwd=remoto).stdout
+        config(base, lambda c: c.__setitem__("publicar", {"activo": True, "remoto": "origin", "rama": "main"}))
+        cod, out = correr(base, "supervisor.py", "publicar", "T001")
+        assert cod == 0 and "publicada en origin/main" in out, out
+        cod, out = correr(base, "supervisor.py", "veredicto", "T002", "acepta", "bien")  # sube sola
+        assert cod == 0 and "publicada en origin/main" in out, out
+        log = g("log", "--format=%s", "main", cwd=remoto).stdout
+        assert "T001: Uno" in log and "T002: Dos" in log and "T002: registros (prompt y auditoría)" in log, log
+        arbol = g("ls-tree", "-r", "--name-only", "main", cwd=remoto).stdout
+        assert "falso/T002.md" in arbol and "Prompts/" in arbol and "Auditorias/" in arbol, arbol
+        assert g("rev-parse", "HEAD").stdout.strip() == cabeza  # el checkout del proyecto no se tocó
+        aud = open(os.path.join(repo, "Auditorias", next(x for x in os.listdir(os.path.join(repo, "Auditorias"))
+                                                         if x.endswith("T002.md"))), encoding="utf-8").read()
+        assert "**Publicada:** publicada en origin/main" in aud, aud
+        # Un rechazo del remoto (rama protegida, credenciales...) no se fuerza.
+        open(os.path.join(base, "entrada", "tres.md"), "w", encoding="utf-8").write(
+            "# Tres\n- Archivos: falso/T003.md\n```text\ntres\n```\n")
+        correr(base, "supervisor.py", "correr", timeout=180)
+        hook = os.path.join(remoto, "hooks", "pre-receive")
+        open(hook, "w", newline="\n").write("#!/bin/sh\necho rama protegida >&2\nexit 1\n")
+        cod, out = correr(base, "supervisor.py", "veredicto", "T003", "acepta", "bien")
+        assert "sin publicar: el remoto rechazó la subida" in out, out
+        cod, out = correr(base, "supervisor.py", "pendientes")
+        assert "SIN PUBLICAR (1)" in out and "T003" in out, out
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def main():

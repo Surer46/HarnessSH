@@ -36,9 +36,9 @@ from textual.widgets.option_list import Option
 
 from harness.comun import estilo, ui
 from harness.ejecutores import ejecutor
-from harness.nucleo import auditoria, recarga
-from harness.nucleo.supervisor import (Supervisor, agregar_ejecutor, dar_veredicto, listar_lecciones,
-                                       resolver_ejecutor)
+from harness.nucleo import auditoria, publicar, recarga
+from harness.nucleo.supervisor import (Supervisor, _guardar_config, _leer_config, agregar_ejecutor, dar_veredicto,
+                                       listar_lecciones, resolver_ejecutor)
 
 MAX_RENGLONES = 800   # historial por ejecutor
 FPS = 30
@@ -575,6 +575,7 @@ AYUDA = """\
 | `1` `2` `3` `4` · `tab` | Tablero · Ejecutores · Cola · Auditorías · pestaña siguiente |
 | `a` | agregar una tarea |
 | `n` | sumar un ejecutor (rige en segundos) |
+| `g` | publicar en GitHub: dirección del remoto, rama y si lo aceptado sube solo |
 | `p` | pausar o reanudar (lo que corre termina) |
 | `s` | detener todo |
 | `?` | esta ayuda |
@@ -604,6 +605,41 @@ AYUDA = """\
 
 `Esc` cierra esta ayuda.
 """
+
+
+class Publicar(ModalScreen):
+    """Publicación en el remoto (GitHub u otro): dirección, rama y si lo aceptado sube solo."""
+    BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
+
+    def __init__(self, conf, url):
+        super().__init__()
+        self.conf, self.url = conf, url
+
+    def compose(self):
+        estado = "activa" if self.conf["activo"] else "desactivada"
+        with Vertical(id="dialogo"):
+            yield Label("Publicar en el remoto", classes="titulo")
+            yield Label(f"Ahora: {estado}. Si está activa, cada tarea aceptada (pruebas, auditoría y visto bueno) se "
+                        "integra y sube sola. Nunca se fuerza: un conflicto o un rechazo pasa a Para ti. Usa las "
+                        "credenciales de git que ya tengas.")
+            yield Input(value=self.url, placeholder="Dirección del repositorio (p. ej. https://github.com/usuario/proyecto.git)",
+                        id="url")
+            yield Input(value=self.conf["remoto"], placeholder="Nombre del remoto (origin)", id="remoto")
+            yield Input(value=self.conf["rama"], placeholder="Rama de destino (main)", id="rama")
+            yield OptionList(Option("Activar la publicación automática", id="activar"),
+                             Option("Desactivarla", id="desactivar"),
+                             Option("Solo guardar la dirección del remoto", id="remoto"), id="opciones")
+
+    def on_input_submitted(self, ev):
+        self.focus_next()
+
+    def on_option_list_option_selected(self, ev):
+        v = lambda i: self.query_one(i, Input).value.strip()  # noqa: E731
+        self.dismiss({"url": v("#url"), "remoto": v("#remoto") or "origin", "rama": v("#rama") or "main",
+                      "accion": ev.option.id})
+
+    def action_cancelar(self):
+        self.dismiss(None)
 
 
 class Ayuda(ModalScreen):
@@ -672,7 +708,8 @@ class FlujoApp(App):
     #parati { width: 1fr; margin: 0 0 0 1; border-left: tall #F59E0B; }
     #eventos { height: 9; margin: 1 0 1 0; border-left: tall $apagado; }
     DataTable { height: 1fr; margin: 1; background: $panel; }
-    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, Ayuda { align: center middle; background: #0B1220 70%; }
+    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, Ayuda, Publicar { align: center middle;
+        background: #0B1220 70%; }
     Ayuda #dialogo { max-height: 90%; }
     Ayuda Markdown { background: $panel; }
     Footer { background: $panel; }
@@ -722,6 +759,7 @@ class FlujoApp(App):
         Binding("v", "veredicto", "veredicto"),
         Binding("a", "agregar", "tarea"),
         Binding("n", "nuevo_ejecutor", "ejecutor"),
+        Binding("g", "publicar", "publicar"),
         Binding("p", "pausa", "pausa"),
         Binding("s", "detener_todo", "detener todo", show=False),
         Binding("question_mark", "ayuda", "ayuda", key_display="?"),
@@ -1012,8 +1050,10 @@ class FlujoApp(App):
         sin = sum(c["no_reportados"] or 0 for c in self._cache.get("consumo", []))
         tokens = f"tokens hoy {total:,}".replace(",", " ") + (
             f" de {sup.tope_dia:,}".replace(",", " ") if sup.tope_dia else "") + (f" · {sin} sin reportar" if sin else "")
+        pub = publicar.config_publicar(self.sup.cfg)
+        sube = estilo.pinta("tenue", f"   ↑ publica en {pub['remoto']}/{pub['rama']}") if pub["activo"] else ""
         izq = (f"{estilo.pinta('marca', '▌')} {estilo.pinta('texto', 'FLUJO')} "
-               f"{estilo.pinta('tenue', '· ' + self.sup.cfg.get('proyecto', ''))}   {est}")
+               f"{estilo.pinta('tenue', '· ' + self.sup.cfg.get('proyecto', ''))}   {est}{sube}")
         der = estilo.pinta("tenue", f"{tokens}   {time.strftime('%H:%M:%S')}")
         ancho = max(20, self.size.width - 2)
         hueco = max(2, ancho - estilo.visible(izq) - estilo.visible(der))
@@ -1341,17 +1381,49 @@ class FlujoApp(App):
         def listo(r):
             if not r:
                 return
-            try:
-                self.notify(dar_veredicto(self.sup.db, self.sup.cfg, tarea["id"], r["decision"], r["motivo"],
-                                          quien="usuario"))
-            except ValueError as e:
-                self.notify(str(e), severity="error")
-                return
-            if r["decision"] == "corrige" and self.sup.terminado:
-                self.sup.terminado = False
-                self.sup.iniciar()
-            self._db_cada = 0
+            if r["decision"] == "acepta" and publicar.lista_para_publicar(self.sup.cfg, self.sup.repo)[0]:
+                self.notify(f"{tarea['id']}: aceptada · publicando en el remoto…")
+
+            def trabajo():  # en otro hilo: publicar (fetch, merge, push) puede tardar unos segundos
+                try:
+                    texto, error = dar_veredicto(self.sup.db, self.sup.cfg, tarea["id"], r["decision"], r["motivo"],
+                                                 quien="usuario"), False
+                except ValueError as e:
+                    texto, error = str(e), True
+                self.call_from_thread(self.notify, texto, severity="error" if error or "sin publicar:" in texto
+                                      else "information", timeout=8)
+                if not error and r["decision"] == "corrige" and self.sup.terminado:
+                    self.sup.terminado = False
+                    self.sup.iniciar()
+                self._db_cada = 0
+            threading.Thread(target=trabajo, daemon=True).start()
         self.push_screen(Veredicto(tarea), listo)
+
+    def action_publicar(self):
+        p = publicar.config_publicar(self.sup.cfg)
+        self.push_screen(Publicar(p, publicar.url_remoto(self.sup.repo, p["remoto"])), self._publicar_listo)
+
+    def _publicar_listo(self, r):
+        if not r:
+            return
+        try:
+            if r["url"] and r["url"] != publicar.url_remoto(self.sup.repo, r["remoto"]):
+                publicar.poner_remoto(self.sup.repo, r["remoto"], r["url"])
+            if r["accion"] != "remoto":
+                path, cfg = _leer_config(self.sup.datos)
+                actual = dict(cfg.get("publicar") or {})
+                actual.update(remoto=r["remoto"], rama=r["rama"], activo=r["accion"] == "activar")
+                actual.setdefault("incluir_registros", True)
+                if actual["activo"] and not publicar.url_remoto(self.sup.repo, r["remoto"]):
+                    raise ValueError("para activar la publicación, el proyecto necesita la dirección del remoto")
+                cfg["publicar"] = actual
+                _guardar_config(path, cfg)  # la actualización en caliente lo aplica en segundos
+        except ValueError as e:
+            self.notify(str(e), severity="error")
+            return
+        self.notify({"activar": f"Publicación activa: lo aceptado sube a {r['remoto']}/{r['rama']}",
+                     "desactivar": "Publicación desactivada: nada sube solo",
+                     "remoto": "Remoto guardado; la publicación sigue como estaba"}[r["accion"]], timeout=8)
 
     def action_nuevo_ejecutor(self):
         cfg = self.sup.cfg

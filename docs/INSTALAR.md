@@ -116,6 +116,28 @@ herramienta y el resumen final). La salida completa queda en `logs/`.
 
 El tablero muestra cuántas corridas hizo el mecánico hoy y cuánto tiempo, con 0 tokens.
 
+### Publicar en GitHub (opcional, por proyecto)
+
+**Viene desactivado.** Se configura en la interfaz con la tecla `g`, o con `publicar` en `config.json`:
+`{"activo": true, "remoto": "origin", "rama": "main", "incluir_registros": true}`. Con la tecla `g` se puede escribir
+la dirección del repositorio si el proyecto todavía no la tiene.
+
+**Cuándo sube algo:** solo si está activo, el proyecto tiene ese remoto en git y la tarea pasó todo: pruebas,
+auditoría y el veredicto `acepta` del orquestador (o tuyo con `v`).
+
+**Qué hace, en un worktree propio** (tu carpeta de trabajo no se toca):
+1. trae lo último del remoto;
+2. une la rama de la tarea (`merge --no-ff`);
+3. agrega en otro commit su prompt y su auditoría;
+4. sube. Si el remoto avanzó mientras tanto, lo intenta una vez más.
+
+**Qué nunca hace:**
+- **Forzar.** Un conflicto o un rechazo (credenciales, rama protegida) deja la tarea aceptada pero «sin publicar», con
+  el motivo, en `flujo.cmd pendientes` y en la auditoría. `flujo.cmd publicar <tarea>` lo reintenta.
+- **Manejar credenciales.** Usa las que ya tengas configuradas en git; no las pide ni las guarda.
+
+Con la publicación activa, las tareas nuevas parten de lo último publicado (`origin/main`).
+
 ### Instrucciones y lecciones
 
 - **Base, igual para todos los proyectos:** `config/instrucciones/base.md`. Trae las reglas del harness, el formato de
@@ -196,7 +218,8 @@ Lo que no se actualiza en caliente:
 - **Permisos:** nunca `--dangerously-skip-permissions` ni `bypassPermissions`; nunca aprobar permisos en nombre del
   usuario. Lo que un ejecutor no pueda hacer sin permiso va a «Para ti».
 - **«Para ti»:** instalaciones, descargas, repos nuevos, inicios de sesión, permisos, decisiones de producto o de
-  aspecto, subir a GitHub (solo cuando el usuario lo pide), y el mismo fallo dos veces seguidas.
+  aspecto, subir a GitHub (salvo que el proyecto tenga activa la publicación automática, ver abajo), y el mismo fallo
+  dos veces seguidas.
 - **Horario:** desde `cierre_desde` no se lanza nada; a `todo_detenido` todo está detenido (el harness lo hace solo).
   Se reanuda solo cuando el usuario escribe que se retoma (`tablero reanudar`). Un proyecto a la vez.
 - **Horas:** siempre del reloj, nunca estimadas (los comandos del tablero ya lo hacen).

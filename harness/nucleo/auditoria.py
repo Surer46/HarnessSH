@@ -77,6 +77,11 @@ def armar(db, tarea, repo, rama_base="main"):
               f"- **Estado:** {titulo_estado}"]
     if tarea.get("nota") and estado != "por_revisar":
         lineas.append(f"- **Motivo:** {tarea['nota']}")
+    publicada, sin_publicar = db.meta(f"publicada:{tid}"), db.meta(f"publicar_pendiente:{tid}")
+    if publicada:
+        lineas.append(f"- **Publicada:** {publicada}")
+    elif sin_publicar:
+        lineas.append(f"- **Sin publicar:** {sin_publicar}")
     lineas += [f"- **Rama:** `{rama}`" + (f" · último commit `{commit}`" if commit else ""),
                f"- **Archivos declarados:** {', '.join(tarea.get('archivos') or []) or 'ninguno (corrió sola)'}",
                f"- **Asignada a:** {tarea.get('ejecutor') or 'el primer ejecutor libre'}"]

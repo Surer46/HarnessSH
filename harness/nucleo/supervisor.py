@@ -67,7 +67,7 @@ import threading
 import time
 
 from harness.comun import rutas, ui
-from harness.nucleo import auditoria
+from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
 
 PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "falso": "falso"}
@@ -647,6 +647,11 @@ class Supervisor:
         self._git(wt, "clean", "-qfd")
         existe = self._git(wt, "rev-parse", "--verify", "-q", f"refs/heads/{rama}", check=False).returncode == 0
         desde = self.rama_base
+        pub = publicar.config_publicar(self.cfg)
+        remota = f"{pub['remoto']}/{pub['rama']}"
+        if pub["activo"] and self._git(wt, "rev-parse", "--verify", "-q", f"refs/remotes/{remota}",
+                                       check=False).returncode == 0:
+            desde = remota  # con publicación activa, lo último publicado (el checkout del usuario no se toca)
         ramas_dep = [d["rama"] for d in (self.db.tarea(x) for x in tarea.get("depende") or [])
                      if d and d.get("rama") and d["estado"] in ("por_revisar", "aceptada") and d["tipo"] == "ia"]
         if len(ramas_dep) == 1:  # depende de una tarea de IA: parte de su rama, con sus cambios
@@ -1191,6 +1196,11 @@ def pendientes(base, cfg, datos):
         out.append(f"BLOQUEADAS ({len(bloqueadas)}): decide (corrige, reasigna o descarta)")
         for t in bloqueadas:
             out.append(f"  {t['id']}  {t['titulo']}  ·  {(t.get('nota') or '').splitlines()[0][:120] if t.get('nota') else ''}")
+    sin_publicar = base.metas("publicar_pendiente:")
+    if sin_publicar:
+        out.append(f"SIN PUBLICAR ({len(sin_publicar)}): aceptadas que no subieron; «flujo.cmd publicar <tarea>»")
+        for m in sin_publicar:
+            out.append(f"  {m['clave'].split(':', 1)[1]}  ·  {m['valor'][:140]}")
     lecciones = listar_lecciones(datos)
     if lecciones:
         out.append(f"LECCIONES PROPUESTAS ({len(lecciones)}): las decide el usuario (flujo.cmd lecciones)")
@@ -1295,10 +1305,39 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
                           "max_intentos": (t.get("intentos") or 0) + 1}}[decision]
     base.actualizar(tid, **cambio)
     t = base.tarea(tid)  # la auditoría refleja el estado nuevo; la sección del veredicto se conserva
-    path = auditoria.escribir(base, t, repo, rama_base)
-    base.poner_meta(f"auditada:{tid}", repr(t["actualizada"]))
     base.evento("veredicto", f"{tid}: {auditoria.DECISIONES[decision].lower()} ({quien}) · {motivo}", tid)
-    return f"{tid}: {auditoria.DECISIONES[decision].lower()} · {os.path.relpath(path, repo)}"
+    extra = ""
+    if decision == "acepta":
+        extra = " · " + publicar_tarea(base, cfg, tid, auditar=False)
+    path = auditoria.escribir(base, base.tarea(tid), repo, rama_base)
+    base.poner_meta(f"auditada:{tid}", repr(base.tarea(tid)["actualizada"]))
+    return f"{tid}: {auditoria.DECISIONES[decision].lower()} · {os.path.relpath(path, repo)}{extra}"
+
+
+def publicar_tarea(base, cfg, tid, auditar=True):
+    """Sube una tarea aceptada al remoto si el proyecto lo activó (pruebas, auditoría y visto bueno ya pasaron).
+    Un fallo no se fuerza: queda «sin publicar» con el motivo (pendientes y Para ti) y se reintenta con
+    «flujo.cmd publicar <tarea>». Devuelve una línea."""
+    repo = os.path.abspath(cfg.get("repo") or ".")
+    t = base.tarea(tid)
+    if not t or t["estado"] != "aceptada":
+        return f"{tid} no está aceptada: no se publica"
+    listo, motivo = publicar.lista_para_publicar(cfg, repo)
+    if not listo:
+        return f"sin publicar ({motivo})"
+    ok, texto = publicar.publicar(cfg, repo, publicar.carpeta_worktrees(cfg, repo), t, publicar.identidad(repo))
+    if ok:
+        base.poner_meta(f"publicada:{tid}", texto)
+        base.borrar_meta(f"publicar_pendiente:{tid}")
+        base.evento("publicado", f"{tid}: {texto}", tid)
+    else:
+        base.poner_meta(f"publicar_pendiente:{tid}", texto)
+        base.evento("bloqueo", f"{tid}: aceptada pero sin publicar ({texto}); «flujo.cmd publicar {tid}» la reintenta",
+                    tid)
+    if auditar:
+        rama_base = (cfg.get("supervisor") or {}).get("rama_base") or cfg.get("rama_principal") or "main"
+        auditoria.escribir(base, base.tarea(tid), repo, rama_base)
+    return texto if ok else f"sin publicar: {texto}"
 
 
 # ----------------------------------------------------------------------------------------------- comandos
@@ -1368,6 +1407,8 @@ def main(argv=None):
     rc.add_argument("nombre")
     rc.add_argument("--archivos", nargs="*", default=[])
     rc.add_argument("--depende", nargs="*", default=[])
+    pb = sub.add_parser("publicar", help="sube una tarea aceptada al remoto (si la publicación está activa)")
+    pb.add_argument("tarea")
     sub.add_parser("pendientes", help="lo que necesita al orquestador: por revisar, bloqueadas, cola vacía")
     sub.add_parser("lecciones", help="las lecciones que propusieron los ejecutores y esperan tu decisión")
     la = sub.add_parser("leccion-aprobar", help="pasa una lección a las instrucciones base")
@@ -1441,6 +1482,8 @@ def main(argv=None):
         elif a.cmd == "receta":
             print(encolar(base, cfg, {"titulo": f"Receta {a.nombre}", "tipo": "comando", "receta": a.nombre,
                                       "archivos": a.archivos, "depende": a.depende}))
+        elif a.cmd == "publicar":
+            print(publicar_tarea(base, cfg, a.tarea))
         elif a.cmd == "pendientes":
             print(pendientes(base, cfg, ui.DATOS))
         elif a.cmd == "lecciones":
@@ -1467,7 +1510,7 @@ def main(argv=None):
         sys.exit(str(e))
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
                  "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
-                 "receta"):
+                 "receta", "publicar"):
         return 0
     elif a.cmd == "cola":
         for x in base.tareas():

@@ -258,7 +258,8 @@ Classic, donde un recorte puede esconder la causa. Ahí el ejecutor de IA corre 
 - Instalar herramientas, descargar archivos o agregar repositorios.
 - Un permiso que pida un agente (incluidas las acciones que `ejecutor.py` marque como negadas).
 - Decisiones de producto o de aspecto: icono, textos para el cliente, cambios que el usuario vería distintos.
-- Subir a GitHub.
+- Subir a GitHub, salvo que el proyecto tenga activa la publicación automática (tecla `g`; ver «Publicar en GitHub»
+  en `INSTALAR.md`). En ese caso, lo aceptado sube solo y lo que no se pudo subir aparece en `flujo.cmd pendientes`.
 - Una prueba que no se puede correr por el entorno (escritorio bloqueado, hardware real).
 - El mismo fallo dos veces seguidas en un bloque.
 - Una duda de un ejecutor (en su entrega o detenido) o del orquestador que los datos del proyecto no resuelven.
