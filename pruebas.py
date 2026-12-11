@@ -20,7 +20,7 @@ import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py")
+CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py", "estilo.py")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ENV = {k: v for k, v in os.environ.items() if k != "FLUJO_DATOS"}  # cada prueba usa los datos de su copia
 ENV["PYTHONIOENCODING"] = "utf-8"
@@ -170,6 +170,39 @@ def prueba_turno_con_edicion_y_evento_raro():
         assert not os.path.exists(os.path.join(base, "estado", "gemini-X.vivo.json"))
         cod, out = correr(base, "dispatch.py", "fila", "gemini-X")
         assert "| X | Gemini 4 Neon |" in out and "conversación nueva" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_cambios_medidos_aunque_la_cli_escriba_antes_de_anunciar():
+    """AGY aplica la edición antes de que su anuncio llegue: la medición no debe salir «+0 -0» (2026-12-10)."""
+    base = copia()
+    try:
+        repo = os.path.join(base, "repo")
+        hola, nuevo = os.path.join(repo, "hola.txt"), os.path.join(repo, "nuevo.txt")
+        open(hola, "w").write("uno\n")
+        for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "x"]):
+            subprocess.run(["git", "-C", repo] + args, check=True, capture_output=True)
+        cli_falsa(base, INIT
+                  + f"open({hola!r}, 'w').write('uno\\ndos\\ntres\\n')\n"      # escribe y después anuncia
+                  + herramienta(1, "ACTIVE", "edit_file", {"Path": hola})
+                  + herramienta(1, "DONE", "edit_file", {"Path": hola})
+                  + f"open({hola!r}, 'w').write('uno\\ndos\\n')\n"             # segunda edición del mismo archivo
+                  + herramienta(2, "ACTIVE", "edit_file", {"Path": hola})
+                  + herramienta(2, "DONE", "edit_file", {"Path": hola})
+                  + f"open({nuevo!r}, 'w').write('a\\nb\\nc\\n')\n"            # archivo nuevo, ya escrito
+                  + herramienta(3, "ACTIVE", "write_file", {"Path": "nuevo.txt"})  # ruta relativa al repo
+                  + herramienta(3, "DONE", "write_file", {"Path": "nuevo.txt"})
+                  + FIN)
+        cod, out = correr(base, "ejecutor.py", "--cli", "gemini", "--repo", "repo", "--bloque", "M",
+                          "--prompt", "prompt.txt")
+        assert cod == 0, out[-800:]
+        est = estado(base, "gemini-M")
+        # La CLI falsa termina antes de que el harness lea sus eventos: lo medido es el cambio neto de cada archivo
+        # contra git (uno -> uno, dos), sin contar dos veces la segunda edición. Antes salía «+0 -0».
+        assert est["cambios"] == {"hola.txt": {"añadidas": 1, "quitadas": 0}, "nuevo.txt": {"añadidas": 3, "quitadas": 0}}, est
+        assert "sin cambios medibles" in out, out[-800:]
+        assert "+0 -0" not in out, out[-800:]
     finally:
         shutil.rmtree(base, ignore_errors=True)
 

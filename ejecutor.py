@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 
+import estilo
 import ui
 
 LOGS = os.path.join(ui.DATOS, "logs")
@@ -451,7 +452,8 @@ def dur(secs):
 # ----------------------------------------------------------------------------------------------- pantalla
 
 class Screen:
-    """Salida tipo CLI de IA: líneas por encima y una línea de estado animada al pie (opcional)."""
+    """Salida tipo CLI de IA: acciones en estilo árbol (icono, etiqueta, objeto; debajo ⎿ o el diff) y un renglón de
+    estado animado al pie (carga braille y texto con brillo). Mismo estilo que la interfaz (estilo.py)."""
 
     def __init__(self, animate=True, detalle=False):
         self.kind, self.text, self.since = "pensando", "Pensando", time.time()
@@ -459,7 +461,7 @@ class Screen:
         self.animate = animate
         self.detalle = detalle  # True: todas las líneas cambiadas; False: las primeras PREVIEW
         self.buf = ""           # texto de la IA en curso; se imprime completo al cerrar el párrafo
-        self.box = None         # {"cat", "sym", "col", "last", "n", "stats": [+, -], "at": renglón}
+        self.box = None         # grupo de acciones del mismo tipo: {"cat", "sym", "col", "label", "last", "n", ...}
         self.last_plan = ""
         self.nlines = 0
         self.on_tick = None     # función que se llama cada segundo (progreso en vivo para el tablero)
@@ -469,63 +471,55 @@ class Screen:
             self.kind, self.text, self.since = kind, text, time.time()
 
     def _status(self):
-        t = time.time()
-        sym = ui.spinner(self.kind, t - self.start)
-        col = "marca_clara" if self.kind == "pensando" else "cielo"
-        tail = f"  {dur(t - self.since)} · total {dur(t - self.start)}"
-        body = fit(self.text, cols() - 6 - len(tail))
-        # Con la misma sangría de 2 que los recuadros, para que la línea animada quede alineada con ellos.
-        return f"  {ui.c(col)}{sym}{R}  {ui.c('texto')}{body}{R}{ui.c('tenue')}{tail}{R}"
+        return estilo.recortar(estilo.estado(self.text, time.time(), self.since, self.start), cols() - 1)
 
     def line(self, s=""):
         self.nlines += 1
         with self.lock:
-            sys.stdout.write("\r\033[K" + s + "\n")
+            sys.stdout.write("\r\033[K" + estilo.recortar(s, cols() - 1) + "\n")
             sys.stdout.flush()
 
     def rewrite_last(self, s):
-        """Reemplaza el último renglón impreso (para ir sumando acciones del mismo tipo)."""
+        """Reemplaza el último renglón impreso (para ir sumando acciones del mismo tipo). Los renglones se recortan al
+        ancho, así que nunca se parten y subir uno basta."""
         with self.lock:
-            sys.stdout.write("\r\033[K\033[1A\r\033[K" + s + "\n")
+            sys.stdout.write("\r\033[K\033[1A\r\033[K" + estilo.recortar(s, cols() - 1) + "\n")
             sys.stdout.flush()
 
-    # Un recuadro por tipo de acción (lectura, edición, comandos...). Si la IA cambia de tipo, se cierra y se abre
-    # otro. Dentro, una línea por archivo o comando; repetidos seguidos suman ×n.
+    # Acciones del mismo tipo seguidas van juntas; al cambiar de tipo, un renglón en blanco las separa.
     def close_box(self):
         if self.box:
-            self.line(f"  {ui.c(self.box['col'])}╰─{R}")
+            self.line()
             self.box = None
 
-    def open_box(self, cat, sym, col):
+    def open_box(self, cat, sym, col, label=""):
         if not self.box or self.box["cat"] != cat:
             self.close_box()
-            self.box = {"cat": cat, "sym": sym, "col": col, "last": None, "n": 0, "stats": None, "at": -1}
-            self.line(f"  {ui.c(col)}╭─ {sym} {B}{cat}{R}")
+            self.box = {"cat": cat, "sym": sym, "col": col, "label": label, "last": None, "n": 0, "stats": None,
+                        "at": -1}
+        self.box.update(sym=sym, col=col, label=label or self.box["label"])
 
     def _item(self, text, n, stats=None):
-        plain = f" ×{n}" if n > 1 else ""
-        suf = f" {ui.c('tenue')}×{n}{R}" if n > 1 else ""
-        if stats:
-            plain += f"  +{stats[0]} -{stats[1]}"
-            suf += f"  {ui.c('ok')}+{stats[0]}{R} {ui.c('error')}-{stats[1]}{R}"
-        room = cols() - 8 - len(plain)
-        return f"  {ui.c(self.box['col'])}│{R} {ui.c('texto')}{fit(text, room)}{R}{suf}"
+        extra = f" {ui.c('tenue')}×{n}{R}" if n > 1 else ""
+        if stats is not None:
+            extra += estilo.cambios(stats[0], stats[1])
+        b = self.box
+        return estilo.accion(b["sym"], b["col"], b["label"], text, extra)
 
     def plan(self, hechos, total, title):
         if title == self.last_plan:
             return  # mismo paso: no repetir
         self.last_plan = title
         self.close_box()
-        self.line(f"  {ui.c('marca_clara')}≡ Paso {hechos}/{total}{R}  {ui.c('texto')}{fit(title, cols() - 18)}{R}")
+        self.line(estilo.accion("≡", "marca_clara", f"Paso {hechos}/{total}", title))
+        self.line()
 
     def tool(self, label, sym, col, desc):
         self.flush_text()
         self.set("comando" if col == "cielo" else "pensando", f"{label} {desc}")
-        self.open_box(CATEGORIA.get(label, label), sym, col)
         item = desc if label in ("Comando", "Estado", "Entrada") else short_path(desc)
-        if label not in ("Lee", "Edita", "Escribe", "Comando"):
-            item = f"{label.lower()}: {item}"
-        if item == self.box["last"] and self.box["at"] == self.nlines:
+        self.open_box(CATEGORIA.get(label, label), sym, col, label)
+        if item == self.box["last"] and self.box["at"] == self.nlines and self.box["label"] == label:
             self.box["n"] += 1
             self.rewrite_last(self._item(item, self.box["n"], self.box["stats"]))
         else:
@@ -544,7 +538,7 @@ class Screen:
             self.rewrite_last(self._item(item, b["n"], b["stats"]))
         else:
             self.flush_text()
-            self.open_box("Edición", "✎", "indigo")
+            self.open_box("Edición", "✎", "indigo", "Edita")
             self.box["last"], self.box["n"], self.box["stats"] = item, 1, [added, removed]
             self.line(self._item(item, 1, self.box["stats"]))
             self.box["at"] = self.nlines
@@ -553,19 +547,20 @@ class Screen:
         shown = lines if self.detalle else lines[:PREVIEW]
         width = len(str(max(x[1] for x in shown)))
         for sign, num, text in shown:
-            col = "ok" if sign == "+" else "error"
-            body = fit(text.expandtabs(4), cols() - 12 - width)
-            self.line(f"  {ui.c(self.box['col'])}│{R}   {ui.c('tenue')}{num:>{width}}{R} {ui.c(col)}{sign} {body}{R}")
+            self.line(estilo.renglon_diff(sign, num, text, cols(), width))
         resto = max(total_lines, len(lines)) - len(shown)
         if resto > 0:
             pista = "más en el log" if self.detalle else "más · --detalle para verlas"
-            self.line(f"  {ui.c(self.box['col'])}│{R}   {ui.c('tenue')}… {resto} {pista}{R}")
+            self.line(estilo.detalle(ui.c("tenue") + f"… {resto} {pista}" + R))
+        # el diff ocupa renglones: la siguiente edición del mismo archivo abre renglón propio
+        self.box["at"] = -1
 
     def negado(self, que, motivo):
         """Una acción que la CLI negó por permisos: va aparte, en ámbar, para que el orquestador vea qué falta."""
         self.flush_text()
         self.close_box()
-        self.line(f"  {ui.c('aviso')}⊘ Negado{R}  {ui.c('texto')}{fit(que, cols() - 30)}{R}  {ui.c('tenue')}{fit(motivo, 40)}{R}")
+        self.line(estilo.negado(que, fit(motivo, 40)))
+        self.line()
 
     def text_delta(self, s):
         self.buf += s
@@ -577,7 +572,6 @@ class Screen:
         if not text:
             return
         self.close_box()
-        self.line()
         width = cols() - 4
         for para in text.split("\n"):
             for ln in (ui.wrap(md_inline(para), width) if para.strip() else [""]):
@@ -597,17 +591,38 @@ class Screen:
                     self.on_tick()
                 except OSError:
                     pass
-            time.sleep(0.08)
+            time.sleep(1 / 30)
+
+
+def mostrar_banner(palabra, cfg=None):
+    """Banner del agente con el brillo de entrada (una pasada de ~0.8 s si la salida es una terminal)."""
+    ancho = cols()
+    filas = estilo.banner(palabra, ancho, cfg=cfg)
+    if not filas:
+        return
+    print()
+    if sys.stdout.isatty():
+        w = estilo.ancho_banner(palabra, 2 if estilo.ancho_banner(palabra, 2) + 4 <= ancho else 1)
+        sys.stdout.write("\033[?25l")
+        pasos = 40
+        for i in range(pasos + 1):
+            banda = -8 + (w + 16) * i / pasos
+            sys.stdout.write("".join("  " + x + "\n" for x in estilo.banner(palabra, ancho, banda, cfg)))
+            sys.stdout.flush()
+            time.sleep(0.8 / pasos)
+            if i < pasos:
+                sys.stdout.write("\033[3F")
+        sys.stdout.write("\033[?25h")
+    else:
+        print("\n".join("  " + x for x in filas))
+    print()
+    print("  " + estilo.subtitulo_banner(palabra, cfg))
+    print()
 
 
 def header(ad, bloque, model, effort, prompt_name, conv):
     now = datetime.datetime.now().strftime("%H:%M:%S")
-    top, bottom, w = ui.banner(ad.banner)
-    if cols() >= w + 4:
-        print()
-        print("  " + top)
-        print("  " + bottom)
-        print()
+    mostrar_banner(ad.banner, ui.load_config())
     left = f"{ui.c('marca')}▌{R} {B}{ui.c('texto')}{ad.nombre}{R}  {ui.c('marca_clara')}{bloque}{R}"
     pad = max(2, cols() - ui.visible_len(left) - len(now) - 1)
     print(left + " " * pad + f"{ui.c('tenue')}{now}{R}")
@@ -636,7 +651,54 @@ def footer(ok, status, code, duration, tools, usage, resp_rel, diff=None, negado
 
 def nuevo_acc(conv=""):
     return {"conv_id": conv, "status": "SIN_RESULTADO", "response": "", "usage": {}, "duration": 0.0, "tools": 0,
-            "diff": {}, "snap": {}, "edits": {}, "descs": {}, "negados": []}
+            "diff": {}, "snap": {}, "edits": {}, "descs": {}, "negados": [], "base": {}, "fondo": {}}
+
+
+# ----------------------------------------------------------------------------------------------- medición de cambios
+# Antes se copiaba el archivo cuando la CLI anunciaba la edición y se comparaba al terminar. AGY (y OpenCode) aplican
+# la edición antes de que el anuncio llegue, así que la copia ya traía el cambio y salía «+0 -0» (35 de 80 ediciones
+# en una muestra de logs de SXGPC, 2026-12-10). Ahora la base de cada archivo no depende de cuándo llega el anuncio:
+# la primera vez es su versión en git al empezar el turno (con los cambios sin commit, vía «git stash create»; vacía
+# si el archivo es nuevo) y después, lo último que se midió. Sin git, o con un archivo sin seguimiento que ya existía,
+# se usa la copia al anunciar (el método anterior).
+SIN_BASE = object()
+
+
+def _git(cwd, *args):
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+
+def preparar_base(acc, repo):
+    """Referencia de git del estado del repo al empezar el turno (sin tocar nada del repo)."""
+    top = (_git(repo, "rev-parse", "--show-toplevel") or "").strip()
+    if not top or _git(repo, "rev-parse", "--verify", "-q", "HEAD") is None:
+        return
+    ref = (_git(top, "stash", "create") or "").strip() or "HEAD"
+    otros = _git(top, "ls-files", "--others", "--exclude-standard", "-z") or ""
+    acc["git"] = {"top": os.path.normcase(os.path.abspath(top)), "ref": ref,
+                  "sin_seguir": {os.path.normcase(os.path.abspath(os.path.join(top, x))) for x in otros.split("\0") if x}}
+
+
+def contenido_base(acc, path):
+    """Renglones del archivo al empezar el turno; None si no existía; SIN_BASE si no se puede saber por git."""
+    g = acc.get("git")
+    if not g:
+        return SIN_BASE
+    full = os.path.normcase(os.path.abspath(path))
+    if not full.startswith(g["top"] + os.sep) or full in g["sin_seguir"]:
+        return SIN_BASE
+    rel = os.path.relpath(full, g["top"]).replace(os.sep, "/")
+    texto = _git(g["top"], "show", f"{g['ref']}:{rel}")
+    return None if texto is None else texto.splitlines()
+
+
+def ruta_completa(path):
+    """Las CLIs a veces dan rutas relativas al repo; el harness corre en otra carpeta."""
+    return path if not path or os.path.isabs(path) else os.path.join(REPO_PREFIX or ".", path)
 
 
 def record_diff(scr, acc, ev):
@@ -672,15 +734,23 @@ def procesar(ad, ev, scr, acc):
                     scr.plan(*p)
                 continue
             acc["descs"][n["id"]] = f"{nombre} {describir(params)}"
-            path = ruta_editada(params) if nombre in ad.edicion else ""
+            path = ruta_completa(ruta_editada(params)) if nombre in ad.edicion else ""
             if path and "raw" in acc:
-                acc["snap"][n["id"]] = read_lines(path)
+                clave = os.path.normcase(os.path.abspath(path))
+                base = acc["base"].get(clave, SIN_BASE)
+                if base is SIN_BASE:
+                    base = contenido_base(acc, path)
+                if base is SIN_BASE:
+                    base = read_lines(path)
+                acc["snap"][n["id"]] = base
                 acc["edits"][n["id"]] = path
             scr.tool(label, sym, col, describir(params))
         elif t == "tool_fin":
             if "raw" in acc and n["id"] in acc["snap"]:
                 path = acc["edits"].pop(n["id"])
-                lines = diff_lines(acc["snap"].pop(n["id"]), read_lines(path))
+                ahora = read_lines(path)
+                lines = diff_lines(acc["snap"].pop(n["id"]), ahora)
+                acc["base"][os.path.normcase(os.path.abspath(path))] = ahora
                 ev_diff = {"event": "cambio_medido", "path": path, "added": sum(x[0] == "+" for x in lines),
                            "removed": sum(x[0] == "-" for x in lines), "lines": lines[:MAX_GUARDADAS],
                            "total_lines": len(lines)}
@@ -922,6 +992,7 @@ def main():
     scr.on_tick = latido
     th = threading.Thread(target=scr.run, daemon=True)
     th.start()
+    preparar_base(acc, repo)
     with open(raw_path, "w", encoding="utf-8") as raw:
         acc["raw"] = raw
         raw.write(json.dumps({"event": "ejecutor_inicio", "cli": clave, "repo": repo, "modelo": model,
