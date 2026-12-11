@@ -69,6 +69,7 @@ import time
 from harness.comun import rutas, ui
 from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
+from harness.nucleo import satelites as sat
 
 PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "falso": "falso"}
 INSTRUCCION_ENTREGA = ("Al terminar, escribe al final de tu respuesta exactamente tres renglones, uno cada uno:\n"
@@ -170,7 +171,7 @@ def revisar_pasos(cfg, pasos):
     return None
 
 
-def encolar(base, cfg, t, max_intentos=3):
+def encolar(base, cfg, t, max_intentos=3, id=None):
     """Encola una tarea leída de entrada/ (o armada por un comando): resuelve recetas, revisa los pasos del mecánico y
     convierte el «Contexto» en una tarea de comando previa de la que depende. Devuelve el id."""
     t = dict(t)
@@ -201,7 +202,7 @@ def encolar(base, cfg, t, max_intentos=3):
                             max_intentos=1, tipo="comando", depende=depende, pasos=t["pasos"], cache=t.get("cache"),
                             verificar=t.get("verificar", True))
     return base.agregar(t["titulo"], t["descripcion"], t.get("archivos") or [], t.get("prioridad", 0),
-                        t.get("ejecutor"), t.get("max_intentos", max_intentos), modelo=t.get("modelo"),
+                        t.get("ejecutor"), t.get("max_intentos", max_intentos), id=id, modelo=t.get("modelo"),
                         esfuerzo=t.get("esfuerzo"), depende=depende)
 
 
@@ -209,7 +210,14 @@ def nombres_ejecutores(cfg):
     sup = cfg.get("supervisor") or {}
     confs = sup.get("ejecutores") or [{"nombre": c.get("nombre", k), "cli": k}
                                       for k, c in (cfg.get("ejecutores") or {}).items()]
-    return [(c["nombre"], c["cli"]) for c in confs]
+    return [(c["nombre"], c["cli"]) for c in confs] + [(x["nombre"], "satelite") for x in satelites_de(cfg)]
+
+
+def satelites_de(cfg):
+    """Los satélites registrados en el principal: [{"nombre": "Ana", "alias": [...]}]."""
+    if (cfg.get("rol") or "principal") != "principal":
+        return []
+    return [x for x in (cfg.get("satelites") or []) if x.get("nombre")]
 
 
 def resolver_ejecutor(cfg, nombre):
@@ -217,8 +225,11 @@ def resolver_ejecutor(cfg, nombre):
     if not nombre:
         return None
     for n, cli in nombres_ejecutores(cfg):
-        if nombre.strip().lower() in (n.lower(), cli.lower()):
+        if nombre.strip().lower() in (n.lower(), cli.lower()) and cli != "satelite":
             return n
+    for x in satelites_de(cfg):  # un satélite por su nombre o cualquiera de sus alias
+        if nombre.strip().lower() in [x["nombre"].lower()] + [a.lower() for a in x.get("alias") or []]:
+            return x["nombre"]
     raise ValueError(f"no hay un ejecutor «{nombre}» (hay: {', '.join(n for n, _ in nombres_ejecutores(cfg))})")
 
 
@@ -359,6 +370,17 @@ class Supervisor:
                                           for k, c in (self.cfg.get("ejecutores") or {}).items()]
         if (self.cfg.get("mecanico") or {}).get("activo", True) and not any(c["cli"] == "mecanico" for c in confs):
             confs = list(confs) + [{"nombre": "Mecánico", "cli": "mecanico"}]  # corre comandos sin IA ni tokens
+        # Mini harness (docs/PLAN-mini-harness.md): el principal ve a cada satélite como un ejecutor remoto.
+        self.rol = (self.cfg.get("rol") or "principal").lower()
+        coord = self.cfg.get("coordinacion") or {}
+        self.remoto = coord.get("remoto") or "origin"
+        self.intervalo = float(coord.get("intervalo_s", 120))
+        self.esperar_tareas = bool(coord.get("esperar", self.rol == "satelite"))
+        self.mi_nombre = (self.cfg.get("satelite") or {}).get("nombre", "") if self.rol == "satelite" else "principal"
+        confs = list(confs) + [{"nombre": x["nombre"], "cli": "satelite"} for x in satelites_de(self.cfg)]
+        self._canal_obj, self._ult_sync, self._revisado_en = None, 0.0, -1.0
+        if self.rol == "satelite":  # sus tareas propias no chocan con los números del principal
+            self.db.poner_meta("prefijo_id", f"S-{sat.slug(self.mi_nombre)}-")
         self.slots = [Slot(c) for c in confs]
         self.lock = threading.RLock()
         self.terminado = False
@@ -405,7 +427,7 @@ class Supervisor:
             s.verif_nombre, s.reasignar_a = d.get("verif_nombre", ""), d.get("reasignar_a")
             s.parada = tuple(d["parada"]) if d.get("parada") else None
             base = os.path.join(self.estado_dir, f"{s.prefijo}-{t['id']}")
-            s.proc = Seguimiento(base + ".vivo.json", base + ".json", s.inicio)
+            s.proc = None if s.fase == "remoto" else Seguimiento(base + ".vivo.json", base + ".json", s.inicio)
             if s.fase == "verificando":
                 v = os.path.join(self.estado_dir, f"verificacion-{s.verif_nombre}")
                 s.verif = Seguimiento(v + ".vivo.json", v + ".json", s.inicio, verificacion=True)
@@ -585,8 +607,14 @@ class Supervisor:
             self._importar_entrada()
             self._atender_pedidos()
             self._auditar()
+            self._sincronizar()
+            revisar_remotos = self._revisado_en != self._ult_sync  # solo tras sincronizar (no en cada vuelta)
+            self._revisado_en = self._ult_sync
             for s in self.slots:
-                if s.fase in ("trabajando", "deteniendo"):
+                if s.fase == "remoto":
+                    if revisar_remotos:
+                        self._revisar_remoto(s)
+                elif s.fase in ("trabajando", "deteniendo"):
                     self._vigilar_turno(s)
                 elif s.fase == "verificando":
                     self._vigilar_verificacion(s)
@@ -607,8 +635,10 @@ class Supervisor:
                             pass  # mismo comando sobre el mismo árbol: el resultado guardado basta
                         elif t:
                             self._lanzar(s, t)
-            if self.detener_si_vacio and not self.ocupados():
+            if self.detener_si_vacio and not self.ocupados() and not self.esperar_tareas:
                 pendientes = self.db.tareas("pendiente")
+                if not pendientes and self.rol == "satelite":
+                    self._reportar_satelite()  # lo último que terminó, antes de detenerse
                 if not pendientes:
                     self._auditar()  # la última tarea pudo cerrarse en esta misma vuelta
                     self.terminado = True
@@ -649,6 +679,8 @@ class Supervisor:
         desde = self.rama_base
         pub = publicar.config_publicar(self.cfg)
         remota = f"{pub['remoto']}/{pub['rama']}"
+        if self.rol == "satelite":
+            pub, remota = dict(pub, activo=True), f"{self.remoto}/{self.rama_base}"
         if pub["activo"] and self._git(wt, "rev-parse", "--verify", "-q", f"refs/remotes/{remota}",
                                        check=False).returncode == 0:
             desde = remota  # con publicación activa, lo último publicado (el checkout del usuario no se toca)
@@ -753,7 +785,190 @@ class Supervisor:
     def _ruta_detener(self, s):
         return os.path.join(self.estado_dir, f"{s.prefijo}-{s.tarea['id']}.detener")
 
+    # ------------------------------------------------------------------------------------------- satélites
+    def _canal(self):
+        if self._canal_obj is None:
+            self._canal_obj = sat.Canal(self.repo, self.wt_dir, self.mi_nombre, self.remoto,
+                                        publicar.identidad(self.repo))
+            self._canal_obj.preparar()
+            if self.rol == "principal":
+                self._canal_obj.escribir("principal.json", {"principal": True, "proyecto": self.cfg.get("proyecto", "")})
+            else:
+                self._canal_obj.escribir("satelite.json", {"nombre": self.mi_nombre, "clis": [x.cli for x in self.slots],
+                                                           "version": ui.VERSION})
+            self._canal_obj.subir("coordinación: presentación")
+        return self._canal_obj
+
+    def _sincronizar(self, forzar=False):
+        """Cada «coordinacion.intervalo_s» (120 por omisión): ¿cambió algo en GitHub? (ls-remote, sin bajar nada).
+        Solo si cambió, trae las ramas de coordinación y actúa. Sin satélites ni rol satélite, no hace nada."""
+        hay_remotos = any(x.fase == "remoto" for x in self.slots)
+        if self.rol != "satelite" and not hay_remotos:
+            return
+        if not forzar and time.time() - self._ult_sync < self.intervalo:
+            return
+        self._ult_sync = time.time()
+        canal = self._canal()
+        if canal.hay_cambios() or forzar:
+            canal.traer()
+            if self.rol == "satelite":
+                self._git(self.repo, "fetch", "-q", self.remoto, self.rama_base, check=False)
+                self._tomar_tareas_satelite()
+        if self.rol == "satelite":
+            self._reportar_satelite()
+
+    def _texto_para_satelite(self, tarea, n):
+        """Lo que viaja al satélite: la tarea, los resultados de sus dependencias y el traspaso. Las instrucciones
+        base las pone el satélite (las suyas), igual que su modelo."""
+        partes = [tarea.get("descripcion") or ""]
+        for dep in tarea.get("depende") or []:
+            r = self.db.resultado(dep)
+            if r:
+                partes.append(f"Resultado de {dep}, ya ejecutado por el harness; no lo repitas:\n{r}")
+        if n > 1 and tarea.get("nota"):
+            partes.append("Traspaso del intento anterior: " + recortar_texto(tarea["nota"], 600))
+        return "\n\n".join(x for x in partes if x)
+
+    def _lanzar_remoto(self, s, tarea):
+        n = (tarea.get("intentos") or 0) + 1
+        texto = self._texto_para_satelite(tarea, n)
+        prompt, h = self._archivar_prompt(s, tarea, n, texto)  # la regla de registros vale también aquí
+        md = (f"# {tarea['titulo']}\n" + (f"- Archivos: {' '.join(tarea['archivos'])}\n" if tarea.get("archivos") else "")
+              + (f"- Modelo: {tarea['modelo']}\n" if tarea.get("modelo") else "") + f"- Intento: {n}\n"
+              + f"```text\n{texto}\n```\n")
+        canal = self._canal()
+        canal.escribir(f"tareas/{sat.slug(s.nombre)}/{tarea['id']}.md", md)
+        ok, out = canal.subir(f"{tarea['id']} → {s.nombre} (intento {n})")
+        if not ok:
+            self._ev("error", f"{tarea['id']}: no se pudo enviar a {s.nombre} ({out[-160:]}); se reintenta", tarea["id"])
+            return
+        s.intento = self.db.nuevo_intento(tarea["id"], s.nombre, "satelite", tarea.get("modelo") or "", "", "", prompt, h)
+        self.db.actualizar(tarea["id"], estado="corriendo", asignada=s.nombre, rama=f"tarea/{tarea['id']}")
+        s.tarea, s.inicio, s.log, s.worktree = self.db.tarea(tarea["id"]), time.time(), "", ""
+        s.fase, s.detalle, s.parada = "remoto", f"{tarea['id']} · enviada a {s.nombre}", None
+        self._guardar_slot(s)
+        self._ult_sync = 0  # que la próxima vuelta revise GitHub
+        self._ev("lanzado", f"{tarea['id']} enviada a {s.nombre} por GitHub (intento {n}): {tarea['titulo']}",
+                 tarea["id"], s.nombre)
+
+    def _revisar_remoto(self, s):
+        """¿Llegó el resultado del satélite? (de lo ya traído en la última sincronización)."""
+        tid, canal = s.tarea["id"], self._canal()
+        est = canal.leer_json(s.nombre, f"estado/{tid}.json") or {}
+        if est.get("estado") == "tomada" and "tomada" not in s.detalle:
+            s.detalle = f"{tid} · tomada por {s.nombre}"
+            self._ev("remoto", f"{tid}: {s.nombre} la tomó", tid, s.nombre)
+        res = canal.leer_json(s.nombre, f"resultados/{tid}.json")
+        if not res or res.get("intento", 0) < (s.tarea.get("intentos") or 1):
+            if time.time() - s.inicio > self.max_seg * 2:  # plazo medido con el reloj del principal
+                self.db.cerrar_intento(s.intento, "SIN_RESPUESTA")
+                self.db.actualizar(tid, estado="bloqueada", asignada=None,
+                                   nota=f"sin respuesta de {s.nombre} en {self.max_seg * 2 / 60:.0f} min")
+                self._ev("bloqueo", f"{tid}: {s.nombre} no respondió a tiempo; pasa a «Para ti» (se puede reasignar)",
+                         tid, s.nombre)
+                self._liberar(s)
+            return
+        self.db.cerrar_intento(s.intento, res.get("status") or "SUCCESS", res.get("uso"), res.get("duracion_s"),
+                               res.get("cambios"))
+        if res.get("entrega"):
+            self.db.poner_entrega(s.intento, res["entrega"])
+        if res.get("estado") != "por_revisar":
+            self.db.actualizar(tid, estado="bloqueada", asignada=None, nota=f"de {s.nombre}: {res.get('nota', '')}"[:300])
+            self._ev("bloqueo", f"{tid}: {s.nombre} no pudo terminarla; pasa a «Para ti»", tid, s.nombre)
+            self._liberar(s)
+            return
+        # Verificación cruzada: la rama del satélite se prueba de nuevo aquí antes de quedar por revisar.
+        rama_rem, local = res["rama"], f"tarea/{tid}"
+        cod = self._git(self.repo, "fetch", "-q", self.remoto, f"+refs/heads/{rama_rem}:refs/remotes/{self.remoto}/{rama_rem}",
+                        check=False).returncode
+        if cod:
+            return  # se reintenta en la próxima sincronización
+        wt = os.path.join(self.wt_dir, "verif-" + sat.slug(s.nombre))
+        if not os.path.exists(os.path.join(wt, ".git")):
+            self._git(self.repo, "worktree", "prune", check=False)
+            self._git(self.repo, "worktree", "add", "-f", "--detach", wt, f"{self.remoto}/{rama_rem}")
+        self._soltar_rama(local, wt)
+        self._git(wt, "reset", "-q", "--hard", check=False)
+        self._git(wt, "checkout", "-q", "-B", local, f"{self.remoto}/{rama_rem}")
+        self.db.poner_meta(f"remota:{tid}", json.dumps({"satelite": s.nombre, "rama": rama_rem, "worktree": wt}))
+        s.worktree = wt
+        self._ev("remoto", f"{tid}: llegó el resultado de {s.nombre}; se verifica de nuevo aquí", tid, s.nombre)
+        self._verificar(s)
+
+    def _tomar_tareas_satelite(self):
+        """Satélite: las tareas que el principal le asignó (tareas/<yo>/) entran a su cola local con el mismo id. Si el
+        principal la reenvía (corrección o reintento), se actualiza y vuelve a la cola."""
+        canal, yo = self._canal(), sat.slug(self.mi_nombre)
+        for rel in canal.listar("principal", f"tareas/{yo}/"):
+            tid = os.path.basename(rel)[:-3]
+            md = canal.leer("principal", rel) or ""
+            huella = hashlib.sha256(md.encode("utf-8")).hexdigest()[:16]
+            if self.db.meta(f"importada:{tid}") == huella:
+                continue
+            try:
+                t = leer_tarea_md(md)
+            except ValueError as e:
+                self._ev("error", f"{tid}: tarea del principal ilegible ({e})", tid)
+                continue
+            t["ejecutor"] = None  # aquí la hace cualquiera de mis ejecutores
+            previa = self.db.tarea(tid)
+            if previa is None:
+                encolar(self.db, self.cfg, t, self.max_intentos, id=tid)
+            elif previa["estado"] not in dbmod.ACTIVOS:
+                self.db.actualizar(tid, descripcion=t["descripcion"], estado="pendiente",
+                                   max_intentos=(previa.get("intentos") or 0) + self.max_intentos)
+            self.db.poner_meta(f"importada:{tid}", huella)
+            n = re.search(r"^- Intento:\s*(\d+)", md, re.M)
+            self.db.poner_meta(f"intento_principal:{tid}", n.group(1) if n else "1")
+            self.db.borrar_meta(f"reportada:{tid}")
+            canal.escribir(f"estado/{tid}.json", {"estado": "tomada", "hora": time.time()})
+            self._ev("remoto", f"{tid}: llegó del principal y entra a la cola", tid)
+        # limpieza: lo que el principal ya cerró (su archivo desapareció) se borra de mi rama
+        vigentes = {os.path.basename(x)[:-3] for x in canal.listar("principal", f"tareas/{yo}/")}
+        for rel in canal.listar(yo, "resultados/") + canal.listar(yo, "estado/"):
+            if os.path.basename(rel)[:-5] not in vigentes:
+                canal.borrar(rel)
+        canal.subir(f"coordinación de {self.mi_nombre}")
+
+    def _reportar_satelite(self):
+        """Satélite: lo que terminó (por revisar o bloqueado) sube a GitHub: su rama con los registros y el resultado."""
+        canal, cambios = self._canal(), False
+        for t in self.db.tareas("por_revisar", "bloqueada", "fallida"):
+            if not self.db.meta(f"importada:{t['id']}") or self.db.meta(f"reportada:{t['id']}") == repr(t["actualizada"]):
+                continue
+            its = self.db.intentos(t["id"])
+            ult = its[-1] if its else {}
+            totales = [i["total"] for i in its if i["total"] is not None]
+            uso = {"total_tokens": sum(totales),
+                   "input_tokens": sum(i["entrada"] or 0 for i in its), "output_tokens": sum(i["salida"] or 0 for i in its),
+                   "thinking_tokens": sum(i["razonamiento"] or 0 for i in its),
+                   "cache_read_tokens": sum(i["cache"] or 0 for i in its)} if totales else {}
+            res = {"estado": t["estado"] if t["estado"] == "por_revisar" else "bloqueada", "nota": t.get("nota") or "",
+                   "intento": int(self.db.meta(f"intento_principal:{t['id']}") or 1), "uso": uso,
+                   "duracion_s": sum(i["duracion_s"] or 0 for i in its), "cambios": ult.get("cambios") or {},
+                   "entrega": ult.get("entrega") or {}, "verificacion": ult.get("verificacion") or "",
+                   "status": ult.get("estado") or "", "hora": time.time()}
+            if t["estado"] == "por_revisar":
+                rama_rem = sat.rama_trabajo(t["id"], self.mi_nombre)
+                ok, sha = sat.subir_rama_con_registros(self.repo, self.wt_dir, t["rama"], rama_rem, t["id"],
+                                                        self.remoto, publicar.identidad(self.repo),
+                                                        sufijo=sat.slug(self.mi_nombre))
+                if not ok:
+                    self._ev("error", f"{t['id']}: no se pudo subir la rama ({sha}); se reintenta", t["id"])
+                    continue
+                res.update(rama=rama_rem, commit=sha)
+            canal.escribir(f"resultados/{t['id']}.json", res)
+            canal.escribir(f"estado/{t['id']}.json", {"estado": "terminada", "hora": time.time()})
+            self.db.poner_meta(f"reportada:{t['id']}", repr(t["actualizada"]))
+            self._ev("remoto", f"{t['id']}: resultado subido para el principal ({res['estado']})", t["id"])
+            cambios = True
+        if cambios:
+            canal.subir(f"resultados de {self.mi_nombre}")
+
     def _lanzar(self, s, tarea):
+        if s.cli == "satelite":
+            self._lanzar_remoto(s, tarea)
+            return
         n = (tarea.get("intentos") or 0) + 1
         try:
             wt, rama = self._preparar_worktree(s, tarea, reintento=n > 1)
@@ -889,7 +1104,9 @@ class Supervisor:
         if s.verif.returncode == 0 and est.get("ok", True):
             tid = s.tarea["id"]
             self._git(s.worktree, "add", "-A")
-            r = self._git(s.worktree, *self._identidad(s.worktree), "commit", "-q", "-m",
+            nada = not self._git(s.worktree, "status", "--porcelain", check=False).stdout.strip()
+            r = subprocess.CompletedProcess([], 0, "", "") if nada else self._git(
+                s.worktree, *self._identidad(s.worktree), "commit", "-q", "-m",
                           f"{tid}: {s.tarea['titulo']}\n\nHecho por {s.nombre} ({s.cli}) con el harness; "
                           f"verificado: {resumen.splitlines()[0] if resumen else 'ok'}", check=False)
             if r.returncode != 0:
@@ -1309,9 +1526,33 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
     extra = ""
     if decision == "acepta":
         extra = " · " + publicar_tarea(base, cfg, tid, auditar=False)
+    elif decision == "descarta":
+        limpiar_remota(base, cfg, tid)
     path = auditoria.escribir(base, base.tarea(tid), repo, rama_base)
     base.poner_meta(f"auditada:{tid}", repr(base.tarea(tid)["actualizada"]))
     return f"{tid}: {auditoria.DECISIONES[decision].lower()} · {os.path.relpath(path, repo)}{extra}"
+
+
+def limpiar_remota(base, cfg, tid):
+    """Una tarea de satélite ya integrada (o descartada): se borra su rama remota, su rama local y su archivo en la
+    rama de coordinación. Solo ramas tarea/ que creó el harness; si algo falla, se avisa y no bloquea."""
+    d = base.meta(f"remota:{tid}")
+    if not d:
+        return
+    d = json.loads(d)
+    repo = os.path.abspath(cfg.get("repo") or ".")
+    remoto = (cfg.get("coordinacion") or {}).get("remoto") or "origin"
+    ok, out = sat.borrar_rama_remota(repo, d["rama"], remoto)
+    if d.get("worktree") and os.path.exists(d["worktree"]):
+        subprocess.run(["git", "-C", d["worktree"], "checkout", "-q", "--detach"], capture_output=True)
+    subprocess.run(["git", "-C", repo, "branch", "-D", f"tarea/{tid}"], capture_output=True)
+    canal = sat.Canal(repo, publicar.carpeta_worktrees(cfg, repo), "principal", remoto, publicar.identidad(repo))
+    canal.preparar()
+    canal.borrar(f"tareas/{sat.slug(d['satelite'])}/{tid}.md")
+    canal.subir(f"{tid}: cerrada")
+    base.borrar_meta(f"remota:{tid}")
+    base.evento("remoto", f"{tid}: ramas limpias ({d['rama']})" if ok else f"{tid}: no se pudo borrar {d['rama']}: {out[-120:]}",
+                tid)
 
 
 def publicar_tarea(base, cfg, tid, auditar=True):
@@ -1330,6 +1571,7 @@ def publicar_tarea(base, cfg, tid, auditar=True):
         base.poner_meta(f"publicada:{tid}", texto)
         base.borrar_meta(f"publicar_pendiente:{tid}")
         base.evento("publicado", f"{tid}: {texto}", tid)
+        limpiar_remota(base, cfg, tid)
     else:
         base.poner_meta(f"publicar_pendiente:{tid}", texto)
         base.evento("bloqueo", f"{tid}: aceptada pero sin publicar ({texto}); «flujo.cmd publicar {tid}» la reintenta",

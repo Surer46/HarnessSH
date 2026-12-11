@@ -1562,6 +1562,85 @@ def prueba_publicar_tras_el_visto_bueno():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_mini_harness_principal_y_dos_satelites():
+    """Tres máquinas a la vez contra un remoto: el principal asigna por nombre (Ejecutor: ana / Luis), cada satélite
+    toma lo suyo, lo corre con su pipeline y sube rama y resultado a su propia rama de coordinación; el principal lo
+    verifica de nuevo, el veredicto lo publica en main y las ramas de trabajo se limpian."""
+    P, A, B = copia(), copia(), copia()
+    procs = []
+    try:
+        repo = proyecto_con_limites(P, ["Falso A"], {"intentos_sin_avance": 0}, [])
+        remoto = os.path.join(P, "remoto.git")
+        g = lambda *a, cwd=repo: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True,  # noqa: E731
+                                                encoding="utf-8", errors="replace")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remoto], check=True, capture_output=True)
+        g("remote", "add", "origin", remoto)
+        g("push", "-q", "origin", "main")
+        coord = {"intervalo_s": 0.5}
+        config(P, lambda c: c.update(satelites=[{"nombre": "Ana", "alias": ["ana"]}, {"nombre": "Luis"}],
+                                     coordinacion=coord,
+                                     publicar={"activo": True, "remoto": "origin", "rama": "main"}))
+        for base, nombre in ((A, "Ana"), (B, "Luis")):
+            shutil.rmtree(os.path.join(base, "repo"))
+            subprocess.run(["git", "clone", "-q", remoto, os.path.join(base, "repo")], check=True, capture_output=True)
+
+            def ajustar(c, base=base, nombre=nombre):
+                c["repo"] = os.path.join(base, "repo")
+                c["rol"], c["satelite"] = "satelite", {"nombre": nombre}
+                c["coordinacion"] = dict(coord, esperar=False)
+                c["verificacion"].update(pruebas=[sys.executable, "check.py"], compilar=[], variantes=[], candado="",
+                                         interfaz=[])
+                c["supervisor"] = {"ejecutores": [{"nombre": "Falso X", "cli": "falso"}],
+                                   "worktrees": os.path.join(base, "wt")}
+            config(base, ajustar)
+        for i, (t, quien) in enumerate((("T001", "ana"), ("T002", "Luis"))):
+            p = os.path.join(P, "entrada", f"{t}.md")
+            open(p, "w", encoding="utf-8").write(f"# Tarea {t}\n- Ejecutor: {quien}\n- Archivos: falso/{t}.md\n"
+                                                 f"```text\nhaz {t}\n```\n")
+            os.utime(p, (time.time() + i, time.time() + i))
+        cod, out = correr(P, "supervisor.py", "tarea", "x", "--ejecutor", "Pedro")
+        assert cod != 0 and "no hay un ejecutor" in out, out  # un nombre no registrado no viaja a nadie
+        principal = subprocess.Popen(py("supervisor.py", "correr"), cwd=P, env=ENV, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        procs.append(principal)
+        t0 = time.time()
+        while "tareas/luis/T002.md" not in g("ls-tree", "-r", "--name-only", "flujo/coord/principal", cwd=remoto).stdout:
+            assert time.time() - t0 < 60 and principal.poll() is None, "el principal no publicó las tareas"
+            time.sleep(0.3)
+        sats = [subprocess.Popen(py("supervisor.py", "correr"), cwd=b, env=ENV, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") for b in (A, B)]
+        procs += sats
+        for s in sats:  # los dos satélites trabajan y suben a la vez
+            salida, _ = s.communicate(timeout=180)
+            assert s.returncode == 0 and "resultado subido para el principal (por_revisar)" in salida, salida[-1500:]
+        salida, _ = principal.communicate(timeout=180)
+        assert "No queda trabajo" in salida and "llegó el resultado de Ana" in salida, salida[-2000:]
+        t = {x["id"]: x for x in leer_base(P, "SELECT * FROM tareas")}
+        assert t["T001"]["estado"] == t["T002"]["estado"] == "por_revisar", (t, salida[-1500:])
+        it = {x["tarea"]: x for x in leer_base(P, "SELECT * FROM intentos")}
+        assert it["T001"]["cli"] == "satelite" and it["T001"]["ejecutor"] == "Ana" and it["T001"]["total"] == 1540, it
+        assert it["T002"]["ejecutor"] == "Luis", it
+        cod, out = correr(P, "supervisor.py", "veredicto", "T001", "acepta", "bien")
+        assert cod == 0 and "publicada en origin/main" in out, out
+        cod, out = correr(P, "supervisor.py", "veredicto", "T002", "descarta", "no hace falta")
+        assert cod == 0, out
+        arbol = g("ls-tree", "-r", "--name-only", "main", cwd=remoto).stdout
+        assert "falso/T001.md" in arbol and "falso/T002.md" not in arbol, arbol
+        assert any(x.startswith("Prompts/") and "T001@ana" in x for x in arbol.splitlines()), arbol  # registros del satélite
+        ramas = g("for-each-ref", "--format=%(refname)", "refs/heads/", cwd=remoto).stdout
+        assert "tarea/T001@ana" not in ramas and "tarea/T002@luis" not in ramas, ramas  # limpieza tras cerrar
+        assert "flujo/coord/ana" in ramas and "flujo/coord/luis" in ramas, ramas
+        tareas_p = g("ls-tree", "-r", "--name-only", "flujo/coord/principal", cwd=remoto).stdout
+        assert "tareas/ana/T001.md" not in tareas_p and "tareas/luis/T002.md" not in tareas_p, tareas_p
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for b in (P, A, B):
+            subprocess.run(["git", "-C", os.path.join(b, "repo"), "worktree", "prune"], capture_output=True)
+            shutil.rmtree(b, ignore_errors=True)
+
+
 def main():
     sys.path.insert(0, RAIZ)
     from harness.comun import ui

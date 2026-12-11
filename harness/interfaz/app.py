@@ -144,7 +144,7 @@ class Seguidor:
                 ok = acc["status"] == "SUCCESS"
                 u = acc.get("usage") or {}
                 tokens = f"{u.get('total_tokens', 0):,} tokens".replace(",", " ") if u else "consumo no reportado"
-                pant.line(f"  {estilo.pinta('ok' if ok else 'error', '✔' if ok else '✖')}   "
+                pant.line(f"  {estilo.pinta('ok' if ok else 'error', '✔' if ok else '✖')}  "
                           f"{estilo.pinta('texto', acc['status'])}  "
                           f"{estilo.pinta('tenue', tokens + ' · ' + str(acc['tools']) + ' acciones')}")
                 pant.line()
@@ -266,6 +266,8 @@ class PanelEjecutor(Vertical):
             self.version = self.seg.pant.version
             flujo.poner(self.seg.pant.renglones)
 
+    MAX_VIVO = 10  # renglones como máximo: el estado y hasta ~4 trabajos en segundo plano con su última acción
+
     def animar(self, t):
         s = self.seg.slot
         tarea = s.tarea or {}
@@ -277,29 +279,35 @@ class PanelEjecutor(Vertical):
         cabecera.update(ansi(estilo.recortar(cab, max(10, cabecera.content_region.width))))
         filas = []
         if s.fase == "trabajando" and self.seg.acc.get("status") not in (None, "SIN_RESULTADO"):
-            filas.append(f"  {estilo.carga(t)}   {estilo.brillo('Turno terminado · el supervisor revisa el resultado', t)}")
+            filas.append(f"  {estilo.carga(t)} {estilo.brillo('Turno terminado · el supervisor revisa el resultado', t)}")
         elif s.fase == "trabajando":
             p = self.seg.pant
             filas.append(estilo.estado(p.text, t, p.since, s.inicio))
         elif s.fase == "verificando":
-            filas.append(f"  {estilo.arco(t)}   {estilo.brillo('Verificando con las pruebas del proyecto', t)}"
+            filas.append(f"  {estilo.arco(t)} {estilo.brillo('Verificando con las pruebas del proyecto', t)}"
                          f"{estilo.pinta('tenue', '  ' + estilo.duracion(t - s.inicio))}")
         elif s.fase == "deteniendo":
             filas.append(f"  {estilo.pulso('Deteniendo · ' + s.detalle, t)}")
+        elif s.fase == "remoto":
+            filas.append(f"  {estilo.rombo(t)} {estilo.brillo(s.detalle or 'en un satélite', t)}"
+                         f"{estilo.pinta('tenue', '  por GitHub · ' + estilo.duracion(t - s.inicio))}")
         elif self.app.sup.db.sin_cuota(s.nombre):
             hasta = time.strftime("%H:%M", time.localtime(self.app.sup.db.sin_cuota(s.nombre)))
-            filas.append("  " + estilo.pinta("aviso", f"⊘   sin cuota hasta {hasta} · sus tareas pasan a otro ejecutor"))
+            filas.append("  " + estilo.pinta("aviso", f"⊘  sin cuota hasta {hasta} · sus tareas pasan a otro ejecutor"))
         else:
-            filas.append("  " + estilo.pinta("tenue", "○   libre · esperando una tarea de la cola"))
+            filas.append("  " + estilo.pinta("tenue", "○ libre · esperando una tarea de la cola"))
+        # El panel ya tiene su relleno: el estado va pegado a su borde, sin sangría propia.
+        filas = [x[2:] if x.startswith("  ") else x for x in filas]
         vivo = self.query_one("#vivo", Static)
         ancho = max(20, vivo.content_region.width)
-        alto = max(3, vivo.content_region.height)  # altura fija (CSS): el historial de arriba no salta
+        alto = self.MAX_VIVO
         fondo = self.seg.fondo_activo(t) if s.fase in ("trabajando", "deteniendo") else []
+        if not fondo:  # sin trabajos en segundo plano, el panel es solo el estado (una línea)
+            vivo.update(ansi("\n".join(estilo.recortar(x, ancho) for x in filas)))
+            return
         activos = sum(1 for f in fondo if f["fin"] is None)
         filas += ["", "\033[1m" + estilo.pinta("texto", "En segundo plano")
-                  + (estilo.pinta("tenue", f"  {activos} activo{'s' if activos != 1 else ''}") if fondo else "")]
-        if not fondo:
-            filas.append(estilo.pinta("tenue", "sin trabajos en segundo plano"))
+                  + estilo.pinta("tenue", f"  {activos} activo{'s' if activos != 1 else ''}")]
         arbol = []
         for i, f in enumerate(fondo):
             arbol += estilo.trabajo_fondo(f["tipo"], f["nombre"], f["ultimo"], t, f["inicio"], f["fin"],
@@ -698,7 +706,8 @@ class FlujoApp(App):
     .cabecera { height: 3; margin: 1 1 0 1; padding: 1 2; background: $panel; border-left: tall $acento; }
     .flujo { height: 1fr; margin: 1 1 0 1; scrollbar-size-vertical: 1; scrollbar-color: $apagado;
              scrollbar-background: $fondo; }
-    .vivo { height: 10; margin: 1 1 1 1; padding: 1 2; background: $panel; border-left: tall $apagado; }
+    .vivo { height: auto; max-height: 12; margin: 1 1 1 1; padding: 1 2; background: $panel;
+            border-left: tall $apagado; }
     PanelTablero { height: 1fr; padding: 0 1; }
     .caja { background: $panel; border-left: tall $acento; padding: 1 2; }
     #ejecutores { margin: 1 0 0 0; }
@@ -981,6 +990,8 @@ class FlujoApp(App):
     def _simbolo(self, s, t):
         if s.fase == "trabajando":
             return estilo.carga(t)
+        if s.fase == "remoto":
+            return estilo.rombo(t)
         if s.fase == "verificando":
             return estilo.arco(t)
         if s.fase == "deteniendo":
@@ -1000,11 +1011,11 @@ class FlujoApp(App):
                 marca = estilo.pinta("marca", "▌") if elegido else " "
                 nombre = ("\033[1m" + estilo.pinta("texto", s.nombre)) if elegido else estilo.pinta("tenue", s.nombre)
                 tarea = estilo.pinta("marca_clara", "  " + s.tarea["id"]) if s.tarea else ""
-                filas.append(estilo.recortar(f"{marca} {self._simbolo(s, t)}  {nombre}{tarea}", ancho))
+                filas.append(estilo.recortar(f"{marca} {self._simbolo(s, t)} {nombre}{tarea}", ancho))
                 sub = seg.pant.text if s.fase == "trabajando" else (
                     "verificando" if s.fase == "verificando" else ("sin cuota" if self.sup.db.sin_cuota(s.nombre)
                                                                     else s.fase))
-                filas.append(estilo.recortar(f"{marca}    {estilo.pinta('tenue', sub)}", ancho))
+                filas.append(estilo.recortar(f"{marca}   {estilo.pinta('tenue', sub)}", ancho))
             lista.update(ansi("\n".join(filas)))
         sel = self.query_one("#ej-selector", SelectorEjecutor)
         if sel.display and self.seguidores:
@@ -1078,23 +1089,28 @@ class FlujoApp(App):
         filas = []
         for seg in self.seguidores:
             s = seg.slot
-            nombre = estilo.pinta("texto", f"{s.nombre[:14]:<15}")
-            tarea = estilo.pinta("marca_clara", f"{(s.tarea or {}).get('id', ''):<6}")
+            # El estado sigue a cada nombre con la misma separación (sin columna fija): un nombre largo lo corre.
+            nombre = estilo.pinta("texto", s.nombre[:24])
+            tid = (s.tarea or {}).get("id", "")
+            tarea = " " + estilo.pinta("marca_clara", tid) if tid else ""
             der = ""
             if s.fase == "trabajando":
                 nf = len([f for f in seg.acc.get("fondo", {}).values() if f["fin"] is None])
                 der = (f"+{nf} en fondo  " if nf else "") + estilo.duracion(t - s.inicio)
-                izq = f"{estilo.carga(t)}   {nombre}{tarea}  {estilo.brillo(seg.pant.text, t - seg.pant.since)}"
+                izq = f"{estilo.carga(t)} {nombre}{tarea}  {estilo.brillo(seg.pant.text, t - seg.pant.since)}"
             elif s.fase == "verificando":
                 der = estilo.duracion(t - s.inicio)
-                izq = f"{estilo.arco(t)}   {nombre}{tarea}  {estilo.brillo('verificando con las pruebas', t)}"
+                izq = f"{estilo.arco(t)} {nombre}{tarea}  {estilo.brillo('verificando con las pruebas', t)}"
             elif s.fase == "deteniendo":
-                izq = f"{estilo.pinta('aviso', '◌')}   {nombre}{tarea}  {estilo.pulso('deteniendo', t)}"
+                izq = f"{estilo.pinta('aviso', '◌')} {nombre}{tarea}  {estilo.pulso('deteniendo', t)}"
+            elif s.fase == "remoto":
+                der = estilo.duracion(t - s.inicio)
+                izq = f"{estilo.rombo(t)} {nombre}{tarea}  {estilo.brillo('satélite · por GitHub', t)}"
             elif self.sup.db.sin_cuota(s.nombre):
                 hasta = time.strftime("%H:%M", time.localtime(self.sup.db.sin_cuota(s.nombre)))
-                izq = f"{estilo.pinta('aviso', '⊘')}   {nombre}{' ' * 6}  {estilo.pinta('aviso', 'sin cuota hasta ' + hasta)}"
+                izq = f"{estilo.pinta('aviso', '⊘')} {nombre}  {estilo.pinta('aviso', 'sin cuota hasta ' + hasta)}"
             else:
-                izq = f"{estilo.pinta('tenue', '○')}   {nombre}{' ' * 6}  {estilo.pinta('tenue', 'libre')}"
+                izq = f"{estilo.pinta('tenue', '○')} {nombre}  {estilo.pinta('tenue', 'libre')}"
             filas.append(self._a_los_lados(izq, estilo.pinta("tenue", der), w))
             if s.tarea:
                 sub = f"{s.tarea.get('titulo', '')} · intento {s.tarea.get('intentos') or 1}"

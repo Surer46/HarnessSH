@@ -131,9 +131,11 @@ class Base:
         return r
 
     def nuevo_id(self):
+        """T001, T002... En un satélite, sus tareas propias llevan su prefijo (S-ana-001) para no chocar con las del
+        principal."""
         n = int(self.meta("siguiente_tarea") or 1)
         self.poner_meta("siguiente_tarea", n + 1)
-        return f"T{n:03d}"
+        return f"{self.meta('prefijo_id') or 'T'}{n:03d}"
 
     def agregar(self, titulo, descripcion="", archivos=(), prioridad=0, ejecutor=None, max_intentos=3, id=None,
                 modelo=None, esfuerzo=None, tipo="ia", depende=(), pasos=None, cache=None, verificar=True):
@@ -194,6 +196,8 @@ class Base:
                 if (t["tipo"] == "comando") != (cli == "mecanico"):
                     continue
                 if t["ejecutor"] and t["ejecutor"] not in (ejecutor, cli):
+                    continue
+                if cli == "satelite" and t["ejecutor"] != ejecutor:  # a un satélite solo va lo que se le asignó
                     continue
                 if not self.dependencias_listas(t):
                     continue

@@ -7,7 +7,8 @@ Reglas de estilo acordadas con el usuario:
   separadores y etiquetas van en texto normal.
 - Carga principal: braille de 8 cuadros con color continuo. Panel de segundo plano: rombo (subagente) y arco
   (comando), también con color continuo; el rombo respira.
-- Iconos separados de la etiqueta por tres espacios (✎ y ⊘ se dibujan anchos en Windows y se montan).
+- Iconos de acción separados de la etiqueta por dos espacios (✎ y ⊘ se dibujan anchos en Windows y con uno se
+  montan); las cargas animadas (⣾ ◜ ◇), por uno.
 """
 import math
 import re
@@ -144,7 +145,7 @@ def duracion(s):
 def estado(texto, t, desde, inicio=None):
     """Renglón de estado principal: carga, texto con brillo y tiempos."""
     cola = f"  {duracion(t - desde)}" + (f" · total {duracion(t - inicio)}" if inicio is not None else "")
-    return f"  {carga(t)}   {brillo(texto, t - desde)}{pinta('tenue', cola)}"
+    return f"  {carga(t)} {brillo(texto, t - desde)}{pinta('tenue', cola)}"  # cargas angostas: un espacio basta
 
 
 # ----------------------------------------------------------------------------------------------- renglones de acción
@@ -154,11 +155,11 @@ FONDO_MAS, FONDO_MENOS = (18, 52, 34), (64, 22, 28)
 
 def accion(sym, col, etiqueta, objeto, extra=""):
     """«  ✎   Edita  ruta  +3 -1»: icono, tres espacios, etiqueta en su color, objeto en texto normal."""
-    return f"  {pinta(col, sym)}   {pinta(col, etiqueta)}  {pinta('texto', objeto)}{extra}"
+    return f"  {pinta(col, sym)}  {pinta(col, etiqueta)}  {pinta('texto', objeto)}{extra}"  # 2: ✎ y ⊘ son anchos
 
 
 def detalle(texto):
-    return f"      {pinta('tenue', '⎿')}  {texto}"
+    return f"     {pinta('tenue', '⎿')}  {texto}"
 
 
 def cambios(mas, menos):
@@ -172,7 +173,7 @@ def renglon_diff(signo, num, texto, ancho, ancho_num=4):
     cuerpo = f"{num:>{ancho_num}} {signo} {texto.expandtabs(4)}"
     room = max(10, ancho - 10)
     cuerpo = (cuerpo[: room - 1] + "…") if len(cuerpo) > room else cuerpo.ljust(room)
-    return "         " + bg(f, fg(c, cuerpo)) + R
+    return "        " + bg(f, fg(c, cuerpo)) + R
 
 
 def negado(que, motivo):
