@@ -1,0 +1,8 @@
+{
+  "name": "caveman",
+  "displayName": "Caveman",
+  "version": "1.0.0",
+  "description": "Terse caveman voice: answer first, fluff gone, every technical fact kept. Copy of the user's Claude Code caveman skill, for the autonomous flow's executors.",
+  "author": {"name": "local"},
+  "keywords": ["caveman", "brevity", "tokens"]
+}

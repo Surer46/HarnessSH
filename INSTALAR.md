@@ -1,0 +1,119 @@
+# Instalar el flujo autónomo
+
+Guía corta para instalar el flujo autónomo en un proyecto, ya sea uno en curso o uno nuevo, y para que lo use
+cualquier orquestador: otra IA con acceso a una terminal (Claude, GPT, Gemini…) o la misma en otra PC. El protocolo
+completo está en `flujo-autonomo.md`, en esta misma carpeta.
+
+## Qué es
+
+Un orquestador asigna bloques de trabajo a ejecutores de IA (Gemini por la CLI `agy`, Claude Code…), los ve trabajar,
+verifica, audita e integra. El usuario solo interviene en lo que aparece en «Para ti» del tablero. El orquestador no
+escribe código de producción.
+
+## Requisitos
+
+- Windows con PowerShell, y Python 3.10 o más nuevo (`python` o `py` en el `PATH`).
+- Al menos una CLI de ejecutor, con su sesión ya iniciada por el usuario: `agy` (AntiGravity, Gemini) y/o `claude`
+  (Claude Code). El orquestador no inicia sesión ni instala nada por su cuenta: eso va a «Para ti».
+- Las herramientas del lenguaje del proyecto para compilar (si hace falta) y correr sus pruebas.
+
+## Instalar desde el ZIP
+
+1. **Extraer** `flujo-<versión>.zip` en la carpeta del proyecto. Queda `<proyecto>\flujo\`, con el código, el lanzador
+   `flujo.cmd` y esta guía. Si el proyecto es un repo de git, la carpeta puede quedar dentro: el primer uso la agrega a
+   `.git\info\exclude`, que es local y no cambia `.gitignore` ni se sube.
+2. **Primer uso:**
+
+   ```powershell
+   & '<proyecto>\flujo\flujo.cmd' tablero revisar
+   ```
+
+   La primera vez crea `config.json` con el nombre del proyecto y su repo, detectados solos: la primera carpeta con
+   `.git` subiendo desde `<proyecto>`. Muestra qué falta ajustar.
+3. **Configurar** `<proyecto>\flujo\config.json`:
+   - `ejecutores`: para cada CLI, `exe` (ruta o nombre en el `PATH`), `modelo`, `nombre` y, para Claude, `esfuerzo`,
+     `permitidos` y `prohibidos` (los decide el usuario). Además, `cli_por_omision`.
+   - `verificacion`: viene vacía, porque depende del lenguaje. El orquestador define con los comandos del propio
+     proyecto `compilar` (si el lenguaje compila), `pruebas` (obligatorio: las pruebas automáticas) e `interfaz` (si hay
+     pruebas de interfaz); además, si hacen falta, `variantes`, `path_extra`, `candado` y `ocupado`. Qué es cada una y
+     las reglas de pruebas para cualquier lenguaje están en «Pruebas y verificación» de `flujo-autonomo.md`. Borrar la
+     `_nota`.
+   - `estilo_ejecutores`: `caveman` por omisión (respuestas cortas de los ejecutores, menos tokens). Si la skill
+     «caveman» no está instalada en la CLI de un ejecutor, pedir permiso al usuario para instalarla; mientras tanto, la
+     instrucción resumida funciona igual. Para AGY, el ZIP la trae como plugin:
+     `agy plugin install <proyecto>\flujo\plugins\caveman` (comprobar con `agy plugin list`).
+   - `horario`: `cierre_desde` (02:45), `todo_detenido` (03:00), `red_seguridad_hasta` (06:00).
+   - Repetir `flujo.cmd tablero revisar` hasta que diga «Todo listo».
+4. **Comprobar el harness:** `& '<proyecto>\flujo\flujo.cmd' pruebas`. Deben salir todas en verde; no usan IA.
+5. **Abrir el tablero** en una pestaña que el usuario pueda ver: `& '<proyecto>\flujo\flujo.cmd'`.
+6. **Registrar a los ejecutores:** `flujo.cmd tablero ejecutor Gemini --terminal "ejecutor --cli gemini"
+   --modelo gemini-4-neon-medium --esfuerzo medium --fase libre`.
+
+Todo lo del proyecto (configuración, tablero, estado, logs y uso) queda dentro de esa carpeta `flujo\`. Para quitarlo,
+basta con borrarla.
+
+**Nueva versión del harness:** se arma desde una copia que funcione con `flujo.cmd empaquetar --salida <carpeta>`.
+Corre las pruebas antes y no arma el ZIP si alguna falla. Para actualizar un proyecto, se extrae encima: el ZIP no
+trae `config.json` ni datos, así que no los pisa.
+
+## Comandos del orquestador
+
+Desde PowerShell: `& '<proyecto>\flujo\flujo.cmd' <comando>`. Desde Bash:
+`FLUJO_DATOS=<proyecto>/flujo python <proyecto>/flujo/flujo.py <comando>`.
+
+| Para | Comando |
+|---|---|
+| Lanzar un bloque | `ejecutor --cli gemini --bloque T1 --prompt <repo>\Prompts\prompts-<fecha>-T1.md` (en una pestaña visible) |
+| Continuar la misma conversación | lo mismo con `--conv <id>` (el id está en `estado\gemini-T1.json`) |
+| Esperar a que termine | `tablero esperar estado:gemini-T1 --max-min 120` (en segundo plano) |
+| Verificar | `verificar T1` (compilar y pruebas automáticas), con `--interfaz <pruebas>` si el proyecto las tiene |
+| Tabla de la auditoría | `tablero fila gemini-T1` |
+| Borrar la conversación de un bloque aceptado | `ejecutor --cli gemini --limpiar T1` |
+| Anotar en el tablero | `tablero evento "..."`, `tablero ejecutor <nombre> --fase ... --detalle ...`, `tablero para-ti <id> --que ... --por-que ...` |
+| Parar algo en curso | `tablero detener gemini-T1` |
+| Horario | `tablero pausa`, `tablero reanudar`, `tablero extension`, `tablero fin-extension` |
+| Diagnóstico y consumo | `tablero revisar`, `tablero uso` |
+| Estado en vivo de una sesión de Claude Code | `flujo.cmd hook --instalar <Nombre> --carpeta <carpeta de la sesión>`: deja los hooks y la compactación al 45 % de 300 k en su `.claude/settings.local.json`, lo saca de git y la registra para `tablero revisar`. Cuenta sus tokens en `uso-<nombre>.csv` |
+
+## Reglas que el orquestador no puede saltarse
+
+- **Permisos:** nunca `--dangerously-skip-permissions` ni `bypassPermissions`; nunca aprobar permisos en nombre del
+  usuario. Lo que un ejecutor no pueda hacer sin permiso va a «Para ti».
+- **«Para ti»:** instalaciones, descargas, repos nuevos, inicios de sesión, permisos, decisiones de producto o de
+  aspecto, subir a GitHub (solo cuando el usuario lo pide), y el mismo fallo dos veces seguidas.
+- **Horario:** desde `cierre_desde` no se lanza nada; a `todo_detenido` todo está detenido (el harness lo hace solo).
+  Se reanuda solo cuando el usuario escribe que se retoma (`tablero reanudar`). Un proyecto a la vez.
+- **Horas:** siempre del reloj, nunca estimadas (los comandos del tablero ya lo hacen).
+- **Registros en el repo del proyecto:** cada prompt en `Prompts/prompts-<fecha>-<bloque>.md` (ejecutor, modelo,
+  esfuerzo y el texto en un bloque ```text) y cada auditoría en `Auditorias/auditoria-<fecha>-<bloque>.md` (con la
+  tabla de `tablero fila`). Un archivo nuevo por bloque. El harness no va en el repo.
+- **Pruebas:** ningún bloque se acepta sin pruebas automáticas que pasen, corridas por el orquestador con `verificar`
+  (si el proyecto no tiene, el primer bloque las crea). Lenguaje y herramientas los elige el orquestador según el
+  proyecto. Las pruebas que se pisan entre sí van una a la vez, con el candado; las que escriben con el teclado, solo
+  con la PC sin tocar (`verificar --sin-tocar`).
+- **Después de cambiar el harness:** `flujo.cmd pruebas`; si se cambió un adaptador, además una corrida real corta con
+  `--repo` en una carpeta temporal.
+
+## Si el orquestador no puede mandar mensajes a otra sesión
+
+En Cafetería ITCH, Claude Terminal recibe los prompts por mensajes entre sesiones de Claude Code. Un orquestador sin esa
+función puede lanzar los bloques de Claude con `ejecutor --cli claude` (necesita que el usuario defina antes sus
+`permitidos`), o pedir al usuario que pegue el prompt en la terminal de Claude.
+
+En Sonic XG+ Classic (desde 2026-12-05) el Ejecutor A va siempre por `ejecutor --cli claude`: una conversación nueva
+por bloque, modelo `sonnet[1m]` (ventana de 1M), y en `config.json` las claves `ventana`/`porcentaje` (compacta solo al
+95 % de 1M) y `sin_hooks` (no hereda los hooks de la sesión interactiva). Al aceptar el bloque se borra su conversación
+con `ejecutor --cli claude --limpiar <B>`.
+
+## Otra forma: un solo código para varios proyectos
+
+En vez de extraer una copia por proyecto, el código puede vivir en una carpeta (por ejemplo `C:\flujo\`) y cada proyecto
+tener solo su carpeta de datos: `flujo.cmd tablero nuevo-proyecto <carpeta de datos> --nombre "..." --repo <repo>` la
+crea con su propio `flujo.cmd`. Así un arreglo al código sirve para todos, pero hay que llevar esa carpeta a cada PC.
+
+## Primera sesión, en orden
+
+1. `tablero revisar` en «Todo listo» y `pruebas` en verde.
+2. Leer `flujo-autonomo.md` y las reglas del proyecto (`AGENTS.md` o equivalente).
+3. Anotar en el tablero la ronda y los ejecutores.
+4. Redactar el primer bloque, archivar su prompt, lanzarlo y esperar.

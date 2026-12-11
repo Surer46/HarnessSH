@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+dist/
+# Datos de cada proyecto (no son código del harness)
+config.json
+tasks.js
+estado/
+logs/
+uso-*.csv
+*.db
+*.db-wal
+*.db-shm

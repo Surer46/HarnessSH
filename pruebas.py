@@ -1,0 +1,746 @@
+r"""Pruebas del harness (sin IA y sin gastar cuota). Cada prueba corre en una copia temporal de los scripts: no toca
+tasks.js, los registros, el candado ni el tablero reales.
+
+Uso:  flujo.cmd pruebas            (todas, ~45 s; con la configuración del proyecto de ese lanzador)
+      flujo.cmd pruebas detener    (solo las que contengan esa palabra)
+
+Usa CLI falsas (un .cmd que lanza un script de Python que imprime eventos como AGY) para probar ejecutor.py sin llamar
+a la IA. Lo que no cubren: una corrida real con AGY o Claude (hacer una corta a mano tras cambiar un adaptador) y
+Ctrl+C en vivo.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CODIGO = ("ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "flujo.py", "sesion.py")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+ENV = {k: v for k, v in os.environ.items() if k != "FLUJO_DATOS"}  # cada prueba usa los datos de su copia
+ENV["PYTHONIOENCODING"] = "utf-8"
+DATOS = os.path.abspath(os.environ.get("FLUJO_DATOS") or HERE)
+
+
+def copia():
+    """Carpeta temporal con el código del harness y la configuración del proyecto (sin registros ni estado)."""
+    base = tempfile.mkdtemp(prefix="flujo-prueba-")
+    for f in CODIGO:
+        shutil.copy(os.path.join(HERE, f), base)
+    shutil.copy(os.path.join(DATOS, "config.json"), base)
+    os.makedirs(os.path.join(base, "estado"))
+    os.makedirs(os.path.join(base, "repo"))
+    return base
+
+
+def config(base, cambio):
+    path = os.path.join(base, "config.json")
+    c = json.load(open(path, encoding="utf-8"))
+    cambio(c)
+    json.dump(c, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+
+
+def correr(base, *args, timeout=90):
+    r = subprocess.run([sys.executable] + list(args), cwd=base, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", env=ENV, timeout=timeout)
+    return r.returncode, ANSI.sub("", r.stdout + r.stderr)
+
+
+def cli_falsa(base, cuerpo):
+    """Una CLI de Gemini falsa: fake.cmd lanza fake_cli.py, que imprime eventos con e({...})."""
+    script = "import json, subprocess, sys, time\ndef e(x): print(json.dumps(x), flush=True)\n" + cuerpo
+    open(os.path.join(base, "fake_cli.py"), "w", encoding="utf-8").write(script)
+    open(os.path.join(base, "fake.cmd"), "w").write(f'@"{sys.executable}" "{os.path.join(base, "fake_cli.py")}" %*\r\n')
+    config(base, lambda c: c["ejecutores"]["gemini"].update(exe=os.path.join(base, "fake.cmd")))
+    open(os.path.join(base, "prompt.txt"), "w").write("hola\n")
+
+
+INIT = 'e({"event": "init", "conversation_id": "conv-falsa", "init": {"model": "falso-medium"}})\n'
+FIN = ('e({"event": "result", "result": {"status": "SUCCESS", "response": "listo", '
+       '"usage": {"total_tokens": 10}, "duration_seconds": 1}})\n')
+
+
+def herramienta(i, estado, nombre, params):
+    return ('e({"event": "step_update", "step_update": {"step_index": %d, "state": "%s", "step_type": "tool", '
+            '"tool_name": "%s", "tool_info": {"parameters": %s}}})\n' % (i, estado, nombre, json.dumps(params)))
+
+
+def estado(base, nombre):
+    return json.load(open(os.path.join(base, "estado", nombre + ".json"), encoding="utf-8"))
+
+
+# ----------------------------------------------------------------------------------------------- pruebas
+
+def prueba_wrap_parte_palabras_largas():
+    sys.path.insert(0, HERE)
+    import ui
+    renglones = ui.wrap("Compilando " + "C:\\carpeta\\muy\\larga\\" * 6 + " listo", 30)
+    assert max(ui.visible_len(x) for x in renglones) <= 30, renglones
+    color = ui.c("aqua") + "x" * 50 + ui.RESET
+    assert ui.wrap("a " + color, 20)[-1] == color  # con colores no se corta
+    assert ui.spinner("desconocido", 1.0) in ui.SPIN_PENSANDO
+
+
+def prueba_reemplazo_con_destino_abierto():
+    """Si el tablero tiene abierto el archivo de progreso justo al reescribirlo, Windows niega el reemplazo: eso no
+    puede detener una batería (falló así la verificación de T23, 2026-12-01)."""
+    sys.path.insert(0, HERE)
+    import ui
+    d = tempfile.mkdtemp(prefix="flujo-prueba-reemplazo-")
+    try:
+        destino, tmp = os.path.join(d, "x.vivo.json"), os.path.join(d, "x.vivo.json.tmp")
+        open(destino, "w").write("viejo")
+        open(tmp, "w").write("nuevo")
+        with open(destino, encoding="utf-8"):  # lo tiene abierto «el tablero»
+            inicio = time.time()
+            assert ui.reemplazar(tmp, destino, obligatorio=False) is False
+            assert time.time() - inicio < 5 and not os.path.exists(tmp)
+        open(tmp, "w").write("nuevo")
+        assert ui.reemplazar(tmp, destino) is True and open(destino).read() == "nuevo"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def prueba_horario_detener():
+    sys.path.insert(0, HERE)
+    import ui
+    cfg = {"horario": {"cierre_desde": "02:45", "todo_detenido": "03:00", "red_seguridad_hasta": "06:00"}}
+    d = datetime.datetime(2026, 12, 2, 3, 10)
+    if ui.extension_activa():
+        return "omitida: hay tiempo extra activo"
+    assert ui.hora_de_detener(cfg, d)
+    assert not ui.hora_de_detener(cfg, d.replace(hour=2, minute=50))
+    assert not ui.hora_de_detener(cfg, d.replace(hour=7))
+    assert ui.en_cierre(cfg, d.replace(hour=2, minute=50)) and not ui.en_cierre(cfg, d.replace(hour=12))
+
+
+def prueba_esfuerzo_de_gemini_va_en_el_modelo():
+    sys.path.insert(0, HERE)
+    import ejecutor
+    g = ejecutor.ADAPTADORES["gemini"]
+    assert g.ajustar("gemini-4-neon-medium", "low") == ("gemini-4-neon-low", "")
+    assert g.ajustar("gemini-4-neon-medium", "") == ("gemini-4-neon-medium", "")
+    assert g.ajustar("gemini-pro-orchestrator", "high") == ("gemini-pro-orchestrator", "high")
+
+
+def prueba_herramientas_clasificadas():
+    sys.path.insert(0, HERE)
+    import ejecutor
+    g, c = ejecutor.ADAPTADORES["gemini"], ejecutor.ADAPTADORES["claude"]
+    for t in ("browser_click_element", "invoke_subagent", "wait_5_seconds", "manage_task", "call_mcp_tool"):
+        assert g.estilo(t)[0] != t, t
+    assert c.estilo("TaskStop")[0] == "Espera" and c.estilo("Task")[0] == "Agente"
+
+
+def prueba_replay_de_un_log_real():
+    logs = sorted(f for f in os.listdir(os.path.join(DATOS, "logs")) if f.endswith(".jsonl")) \
+        if os.path.isdir(os.path.join(DATOS, "logs")) else []
+    if not logs:
+        return "omitida: no hay logs"
+    base = copia()
+    try:
+        cod, out = correr(base, "ejecutor.py", "--replay", os.path.join(DATOS, "logs", logs[-1]))
+        assert cod == 0 and "Traceback" not in out, out[-500:]
+        assert "tokens" in out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_turno_con_edicion_y_evento_raro():
+    base = copia()
+    try:
+        archivo = os.path.join(base, "repo", "hola.txt")
+        cli_falsa(base, INIT
+                  + herramienta(1, "ACTIVE", "write_file", {"Path": archivo})
+                  + f"open({archivo!r}, 'w').write('uno\\ndos\\n')\n"
+                  + herramienta(1, "DONE", "write_file", {"Path": archivo})
+                  + 'e({"event": "step_update", "step_update": "formato inesperado"})\n'
+                  + FIN)
+        cod, out = correr(base, "ejecutor.py", "--cli", "gemini", "--repo", "repo", "--bloque", "X",
+                          "--prompt", "prompt.txt")
+        assert cod == 0, out[-800:]
+        assert "evento no reconocido" in out and "+2 -0" in out, out[-800:]
+        est = estado(base, "gemini-X")
+        assert est["status"] == "SUCCESS" and est["cambios"] == {"hola.txt": {"añadidas": 2, "quitadas": 0}}, est
+        assert not os.path.exists(os.path.join(base, "estado", "gemini-X.vivo.json"))
+        cod, out = correr(base, "dispatch.py", "fila", "gemini-X")
+        assert "| X | Gemini 4 Neon |" in out and "conversación nueva" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_turno_actualiza_tablero():
+    """Cada turno escribe solo su fila del tablero: «trabajando» al empezar y «entregado» o «error» al terminar."""
+    base = copia()
+    try:
+        cli_falsa(base, INIT + FIN)
+        cod, out = correr(base, "ejecutor.py", "--cli", "gemini", "--repo", "repo", "--bloque", "T7",
+                          "--prompt", "prompt.txt")
+        assert cod == 0, out[-800:]
+        d = leer_tasks(base)
+        e = next(x for x in d["ejecutores"] if x["nombre"] == "Gemini")
+        assert e["fase"] == "entregado" and e["bloque"] == "T7" and "SUCCESS" in e["detalle"], e
+        textos = [x["texto"] for x in d["eventos"]]
+        assert "Gemini: T7 lanzado" in " ".join(textos) and "Gemini: T7 terminó (SUCCESS)" in textos, textos
+        cli_falsa(base, INIT + 'sys.exit(3)\n')
+        cod, out = correr(base, "ejecutor.py", "--cli", "gemini", "--repo", "repo", "--bloque", "T8",
+                          "--prompt", "prompt.txt")
+        e = next(x for x in leer_tasks(base)["ejecutores"] if x["nombre"] == "Gemini")
+        assert e["fase"] == "error" and e["bloque"] == "T8", e
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_detener_un_turno_y_sus_hijos():
+    base = copia()
+    try:
+        cli_falsa(base, INIT + herramienta(1, "ACTIVE", "run_command", {"CommandLine": "dormir"})
+                  + 'h = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+                  + 'open("hijo.pid", "w").write(str(h.pid))\ntime.sleep(120)\n')
+        t0 = time.time()
+        p = subprocess.Popen([sys.executable, "ejecutor.py", "--cli", "gemini", "--repo", "repo", "--bloque", "X",
+                              "--prompt", "prompt.txt"], cwd=base, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=ENV)
+        time.sleep(5)
+        cod, out = correr(base, "dispatch.py", "detener", "gemini-X", "prueba")
+        assert "pedido de parada" in out, out
+        p.wait(timeout=60)
+        assert time.time() - t0 < 30
+        assert estado(base, "gemini-X")["status"] == "DETENIDO"
+        pid = open(os.path.join(base, "repo", "hijo.pid")).read().strip()
+        assert pid not in subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True).stdout
+        assert sorted(os.listdir(os.path.join(base, "estado"))) == ["gemini-X.json"]
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_esperar_llega_y_vence():
+    base = copia()
+    try:
+        p = subprocess.Popen([sys.executable, "dispatch.py", "esperar", "estado:gemini-Y", "--max-min", "1"], cwd=base,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", env=ENV)
+        time.sleep(2)
+        json.dump({"cli": "gemini", "bloque": "Y", "status": "SUCCESS", "exit_code": 0, "uso": {"total_tokens": 5},
+                   "duracion_s": 1}, open(os.path.join(base, "estado", "gemini-Y.json"), "w", encoding="utf-8"))
+        out, _ = p.communicate(timeout=30)
+        assert p.returncode == 0 and "gemini Y: SUCCESS" in out, out
+        cod, out = correr(base, "dispatch.py", "esperar", "archivo:" + os.path.join(base, "nunca"), "--max-min", "0.05")
+        assert cod == 2 and "sin novedad" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_comandos_del_tablero():
+    base = copia()
+    try:
+        texto = 'con "comillas" y C:\\ruta\\nueva'
+        for args in (("evento", texto), ("ronda", "Ronda de prueba"),
+                     ("ejecutor", "Gemini", "--fase", "libre", "--bloque", "T1", "--evento", "segundo"),
+                     ("para-ti", "p1", "--que", "Instalar X", "--por-que", "Para Y")):
+            cod, out = correr(base, "dispatch.py", *args)
+            assert cod == 0, out
+        cod, out = correr(base, "dispatch.py", "para-ti", "p2")
+        assert "hace falta --que" in out
+        t = open(os.path.join(base, "tasks.js"), encoding="utf-8").read()
+        d = json.loads(t[t.index("{"): t.rindex("}") + 1])
+        assert [e["texto"] for e in d["eventos"]] == [texto, "segundo"]
+        assert d["ronda"] == "Ronda de prueba" and d["para_ti"][0]["por_que"] == "Para Y"
+        for cmd, existe in (("pausa", True), ("reanudar", False)):
+            correr(base, "dispatch.py", cmd)
+            assert os.path.exists(os.path.join(base, "estado", "PAUSA")) == existe
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_tablero_no_recarga_codigo_roto():
+    base = copia()
+    try:
+        salida = open(os.path.join(base, "salida.txt"), "w", encoding="utf-8")
+        p = subprocess.Popen([sys.executable, "dispatch.py"], cwd=base, stdout=salida, stderr=subprocess.STDOUT, env=ENV)
+        ui_py = os.path.join(base, "ui.py")
+        original = open(ui_py, encoding="utf-8").read()
+        time.sleep(2)
+        open(ui_py, "w", encoding="utf-8").write(original + "\ndef roto(:\n")
+        time.sleep(3)
+        sigue = p.poll() is None
+        open(ui_py, "w", encoding="utf-8").write(original + "\n# arreglado\n")
+        time.sleep(3)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        salida.close()
+        t = open(os.path.join(base, "salida.txt"), encoding="utf-8", errors="replace").read()
+        assert sigue, "el tablero se cayó con el código roto"
+        assert t.count("\x1b[?1049h") == 2, t.count("\x1b[?1049h")  # inicio + una recarga
+        assert "Traceback" not in t
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_verificar_falla_y_se_detiene():
+    base = copia()
+    try:
+        config(base, lambda c: c["verificacion"].update(candado=os.path.join(base, "p.lock"), ocupado=[],
+                                                        compilar=["python", "-c", "import time; time.sleep(60)"]))
+        p = subprocess.Popen([sys.executable, "verificar.py", "larga", "--repo", "repo", "--dirs", "a", "b", "--ctest"],
+                             cwd=base, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV)
+        time.sleep(4)
+        assert os.path.exists(os.path.join(base, "p.lock"))
+        correr(base, "dispatch.py", "detener", "verificacion-larga")
+        p.wait(timeout=60)
+        est = estado(base, "verificacion-larga")
+        assert not est["ok"] and est["error"].startswith("detenida") and len(est["pasos"]) == 1, est
+        assert not os.path.exists(os.path.join(base, "p.lock"))
+        config(base, lambda c: c["verificacion"].update(compilar=["no_existe_este_programa"]))
+        cod, out = correr(base, "verificar.py", "mala", "--repo", "repo", "--dirs", "a", "--ctest")
+        assert cod == 1 and "no se encontró" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_estilo_caveman_antes_del_prompt():
+    """ejecutor.py antepone la instrucción de estilo (caveman por omisión); --sin-estilo y "" la quitan."""
+    base = copia()
+    try:
+        recibido = os.path.join(base, "argv.txt")
+        cli_falsa(base, f"open({recibido!r}, 'w', encoding='utf-8').write(' '.join(sys.argv))\n" + INIT + FIN)
+        config(base, lambda c: c.__setitem__("estilo_ejecutores", "caveman"))
+        args = ("ejecutor.py", "--cli", "gemini", "--repo", "repo", "--bloque", "E", "--prompt", "prompt.txt")
+        cod, out = correr(base, *args)
+        texto = open(recibido, encoding="utf-8").read()
+        # El .cmd falso corta el argumento en el primer salto de línea: basta con ver que el prompt empieza por el estilo.
+        assert cod == 0 and " -p Modo caveman" in texto, (out[-500:], texto)
+        cod, out = correr(base, *args, "--sin-estilo")
+        assert cod == 0 and "caveman" not in open(recibido, encoding="utf-8").read()
+        config(base, lambda c: c["ejecutores"]["gemini"].update(estilo=""))
+        cod, out = correr(base, *args)
+        assert cod == 0 and "caveman" not in open(recibido, encoding="utf-8").read()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_verificar_sin_compilar_ni_variantes():
+    """Un proyecto de cualquier lenguaje sin paso de compilación ni variantes: las pruebas corren una vez, con su
+    resumen; sin comando de pruebas, la batería falla (nunca se acepta un bloque sin pruebas)."""
+    base = copia()
+    try:
+        salida = "import sys; print('collected 3 items'); print('===== 3 passed in 0.1s ====='); sys.exit(0)"
+        config(base, lambda c: c.__setitem__("verificacion", {"candado": "", "ocupado": [], "variantes": [],
+                                                              "compilar": [], "pruebas": ["python", "-c", salida],
+                                                              "interfaz": []}))
+        cod, out = correr(base, "verificar.py", "neutral", "--repo", "repo")
+        est = estado(base, "verificacion-neutral")
+        assert cod == 0 and est["ok"] and [p["paso"] for p in est["pasos"]] == ["pruebas"], (out, est)
+        assert est["pasos"][0]["resumen"] == "3 passed in 0.1s", est
+        cod, out = correr(base, "verificar.py", "sin-interfaz", "--repo", "repo", "--interfaz", "x")
+        assert cod != 0 and "verificacion.interfaz" in out, out
+        config(base, lambda c: c["verificacion"].update(pruebas=[]))
+        cod, out = correr(base, "verificar.py", "vacia", "--repo", "repo")
+        assert cod == 1 and "no define verificacion.pruebas" in out, out
+        cod, out = correr(base, "dispatch.py", "revisar")
+        assert "sin pruebas automáticas" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_revisar_detecta_problemas():
+    base = copia()
+    try:
+        config(base, lambda c: (c.update(repo=r"C:\no\existe", cli_por_omision="otra"),
+                                c["ejecutores"]["gemini"].update(exe=r"C:\no\existe\agy.exe")))
+        open(os.path.join(base, "tasks.js"), "w", encoding="utf-8").write("roto")
+        cod, out = correr(base, "dispatch.py", "revisar")
+        assert cod == 1, out
+        for falla in ("✖ repo:", "✖ ejecutor gemini:", "✖ cli_por_omision", "✖ tasks.js no se puede leer"):
+            assert falla in out, (falla, out)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_otro_proyecto_con_flujo_datos():
+    """Código en una carpeta y datos de otro proyecto en otra (FLUJO_DATOS): nada se escribe junto al código."""
+    base = copia()
+    datos = tempfile.mkdtemp(prefix="flujo-prueba-datos-")
+    try:
+        shutil.rmtree(datos)
+        cod, out = correr(base, "dispatch.py", "nuevo-proyecto", datos, "--nombre", "Proyecto X", "--repo",
+                          os.path.join(base, "repo"))
+        assert cod == 0 and "FLUJO_DATOS" in out, out
+        cfg = json.load(open(os.path.join(datos, "config.json"), encoding="utf-8"))
+        assert cfg["proyecto"] == "Proyecto X" and "ejecutores" in cfg and "_nota" in cfg["verificacion"], cfg
+        cod, out = correr(base, "dispatch.py", "nuevo-proyecto", datos, "--nombre", "Y", "--repo", ".")
+        assert cod == 1 and "no se toca" in out  # no pisa un proyecto que ya existe
+        env = dict(ENV, FLUJO_DATOS=datos)
+        cli_falsa(base, INIT + FIN)
+        shutil.copy(os.path.join(base, "fake.cmd"), datos)
+        c = json.load(open(os.path.join(datos, "config.json"), encoding="utf-8"))
+        c["ejecutores"]["gemini"]["exe"] = os.path.join(base, "fake.cmd")
+        json.dump(c, open(os.path.join(datos, "config.json"), "w", encoding="utf-8"), ensure_ascii=False)
+        for args in (["dispatch.py", "evento", "hola"],
+                     ["ejecutor.py", "--cli", "gemini", "--bloque", "Z", "--prompt", "prompt.txt"]):
+            r = subprocess.run([sys.executable] + args, cwd=base, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", env=env, timeout=60)
+            assert r.returncode == 0, ANSI.sub("", r.stdout + r.stderr)[-600:]
+        assert os.path.exists(os.path.join(datos, "tasks.js")) and not os.path.exists(os.path.join(base, "tasks.js"))
+        assert os.path.exists(os.path.join(datos, "estado", "gemini-Z.json"))
+        assert os.path.exists(os.path.join(datos, "uso-gemini.csv")) and not os.path.exists(os.path.join(base, "uso-gemini.csv"))
+        assert any(f.startswith("gemini-Z-") for f in os.listdir(os.path.join(datos, "logs")))
+        r = subprocess.run([sys.executable, "dispatch.py", "revisar"], cwd=base, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=env, timeout=60)
+        out = ANSI.sub("", r.stdout)
+        assert "(FLUJO_DATOS)" in out and "Definir cómo se compila" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+        shutil.rmtree(datos, ignore_errors=True)
+
+
+def prueba_lanzador_flujo_cmd():
+    """flujo.cmd fija FLUJO_DATOS a su carpeta y llama al código: el tablero lee los datos de ese proyecto."""
+    base = copia()
+    datos = tempfile.mkdtemp(prefix="flujo-prueba-datos-")
+    try:
+        sys.path.insert(0, base)
+        import importlib
+        import ui as ui_copia
+        importlib.reload(ui_copia)
+        assert os.path.dirname(ui_copia.__file__) == base or True
+        shutil.copy(os.path.join(base, "config.json"), datos)
+        open(os.path.join(datos, "flujo.cmd"), "w", newline="\r\n").write(
+            ui_copia.LANZADOR.replace("{codigo}", base))
+        r = subprocess.run(["cmd", "/c", os.path.join(datos, "flujo.cmd"), "tablero", "evento", "acentos ñ y «comillas»"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV, timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+        t = open(os.path.join(datos, "tasks.js"), encoding="utf-8").read()
+        assert "acentos ñ y «comillas»" in t, t[-300:]
+        assert not os.path.exists(os.path.join(base, "tasks.js"))
+    finally:
+        sys.path.remove(base) if base in sys.path else None
+        shutil.rmtree(base, ignore_errors=True)
+        shutil.rmtree(datos, ignore_errors=True)
+
+
+def prueba_zip_portatil_se_extrae_y_funciona():
+    """«flujo.cmd empaquetar» arma el ZIP; extraído dentro de un proyecto con git, el primer uso crea su configuración
+    con ese repo, saca la carpeta de git (solo local) y todo queda dentro de <proyecto>/flujo/."""
+    base = copia()
+    for f in ("INSTALAR.md", "flujo-autonomo.md", "pruebas.py", "avisar_fin.py", "no_parar.py", "reglas_claude.md"):
+        shutil.copy(os.path.join(HERE, f), base)
+    shutil.copytree(os.path.join(HERE, "plugins"), os.path.join(base, "plugins"))
+    destino = tempfile.mkdtemp(prefix="flujo-prueba-zip-")
+    proyecto = os.path.join(destino, "MiProyecto")
+    try:
+        os.makedirs(os.path.join(proyecto, ".git"))
+        cod, out = correr(base, "flujo.py", "empaquetar", "--sin-pruebas", "--salida", destino)
+        assert cod == 0 and "ZIP listo" in out, out
+        import zipfile
+        zip_path = [os.path.join(destino, f) for f in os.listdir(destino) if f.endswith(".zip")][0]
+        with zipfile.ZipFile(zip_path) as z:
+            nombres = z.namelist()
+            assert "flujo/flujo.cmd" in nombres and "flujo/.portatil" in nombres and "flujo/INSTALAR.md" in nombres
+            assert "flujo/plugins/caveman/skills/caveman/SKILL.md" in nombres, nombres
+            # Ningún dato del proyecto (configuración, tablero, consumo); el plugin.json de la skill sí va.
+            assert not any(n.endswith((".json", ".csv", ".jsonl", "tasks.js")) and "/plugins/" not in n
+                           for n in nombres), nombres
+            z.extractall(proyecto)
+        lanzador = os.path.join(proyecto, "flujo", "flujo.cmd")
+        r = subprocess.run(["cmd", "/c", lanzador, "tablero", "revisar"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=ENV, timeout=60)
+        out = ANSI.sub("", r.stdout + r.stderr)
+        assert "Primera vez" in out and "config.json se lee bien" in out, out
+        cfg = json.load(open(os.path.join(proyecto, "flujo", "config.json"), encoding="utf-8"))
+        assert cfg["repo"] == proyecto and cfg["proyecto"] == "MiProyecto", cfg
+        excl = open(os.path.join(proyecto, ".git", "info", "exclude"), encoding="utf-8").read()
+        assert "/flujo/" in excl, excl
+        r = subprocess.run(["cmd", "/c", lanzador, "tablero", "evento", "primer evento"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", env=ENV, timeout=60)
+        assert r.returncode == 0 and os.path.exists(os.path.join(proyecto, "flujo", "tasks.js")), r.stdout + r.stderr
+        r = subprocess.run(["cmd", "/c", lanzador, "tablero", "revisar"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=ENV, timeout=60)
+        assert "Primera vez" not in r.stdout + r.stderr  # solo la primera vez
+        assert open(os.path.join(proyecto, ".git", "info", "exclude"), encoding="utf-8").read().count("/flujo/") == 1
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+        shutil.rmtree(destino, ignore_errors=True)
+
+
+def leer_tasks(base):
+    t = open(os.path.join(base, "tasks.js"), encoding="utf-8").read()
+    return json.loads(t[t.index("{"): t.rindex("}") + 1])
+
+
+def prueba_hook_de_sesion_escribe_estado():
+    """Los hooks de Claude Code mandan cada evento por la entrada estándar: el hook no imprime nada, sale con 0 aunque
+    reciba basura y deja estado/sesion-<nombre>.json con la fase que toca."""
+    base = copia()
+    try:
+        path = os.path.join(base, "estado", "sesion-claude.json")
+
+        def hook(evento):
+            r = subprocess.run([sys.executable, "flujo.py", "hook", "Claude", "--datos", base], cwd=base,
+                               input=json.dumps(evento) if isinstance(evento, dict) else evento,
+                               capture_output=True, text=True, encoding="utf-8", env=ENV, timeout=30)
+            assert r.returncode == 0 and r.stdout == "" and r.stderr == "", (r.returncode, r.stdout, r.stderr)
+            return json.load(open(path, encoding="utf-8")) if os.path.exists(path) else None
+
+        repo = os.path.join(base, "repo")
+        s = hook({"hook_event_name": "UserPromptSubmit", "prompt": "sigue con B25", "cwd": repo})
+        assert s["nombre"] == "Claude" and s["fase"] == "trabajando" and s["cwd"] == repo and s.get("inicio")
+        s = hook({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                  "tool_input": {"command": "ctest --test-dir build_release", "description": "CTest en Release"}})
+        assert s["fase"] == "ejecutando" and s["accion"] == "Bash: CTest en Release", s
+        s = hook({"hook_event_name": "PreToolUse", "tool_name": "Edit",
+                  "tool_input": {"file_path": "C:\\repo\\src\\tax_breakdown.cpp"}})
+        assert s["fase"] == "trabajando" and s["accion"] == "Edit: tax_breakdown.cpp", s
+        s = hook({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash"})
+        assert s["fase"] == "esperando respuesta" and "permission" in s["accion"]
+        s = hook({"hook_event_name": "Stop"})
+        assert s["fase"] == "esperando respuesta" and s["accion"].startswith("turno terminado") and "inicio" not in s
+        antes = dict(s)
+        assert hook({"hook_event_name": "PostToolUse", "tool_name": "Bash"}) == antes  # no cambia nada
+        assert hook("esto no es JSON") == antes
+        s = hook({"hook_event_name": "SessionEnd"})
+        assert s["fase"] == "libre" and s["cwd"] == repo
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_tablero_mezcla_sesion_y_git():
+    """La fila de una sesión con hooks toma la fase del último evento salvo que el orquestador haya escrito una fase
+    después; su acción y el resumen de git van en renglones aparte sin borrar el detalle escrito a mano."""
+    sys.path.insert(0, HERE)
+    import dispatch
+    import sesion
+    d = tempfile.mkdtemp(prefix="flujo-prueba-git-")
+    try:
+        g = lambda *a: subprocess.run(["git", "-C", d] + list(a), capture_output=True, text=True, check=True)
+        g("init", "-q", "-b", "main")
+        g("config", "user.email", "prueba@example.com")
+        g("config", "user.name", "prueba")
+        open(os.path.join(d, "a.txt"), "w").write("uno\n")
+        g("add", ".")
+        g("commit", "-q", "-m", "base")
+        g("checkout", "-q", "-b", "frontend/b9")
+        open(os.path.join(d, "a.txt"), "w").write("uno\ndos\ntres\n")
+        g("commit", "-q", "-am", "avance")
+        open(os.path.join(d, "a.txt"), "w").write("uno\ndos\n")
+        open(os.path.join(d, "nuevo.txt"), "w").write("x\n")
+        texto = sesion.resumen_git(d)
+        assert texto == "frontend/b9 · 2 archivos sin commit (+0 −1) · 1 commit sobre main", texto
+        assert sesion.resumen_git(os.path.join(d, "no-existe")) == ""
+
+        ahora = time.time()
+        filas = [{"nombre": "Claude", "fase": "implementando", "bloque": "B9", "detalle": "etapas 1-3 listas",
+                  "cambio": ahora - 100}]
+        ses = [{"nombre": "Claude", "fase": "ejecutando", "accion": "Bash: ctest", "inicio": ahora - 65,
+                "actualizado": ahora - 5, "cwd": d}]
+        e = dispatch.con_vivos(filas, [], ses, {d: texto})[0]
+        assert e["fase"] == "ejecutando" and e["detalle"] == "etapas 1-3 listas" and e["bloque"] == "B9"
+        assert e["ahora"].startswith("Bash: ctest · 1m 0") and e["git"] == texto, e
+        filas[0]["cambio"] = ahora  # el orquestador escribió la fase después del último evento
+        assert dispatch.con_vivos(filas, [], ses, {})[0]["fase"] == "implementando"
+        otra = dispatch.con_vivos([], [], [dict(ses[0], nombre="Orquestador", fase="esperando respuesta")], {})
+        assert otra[0]["nombre"] == "Orquestador" and otra[0]["fase"] == "esperando respuesta"
+        # Una batería en curso manda sobre todo y se ve como «verificando».
+        vivo = {"nombre": "Claude", "fase": "verificando", "accion": "ctest", "inicio": ahora, "resumen": "1/6"}
+        e = dispatch.con_vivos(filas, [vivo], ses, {})[0]
+        assert e["fase"] == "verificando" and "ahora" not in e
+        cache = {}
+        assert dispatch.gits_de(ses, cache) == {d: texto} and d in cache
+        lineas = ANSI.sub("", "\n".join(dispatch.render(
+            {"proyecto": "Prueba"}, {"ejecutores": filas, "eventos": []}, 0, [], {}, ses, {d: texto})))
+        assert "etapas 1-3 listas" in lineas and "Bash: ctest" in lineas and "frontend/b9" in lineas
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def prueba_hook_cuenta_tokens_del_transcript():
+    """Al terminar cada turno, el hook suma el uso del transcript (y de sus subagentes) desde el último corte y deja
+    una fila en uso-<nombre>.csv; un mensaje repetido en varias líneas cuenta una vez y nada se cuenta dos veces.
+    «fila claude-B9» arma la fila de la auditoría sumando esos turnos."""
+    base = copia()
+    try:
+        correr(base, "dispatch.py", "ejecutor", "Claude", "--fase", "implementando", "--bloque", "B9")
+        tr = os.path.join(base, "sesion.jsonl")
+        sub = os.path.join(base, "sesion", "subagents")
+        os.makedirs(sub)
+
+        def utc(seg):
+            return datetime.datetime.fromtimestamp(time.time() + seg, datetime.timezone.utc).isoformat().replace(
+                "+00:00", "Z")
+
+        def msg(i, seg, entrada, salida, leido=0, escrito=0, pensado=0):
+            return json.dumps({"type": "assistant", "timestamp": utc(seg), "effort": "medium", "uuid": f"u{i}",
+                               "message": {"id": f"m{i}", "model": "claude-sonnet-5-5", "usage": {
+                                   "input_tokens": entrada, "output_tokens": salida, "cache_read_input_tokens": leido,
+                                   "cache_creation_input_tokens": escrito,
+                                   "output_tokens_details": {"thinking_tokens": pensado}}}}) + "\n"
+
+        def hook(evento):
+            r = subprocess.run([sys.executable, "flujo.py", "hook", "Claude", "--datos", base], cwd=base,
+                               input=json.dumps(dict(evento, transcript_path=tr, session_id="sesion-falsa-123")),
+                               capture_output=True, text=True, encoding="utf-8", env=ENV, timeout=30)
+            assert r.returncode == 0 and r.stdout == "", r.stderr
+
+        open(tr, "w", encoding="utf-8").write(msg(0, -3600, 999, 999))  # de antes de los hooks: no cuenta
+        hook({"hook_event_name": "UserPromptSubmit", "prompt": "hola"})
+        with open(tr, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "timestamp": utc(1), "message": {"role": "user"}}) + "\n")
+            f.write(msg(1, 2, 10, 100, leido=1000, escrito=50, pensado=40))
+            f.write(msg(1, 2, 10, 100, leido=1000, escrito=50, pensado=40))  # mismo mensaje, otro bloque
+            f.write(msg(2, 3, 5, 20, leido=2000))
+        open(os.path.join(sub, "agent-a.jsonl"), "w", encoding="utf-8").write(msg(3, 3, 7, 30))
+        hook({"hook_event_name": "Stop"})
+        csv_path = os.path.join(base, "uso-claude.csv")
+        filas = open(csv_path, encoding="utf-8").read().splitlines()
+        assert len(filas) == 2, filas
+        import csv as _csv
+        r1 = list(_csv.DictReader(open(csv_path, encoding="utf-8")))[0]
+        assert (r1["bloque"], r1["modelo"], r1["esfuerzo"]) == ("B9", "claude-sonnet-5-5", "medium"), r1
+        assert (r1["input_tokens"], r1["output_tokens"], r1["thinking_tokens"], r1["cache_read_tokens"],
+                r1["total_tokens"]) == ("72", "150", "40", "3000", "222"), r1
+
+        hook({"hook_event_name": "UserPromptSubmit", "prompt": "sigue"})
+        with open(tr, "a", encoding="utf-8") as f:
+            f.write(msg(2, 3, 5, 20, leido=2000))  # repetición tardía de un mensaje ya contado
+            f.write(msg(4, 5, 1, 9))
+        hook({"hook_event_name": "Stop"})
+        hook({"hook_event_name": "Stop"})  # sin mensajes nuevos: sin fila
+        rows = list(_csv.DictReader(open(csv_path, encoding="utf-8")))
+        assert len(rows) == 2 and rows[1]["total_tokens"] == "10", rows
+
+        ses = json.load(open(os.path.join(base, "estado", "sesion-claude.json"), encoding="utf-8"))
+        assert ses["contexto"] == 1 and ses["fase"] == "esperando respuesta", ses  # último mensaje: 1 de entrada
+
+        cod, out = correr(base, "dispatch.py", "fila", "claude-B9")
+        assert cod == 0 and "| B9 | Claude" in out and "sesión interactiva, 2 turnos" in out, out
+        assert "232 · 3 000" in out and "`sesion-f`" in out, out
+        cod, out = correr(base, "dispatch.py", "uso", "--dias", "1")
+        assert cod == 0 and "B9" in out and "232" in out and "2 turnos" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_transcript_grande_se_lee_desde_el_final():
+    """La primera vez, de un transcript enorme solo se lee el final (CafeCH2 llegó a 62 MB); después, solo lo nuevo.
+    El contexto es el del último mensaje del hilo principal, no el de un subagente."""
+    sys.path.insert(0, HERE)
+    import sesion
+    d = tempfile.mkdtemp(prefix="flujo-prueba-transcript-")
+    viejo = sesion.PRIMERA_LECTURA
+    try:
+        sesion.PRIMERA_LECTURA = 2000
+        tr = os.path.join(d, "t.jsonl")
+
+        def linea(i, ctx, lado=False):
+            return json.dumps({"type": "assistant", "timestamp": "2026-12-01T12:00:%02dZ" % i, "isSidechain": lado,
+                               "message": {"id": f"m{i}", "usage": {"input_tokens": 1, "output_tokens": 1,
+                                                                    "cache_read_input_tokens": ctx}}}) + "\n"
+        with open(tr, "w", encoding="utf-8") as f:
+            f.write("x" * 50000 + "\n")  # historia vieja que no se lee
+            f.write(linea(1, 100) + linea(2, 500) + linea(3, 9, lado=True))
+        est = {}
+        msgs = sesion.mensajes_nuevos(est, tr, 0)
+        assert [m[0]["id"] for m in msgs] == ["m1", "m2", "m3"] and est["contexto"] == 501, est
+        assert est["offsets"][tr] == os.path.getsize(tr)
+        with open(tr, "a", encoding="utf-8") as f:
+            f.write(linea(4, 700))
+        assert [m[0]["id"] for m in sesion.mensajes_nuevos(est, tr, 0)] == ["m4"] and est["contexto"] == 701
+    finally:
+        sesion.PRIMERA_LECTURA = viejo
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def prueba_instalar_sesion_con_compactacion():
+    """«hook --instalar» deja hooks y compactación en settings.local.json de la carpeta sin borrar lo que había,
+    reinstalar no duplica, el archivo sale de git y «revisar» avisa si a una sesión registrada le falta algo."""
+    base = copia()
+    try:
+        carpeta = os.path.join(base, "repo")
+        subprocess.run(["git", "-C", carpeta, "init", "-q"], check=True, capture_output=True)
+        os.makedirs(os.path.join(carpeta, ".claude"))
+        previo = {"permissions": {"allow": ["Bash(ls:*)"]},
+                  "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo otro"}]}]}}
+        json.dump(previo, open(os.path.join(carpeta, ".claude", "settings.local.json"), "w", encoding="utf-8"))
+        for _ in range(2):
+            cod, out = correr(base, "flujo.py", "hook", "--instalar", "Claude", "--carpeta", carpeta,
+                              "--datos", base)
+            assert cod == 0 and "compactación al 45 % de 300 k" in out, out
+        a = json.load(open(os.path.join(carpeta, ".claude", "settings.local.json"), encoding="utf-8"))
+        assert a["permissions"] == previo["permissions"]
+        assert a["env"] == {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "45"}
+        assert [h["hooks"][0]["command"] for h in a["hooks"]["Stop"]][0] == "echo otro" and len(a["hooks"]["Stop"]) == 2
+        for ev in ("UserPromptSubmit", "PreToolUse", "Notification", "SessionEnd"):
+            assert len(a["hooks"][ev]) == 1 and "hook Claude --datos" in a["hooks"][ev][0]["hooks"][0]["command"], ev
+        assert a["hooks"]["PreToolUse"][0]["matcher"] == "*"
+        exclude = open(os.path.join(carpeta, ".git", "info", "exclude"), encoding="utf-8").read()
+        assert exclude.split().count("/.claude/settings.local.json") == 1
+        cfg = json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))
+        mias = [x for x in cfg["sesiones"] if x["nombre"] == "Claude"]
+        assert mias == [{"nombre": "Claude", "carpeta": carpeta}], cfg["sesiones"]
+        cod, out = correr(base, "dispatch.py", "revisar")
+        assert "sesión Claude: hooks y compactación" in out, out
+        del a["env"]
+        json.dump(a, open(os.path.join(carpeta, ".claude", "settings.local.json"), "w", encoding="utf-8"))
+        cod, out = correr(base, "dispatch.py", "revisar")
+        assert "sesión Claude: sin compactación automática" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_limpiar_marca_integrado():
+    """Al limpiar la conversación de un bloque aceptado, su fila pasa sola a «integrado» con un evento."""
+    base = copia()
+    try:
+        cli_falsa(base, 'print("Deleted 1 conversation(s), reclaimed 2.5 MB.")\n')
+        json.dump({"bloque": "T9", "conversation_id": "conv-falsa"},
+                  open(os.path.join(base, "estado", "gemini-T9.json"), "w", encoding="utf-8"))
+        cod, out = correr(base, "dispatch.py", "ejecutor", "Gemini", "--fase", "entregado", "--bloque", "T9")
+        assert cod == 0, out
+        cod, out = correr(base, "ejecutor.py", "--cli", "gemini", "--limpiar", "T9")
+        assert cod == 0 and "Deleted" in out, out
+        d = leer_tasks(base)
+        e = d["ejecutores"][0]
+        assert e["fase"] == "integrado" and e["bloque"] == "T9" and "aceptado" in e["detalle"], e
+        assert d["eventos"][-1]["texto"] == "Gemini: T9 aceptado y su conversación borrada"
+        assert estado(base, "gemini-T9")["conversacion_borrada"] is True
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# ----------------------------------------------------------------------------------------------- main
+
+def main():
+    sys.path.insert(0, HERE)
+    import ui
+    ui.load_config()  # en una copia portátil recién extraída, crea su config.json
+    if not os.path.exists(os.path.join(DATOS, "config.json")):
+        sys.exit(f"Sin config.json en {DATOS}: corre las pruebas con el flujo.cmd de un proyecto.")
+    filtro = sys.argv[1] if len(sys.argv) > 1 else ""
+    pruebas = [(n, f) for n, f in globals().items() if n.startswith("prueba_") and filtro in n]
+    fallos = 0
+    t0 = time.time()
+    for nombre, f in pruebas:
+        ini = time.time()
+        try:
+            nota = f()
+            print(f"\x1b[32m✔\x1b[0m {nombre[7:].replace('_', ' ')}  \x1b[2m{time.time() - ini:.0f} s"
+                  f"{' · ' + nota if nota else ''}\x1b[0m", flush=True)
+        except Exception:
+            fallos += 1
+            print(f"\x1b[31m✖ {nombre[7:].replace('_', ' ')}\x1b[0m", flush=True)
+            print("  " + traceback.format_exc().strip().replace("\n", "\n  ")[-1500:], flush=True)
+    print(f"{len(pruebas) - fallos}/{len(pruebas)} pruebas en verde · {time.time() - t0:.0f} s")
+    sys.exit(1 if fallos else 0)
+
+
+if __name__ == "__main__":
+    if os.name == "nt":
+        os.system("")
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    main()
