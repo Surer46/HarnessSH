@@ -198,6 +198,7 @@ class Seguimiento:
     def __init__(self, vivo, final, inicio, verificacion=False):
         self.vivo, self.final, self.inicio, self.verificacion = vivo, final, inicio, verificacion
         self.returncode = None
+        self.visto = time.time()  # último momento con señal de vida (al retomarlo cuenta como una)
 
     def poll(self):
         if self.returncode is not None:
@@ -214,8 +215,9 @@ class Seguimiento:
             else:
                 self.returncode = 0
             return self.returncode
-        latido = os.path.getmtime(self.vivo) if os.path.exists(self.vivo) else self.inicio
-        if ahora - max(latido, self.inicio) < self.GRACIA:
+        if os.path.exists(self.vivo):
+            self.visto = max(self.visto, os.path.getmtime(self.vivo))
+        if ahora - self.visto < self.GRACIA:  # desde el último latido visto, no desde que empezó el turno
             return None
         self.returncode = -1  # sin latido ni resultado: el proceso murió
         return self.returncode
@@ -914,6 +916,77 @@ class Supervisor:
         self.db.evento(tipo, texto, tarea, ejecutor)
 
 
+# ----------------------------------------------------------------------------------------------- ejecutores y CLIs
+def _leer_config(datos):
+    path = os.path.join(datos, "config.json")
+    with open(path, encoding="utf-8") as f:
+        return path, json.load(f)
+
+
+def _guardar_config(path, cfg):
+    """Se escribe entero y de una vez: la actualización en caliente lo toma (no hay que reiniciar nada)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo=""):
+    """Suma un ejecutor al proyecto (otra instancia de una CLI conocida). Rige en segundos, sin detener a nadie."""
+    import ejecutor
+    path, cfg = _leer_config(datos)
+    if ejecutor.adaptador(cli, cfg) is None:
+        raise ValueError(f"no conozco la CLI «{cli}» (hay: {', '.join(ejecutor.clis_disponibles(cfg))}); "
+                         "una nueva se declara con «flujo.cmd cli-agregar»")
+    sup = cfg.setdefault("supervisor", {})
+    lista = sup.get("ejecutores") or [{"nombre": n, "cli": c} for n, c in nombres_ejecutores(cfg)]
+    if any(x["nombre"].lower() == nombre.lower() for x in lista):
+        raise ValueError(f"ya hay un ejecutor «{nombre}»")
+    nuevo = {"nombre": nombre, "cli": cli}
+    if modelo:
+        nuevo["modelo"] = modelo
+    if esfuerzo:
+        nuevo["esfuerzo"] = esfuerzo
+    sup["ejecutores"] = lista + [nuevo]
+    _guardar_config(path, cfg)
+    return f"{nombre} ({cli}) agregado: {len(sup['ejecutores'])} ejecutores"
+
+
+def quitar_ejecutor(datos, nombre, base=None):
+    path, cfg = _leer_config(datos)
+    sup = cfg.setdefault("supervisor", {})
+    lista = sup.get("ejecutores") or [{"nombre": n, "cli": c} for n, c in nombres_ejecutores(cfg)]
+    resto = [x for x in lista if x["nombre"].lower() != nombre.lower()]
+    if len(resto) == len(lista):
+        raise ValueError(f"no hay un ejecutor «{nombre}»")
+    if not resto:
+        raise ValueError("no se puede quitar el último ejecutor")
+    if base is not None and base.meta(f"slot:{nombre}"):
+        raise ValueError(f"{nombre} está trabajando: se quita cuando quede libre")
+    sup["ejecutores"] = resto
+    _guardar_config(path, cfg)
+    return f"{nombre} quitado: quedan {len(resto)} ejecutores"
+
+
+def agregar_cli(datos, clave, comando, nombre="", modelo="", banner="", exe=""):
+    """Declara una CLI nueva con el adaptador genérico (sin escribir Python)."""
+    import ejecutor
+    path, cfg = _leer_config(datos)
+    if clave in ejecutor.ADAPTADORES:
+        raise ValueError(f"«{clave}» ya tiene adaptador propio")
+    if not comando:
+        raise ValueError("falta el comando (con {prompt}, o el prompt va por la entrada estándar)")
+    conf = {"nombre": nombre or clave.title(), "exe": exe or comando[0].replace("{exe}", clave), "comando": comando}
+    if modelo:
+        conf["modelo"] = modelo
+    if banner:
+        conf["banner"] = banner.upper()
+    cfg.setdefault("ejecutores", {})[clave] = conf
+    _guardar_config(path, cfg)
+    return f"CLI «{clave}» declarada ({conf['nombre']}); súmala con «flujo.cmd ejecutor-agregar <nombre> --cli {clave}»"
+
+
 def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
     """Veredicto sobre una tarea cerrada, escrito en su auditoría existente (nunca en otra). Lo usan
     «flujo.cmd veredicto» (el orquestador) y la tecla v de la interfaz (el usuario). Devuelve una línea."""
@@ -1012,6 +1085,21 @@ def main(argv=None):
     v.add_argument("decision", choices=list(auditoria.DECISIONES),
                    help="acepta (queda aceptada) · corrige (vuelve a la cola con el motivo como traspaso) · descarta")
     v.add_argument("motivo")
+    ea = sub.add_parser("ejecutor-agregar", help="suma un ejecutor al proyecto (rige en segundos, sin detener a nadie)")
+    ea.add_argument("nombre")
+    ea.add_argument("--cli", required=True)
+    ea.add_argument("--modelo", default="")
+    ea.add_argument("--esfuerzo", default="")
+    eq = sub.add_parser("ejecutor-quitar", help="quita un ejecutor que esté libre")
+    eq.add_argument("nombre")
+    ca = sub.add_parser("cli-agregar", help="declara una CLI de IA nueva con el adaptador genérico")
+    ca.add_argument("clave")
+    ca.add_argument("--comando", required=True,
+                    help='la línea de la CLI con {exe} {modelo} {esfuerzo} {prompt}, p. ej. "{exe} exec {prompt}"')
+    ca.add_argument("--nombre", default="")
+    ca.add_argument("--exe", default="")
+    ca.add_argument("--modelo", default="")
+    ca.add_argument("--banner", default="")
     c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
     c.add_argument("ejecutor")
     sub.add_parser("cola", help="lista las tareas")
@@ -1057,6 +1145,14 @@ def main(argv=None):
                                      sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"))
         elif a.cmd == "veredicto":
             print(dar_veredicto(base, cfg, a.tarea, a.decision, a.motivo))
+        elif a.cmd == "ejecutor-agregar":
+            print(agregar_ejecutor(ui.DATOS, a.nombre, a.cli, a.modelo, a.esfuerzo))
+        elif a.cmd == "ejecutor-quitar":
+            print(quitar_ejecutor(ui.DATOS, a.nombre, base))
+        elif a.cmd == "cli-agregar":
+            import shlex
+            print(agregar_cli(ui.DATOS, a.clave, shlex.split(a.comando, posix=os.name != "nt"), a.nombre, a.modelo,
+                              a.banner, a.exe))
         elif a.cmd == "reactivar":
             n = resolver_ejecutor(cfg, a.ejecutor)
             base.poner_sin_cuota(n, 0)
@@ -1064,7 +1160,8 @@ def main(argv=None):
             print(f"{n} vuelve a recibir tareas")
     except ValueError as e:
         sys.exit(str(e))
-    if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto"):
+    if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
+                 "ejecutor-quitar", "cli-agregar"):
         return 0
     elif a.cmd == "cola":
         for x in base.tareas():

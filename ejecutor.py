@@ -422,6 +422,68 @@ class AdaptadorFalso(Adaptador):
 ADAPTADORES = {a.clave: a for a in (AdaptadorGemini(), AdaptadorClaude(), AdaptadorOpenCode(), AdaptadorFalso())}
 
 
+class AdaptadorGenerico(Adaptador):
+    """Cualquier CLI de IA declarada en config.json, sin escribir Python (por ejemplo, ChatGPT por la CLI de Codex):
+
+      "ejecutores": {"codex": {"nombre": "ChatGPT", "exe": "codex", "modelo": "gpt-5",
+                               "comando": ["{exe}", "exec", "--model", "{modelo}", "{prompt}"],
+                               "banner": "CHATGPT"}}
+
+    En «comando» van {exe}, {modelo}, {esfuerzo} y {prompt}; sin {prompt}, el prompt va por la entrada estándar
+    («prompt_por_stdin»). Un argumento con un marcador vacío se quita (y la opción que lo precede, si empieza por -).
+    Lo que imprime la CLI se ve como texto de la IA; los cambios se miden con git al terminar; el resultado sale del
+    código de salida y el consumo queda «no reportado». Para ver herramientas y tokens, se escribe su adaptador propio
+    (ver AdaptadorGemini o AdaptadorClaude) y se registra en ADAPTADORES."""
+    texto_de_salida = True
+
+    def __init__(self, clave, conf):
+        self.clave, self.prefijo = clave, clave
+        self.nombre = conf.get("nombre") or clave.title()
+        self.banner = conf.get("banner") or clave.upper()
+        self.plantilla = list(conf.get("comando") or [])
+        self.prompt_por_stdin = bool(conf.get("prompt_por_stdin", not any("{prompt}" in x for x in self.plantilla)))
+        self.tools, self.edicion = {}, set()
+
+    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
+        valores = {"exe": exe, "modelo": modelo or "", "esfuerzo": esfuerzo or "", "prompt": prompt}
+        out = []
+        for arg in self.plantilla:
+            marcas = re.findall(r"\{(exe|modelo|esfuerzo|prompt)\}", arg)
+            if marcas and any(not valores[m] for m in marcas):
+                if out and out[-1].startswith("-") and not re.search(r"\{", out[-1]):
+                    out.pop()  # «--model {modelo}» sin modelo: se quitan los dos
+                continue
+            for m in marcas:
+                arg = arg.replace("{" + m + "}", valores[m])
+            out.append(arg)
+        return out
+
+    def esfuerzo_por_omision(self, modelo, conf):
+        return conf.get("esfuerzo") or "—"
+
+    def traducir(self, ev):
+        # Si la CLI imprime JSON, se muestra resumido como texto (sin adaptador propio no se sabe qué significa).
+        return [{"t": "texto", "delta": json.dumps(ev, ensure_ascii=False)[:300]}, {"t": "texto_fin"}]
+
+    def fin_por_salida(self, codigo, acc):
+        return "SUCCESS" if codigo == 0 else f"ERROR_{codigo}"
+
+
+def adaptador(clave, cfg=None):
+    """El adaptador de una CLI: uno propio (ADAPTADORES) o el genérico si config.json la declara con «comando»."""
+    if clave in ADAPTADORES:
+        return ADAPTADORES[clave]
+    conf = ((cfg if cfg is not None else ui.load_config()).get("ejecutores") or {}).get(clave) or {}
+    return AdaptadorGenerico(clave, conf) if conf.get("comando") else None
+
+
+def clis_disponibles(cfg):
+    """Las CLIs que se pueden usar: las de adaptador propio y las genéricas de config.json."""
+    propias = [k for k in ADAPTADORES if k != "falso"]
+    genericas = [k for k, c in (cfg.get("ejecutores") or {}).items() if c.get("comando") and k not in ADAPTADORES]
+    return propias + genericas + ["falso"]
+
+
 def adaptador_de_log(path):
     """Adivina el adaptador por el prefijo del nombre del log (gemini-..., claude-...; neon-... es el nombre anterior de gemini)."""
     base = os.path.basename(path)
@@ -740,12 +802,41 @@ def _git(cwd, *args):
 
 
 def preparar_base(acc, repo):
-    """Foto del árbol de trabajo al empezar el turno, como un «tree» de git: incluye cambios sin commit y archivos sin
-    seguimiento (respeta .gitignore). Se arma con un índice temporal, así no toca el índice ni el árbol del repo."""
+    """Foto del árbol de trabajo al empezar el turno (ver foto_arbol)."""
     top = (_git(repo, "rev-parse", "--show-toplevel") or "").strip()
     if not top:
         return
-    indice = os.path.join(ESTADO, f"indice-{os.getpid()}.tmp")
+    ref = foto_arbol(top)
+    if ref:
+        acc["git"] = {"top": os.path.normcase(os.path.abspath(top)), "ref": ref, "sin_seguir": set()}
+
+
+def cambios_del_turno(acc):
+    """Lo que cambió en el árbol durante el turno, según git (foto al empezar contra foto al terminar). Es la fuente de
+    verdad del resultado: cuenta también lo que se cambió con comandos de shell y funciona con cualquier CLI, aunque no
+    anuncie sus ediciones. None si no hay git."""
+    g = acc.get("git")
+    if not g:
+        return None
+    nueva = foto_arbol(g["top"])
+    if not nueva:
+        return None
+    salida = _git(g["top"], "diff-tree", "-r", "--numstat", "--no-renames", g["ref"], nueva) or ""
+    out = {}
+    for linea in salida.splitlines():
+        partes = linea.split("\t", 2)
+        if len(partes) != 3:
+            continue
+        mas, menos, ruta = partes
+        out[ruta.replace("/", os.sep)] = {"añadidas": int(mas) if mas.isdigit() else 0,
+                                          "quitadas": int(menos) if menos.isdigit() else 0}
+    return out
+
+
+def foto_arbol(top):
+    """El árbol de trabajo como un «tree» de git: incluye cambios sin commit y archivos sin seguimiento (respeta
+    .gitignore). Se arma con un índice temporal, así no toca el índice ni el árbol del repo."""
+    indice = os.path.join(ESTADO, f"indice-{os.getpid()}-{time.time_ns()}.tmp")
     env = dict(os.environ, GIT_INDEX_FILE=indice)
     try:
         if _git(top, "rev-parse", "--verify", "-q", "HEAD") is not None:
@@ -760,8 +851,7 @@ def preparar_base(acc, repo):
             os.remove(indice)
         except OSError:
             pass
-    if ref:
-        acc["git"] = {"top": os.path.normcase(os.path.abspath(top)), "ref": ref, "sin_seguir": set()}
+    return ref
 
 
 def contenido_base(acc, path):
@@ -798,6 +888,13 @@ def procesar(ad, ev, scr, acc):
         record_diff(scr, acc, ev)
         return
     if ev.get("event") == "ejecutor_inicio":
+        return
+    if ev.get("event") == "salida_texto":
+        texto = ev.get("texto", "")
+        if hasattr(ad, "texto_de_salida"):  # el adaptador genérico la trata como texto de la IA
+            scr.text_delta(texto + "\n")
+        else:
+            scr.line(f"  {ui.c('tenue')}{fit(texto, cols() - 4)}{R}")
         return
     for n in ad.traducir(ev):
         t = n["t"]
@@ -1044,9 +1141,9 @@ def main():
         replay(ad, args.replay, args.detalle)
         return
     clave = args.cli or cfg.get("cli_por_omision", "gemini")
-    if clave not in ADAPTADORES:
-        ap.error(f"--cli {clave}: no hay adaptador (hay: {', '.join(ADAPTADORES)})")
-    ad = ADAPTADORES[clave]
+    ad = adaptador(clave, cfg)
+    if ad is None:
+        ap.error(f"--cli {clave}: no hay adaptador ni «comando» en config.json (hay: {', '.join(clis_disponibles(cfg))})")
     conf = cfg.get("ejecutores", {}).get(clave, {})
     exe = resolver_exe(conf.get("exe", clave))
     if args.limpiar:
@@ -1127,13 +1224,17 @@ def main():
                 proc.stdin.write(prompt)
                 proc.stdin.close()
             for line in proc.stdout:
-                raw.write(line)
-                raw.flush()
                 try:
                     ev = json.loads(line)
-                except ValueError:
-                    scr.line(f"{ui.c('tenue')}{fit(line, cols() - 2)}{R}")
-                    continue
+                    if not isinstance(ev, dict):
+                        raise ValueError
+                    raw.write(line)
+                except ValueError:  # salida de texto (CLIs sin JSON): se guarda como evento para verla después
+                    if not line.strip():
+                        continue
+                    ev = {"event": "salida_texto", "texto": line.rstrip("\r\n")}
+                    raw.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                raw.flush()
                 try:
                     procesar(ad, ev, scr, acc)
                 except Exception as e:  # un evento con formato inesperado no debe dejar a la IA trabajando sin nadie
@@ -1159,22 +1260,30 @@ def main():
     scr.stop = True
     th.join(timeout=1)
     sys.stdout.write("\r\033[K")
-    for tmp in (vivo_path, ajustes, detener_path, contador_imagenes):
+    for tmp in (ajustes, detener_path, contador_imagenes):
         try:
             os.remove(tmp)
         except OSError:
             pass
 
     usage, duration, status, conv_id = acc["usage"], acc["duration"], acc["status"], acc["conv_id"]
+    cambios = cambios_del_turno(acc)
     with open(resp_path, "w", encoding="utf-8") as f:
         f.write(acc["response"])
     with open(estado_path, "w", encoding="utf-8") as f:
         json.dump({"cli": clave, "bloque": args.bloque, "modelo": model, "esfuerzo": effort, "uso": usage,
                    "duracion_s": round(duration, 1), "conversation_id": conv_id, "status": status,
                    "exit_code": proc.returncode, "respuesta": resp_path, "log": raw_path,
-                   "cambios": {k: {"añadidas": v[0], "quitadas": v[1]} for k, v in acc["diff"].items()},
+                   "cambios": cambios if cambios is not None else
+                   {k: {"añadidas": v[0], "quitadas": v[1]} for k, v in acc["diff"].items()},
                    "negados": acc["negados"], "uso_reportado": bool(usage),
                    "fin": datetime.datetime.now().isoformat(timespec="seconds")}, f, ensure_ascii=False, indent=2)
+    # El latido se borra recién con el resultado escrito: quien siga este turno por archivos (un supervisor que se
+    # reinició) nunca ve un momento sin latido ni resultado (antes lo daba por muerto mientras se medían los cambios).
+    try:
+        os.remove(vivo_path)
+    except OSError:
+        pass
     uso_csv = os.path.join(ui.DATOS, f"uso-{ad.prefijo}.csv")
     nuevo = not os.path.exists(uso_csv)
     with open(uso_csv, "a", encoding="utf-8", newline="") as f:

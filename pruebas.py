@@ -915,20 +915,30 @@ async def main():
         assert [app.query_one(i).region for i in ids] == antes
         assert app.query_one("#resumen").region.height == app.query_one("#parati").region.height
         await pilot.press("2"); await pilot.pause(0.3)
-        assert app.query_one(TabbedContent).active == "p-ej0"
+        assert app.query_one(TabbedContent).active == "p-ej" and app.sel == 0
         texto = "\n".join(app.seguidores[0].pant.renglones)
         assert "Edita" in texto and "SUCCESS" in texto, texto[-800:]
         for ancho in (48, 30, 140):  # el banner se rehace al ancho real: nunca se parte en dos renglones
             await pilot.resize_terminal(ancho, 44); await pilot.pause(0.4)
             texto = app.query_one("#ej0 #banner-ej").render()
             assert max(len(x) for x in texto.plain.splitlines()) <= ancho, (ancho, texto.plain)
+        # Cambiar de ejecutor sin clics: ] y [ recorren la lista (y dan la vuelta), sin salir de la pestaña.
+        await pilot.press("right_square_bracket"); await pilot.pause(0.2)
+        assert app.sel == 1 and app.query_one("#ej-switch").current == "ej1"
+        await pilot.press("left_square_bracket", "left_square_bracket"); await pilot.pause(0.2)
+        assert app.sel == 2 and app.query_one(TabbedContent).active == "p-ej"
+        # Angosto: la lista se vuelve un selector de una línea; ancho: vuelve la lista.
+        await pilot.resize_terminal(80, 44); await pilot.pause(0.4)
+        assert not app.query_one("#ej-lista").display and app.query_one("#ej-selector").display
+        await pilot.resize_terminal(140, 44); await pilot.pause(0.4)
+        assert app.query_one("#ej-lista").display and not app.query_one("#ej-selector").display
         await pilot.press("tab"); await pilot.pause(0.2)
-        assert app.query_one(TabbedContent).active == "p-ej1"
+        assert app.query_one(TabbedContent).active == "p-cola"
         estados = {t["id"]: t["estado"] for t in app.sup.db.tareas()}
         assert list(estados.values()).count("por_revisar") == 4, estados
         assert estados["T005"] == estados["T006"] == "bloqueada", estados
         # Reasignar desde la interfaz (tecla e) una tarea bloqueada elegida en Cola.
-        await pilot.press("5"); await pilot.pause(0.3)
+        await pilot.press("3"); await pilot.pause(0.3)
         from textual.widgets import DataTable
         tabla = app.query_one("#cola", DataTable)
         fila = [tabla.get_row_at(i)[0] for i in range(tabla.row_count)].index("T005")
@@ -947,7 +957,7 @@ async def main():
             await pilot.pause(0.3)
         assert [i["ejecutor"] for i in app.sup.db.intentos("T005")][-1] == "Falso C"
         # Pestaña Auditorías: lista las tareas cerradas y el veredicto con v se escribe en la auditoría existente.
-        await pilot.press("6"); await pilot.pause(1.0)
+        await pilot.press("4"); await pilot.pause(1.0)
         lista = app.query_one("#aud-lista", DataTable)
         assert app.query_one(TabbedContent).active == "p-aud" and lista.row_count >= 5, lista.row_count
         tid = lista.get_row_at(0)[0]
@@ -955,11 +965,14 @@ async def main():
         await pilot.press(*"bien"); await pilot.press("enter"); await pilot.pause(0.2)
         await pilot.press("enter"); await pilot.pause(0.8)
         assert app.sup.db.tarea(tid)["estado"] == "aceptada", app.sup.db.tarea(tid)
-        # Actualización en caliente: cambia el código del harness y la interfaz sale pidiendo reinicio (flujo.py la
-        # vuelve a lanzar); antes valida el código nuevo con la autoprueba.
-        estilo_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "estilo.py")
-        with open(estilo_py, "a", encoding="utf-8") as f:
-            f.write("\n# cambio de prueba\n")
+        # Tecla n: suma un ejecutor (falso, el último de la lista). Se guarda en config.json y la actualización en
+        # caliente reinicia la interfaz (flujo.py la vuelve a lanzar) tras validar con la autoprueba.
+        await pilot.press("n"); await pilot.pause(0.3)
+        await pilot.press(*"Falso D"); await pilot.press("enter", "enter"); await pilot.pause(0.2)
+        await pilot.press("end", "enter"); await pilot.pause(0.5)
+        import json as _json
+        cfg = _json.load(open(os.path.join(datos, "config.json"), encoding="utf-8"))
+        assert [x["nombre"] for x in cfg["supervisor"]["ejecutores"]][-1] == "Falso D", cfg["supervisor"]
         t0 = time.time()
         while app.return_code is None:
             assert time.time() - t0 < 120, ("la interfaz no se reinició con el código nuevo",
@@ -1327,6 +1340,44 @@ def prueba_muestra_maxima_de_imagenes():
         assert "muestra máxima 5" in r.stderr, r.stderr
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def prueba_cli_generica_y_ejecutores_dinamicos():
+    """Una CLI nueva sin escribir Python (adaptador genérico) y ejecutores que se suman y quitan con un comando."""
+    base = copia()
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [])
+        gen = os.path.join(base, "gen_cli.py")
+        open(gen, "w", encoding="utf-8").write(
+            "import sys\nprint('leyendo la tarea')\nopen('generico.txt', 'w').write('hecho\\n')\n"
+            "print('DECISIÓN: archivo nuevo'); print('DUDA: ninguna'); print('PENDIENTE: nada')\n")
+        cod, out = correr(base, "supervisor.py", "cli-agregar", "eco", "--comando", f"{sys.executable} {gen} {{prompt}}",
+                          "--nombre", "Eco", "--banner", "ECO")
+        assert cod == 0 and "declarada" in out, out
+        cod, out = correr(base, "supervisor.py", "ejecutor-agregar", "Eco 1", "--cli", "eco")
+        assert cod == 0 and "2 ejecutores" in out, out
+        for args, error in ((["ejecutor-agregar", "Eco 1", "--cli", "eco"], "ya hay"),
+                            (["ejecutor-agregar", "X", "--cli", "nada"], "no conozco la CLI")):
+            cod, out = correr(base, "supervisor.py", *args)
+            assert cod != 0 and error in out, out
+        open(os.path.join(base, "entrada", "t.md"), "w", encoding="utf-8").write(
+            "# Genérica\n- Ejecutor: Eco 1\n- Archivos: generico.txt\n```text\nhaz algo\n```\n")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        t = leer_base(base, "SELECT * FROM tareas")[0]
+        it = leer_base(base, "SELECT * FROM intentos")[0]
+        assert t["estado"] == "por_revisar" and it["ejecutor"] == "Eco 1" and it["total"] is None, (t, it, out[-1500:])
+        assert "generico.txt" in it["cambios"] and "archivo nuevo" in (it["entrega"] or ""), it
+        log = open(os.path.join(base, it["log"]), encoding="utf-8").read()
+        assert "salida_texto" in log and "leyendo la tarea" in log, log[:500]
+        r = subprocess.run(["git", "-C", repo, "show", "tarea/T001:generico.txt"], capture_output=True, text=True)
+        assert r.stdout == "hecho\n", r.stdout + r.stderr
+        cod, out = correr(base, "supervisor.py", "ejecutor-quitar", "Eco 1")
+        assert cod == 0 and "quedan 1" in out, out
+        cod, out = correr(base, "supervisor.py", "ejecutor-quitar", "Falso A")
+        assert cod != 0 and "último ejecutor" in out, out
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def main():

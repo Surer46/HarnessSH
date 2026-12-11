@@ -7,13 +7,17 @@ La lógica vive en supervisor.py y db.py; aquí solo se muestra y se manda. Cada
 en vivo el registro de su turno (logs/*.jsonl) con la misma pantalla de ejecutor.py (estilo.py): acciones en árbol,
 diffs, el renglón de estado con brillo y el panel «En segundo plano».
 
-Teclas: 1-9 pestañas · tab/shift+tab siguiente/anterior · a agregar tarea · p pausar/reanudar
+Pestañas fijas: 1 Tablero · 2 Ejecutores (todos los del proyecto, en una lista; [ y ], rueda o clic para cambiar)
+        · 3 Cola · 4 Auditorías.
+Teclas: 1-4 pestañas · tab/shift+tab siguiente/anterior · [ ] ejecutor · n nuevo ejecutor · a agregar tarea
+        p pausar/reanudar
         d detener la tarea del ejecutor visible · e reasignar (emergencia: su avance pasa al otro ejecutor)
         s detener todo · r reintentar una tarea bloqueada · q salir
 """
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -26,8 +30,8 @@ from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import (Button, DataTable, Footer, Input, Label, Markdown, OptionList, Static, TabbedContent,
-                             TabPane)
+from textual.widgets import (Button, ContentSwitcher, DataTable, Footer, Input, Label, Markdown, OptionList, Static,
+                             TabbedContent, TabPane)
 from textual.widgets.option_list import Option
 
 import auditoria
@@ -35,10 +39,40 @@ import ejecutor
 import estilo
 import recarga
 import ui
-from supervisor import Supervisor, dar_veredicto, resolver_ejecutor
+from supervisor import Supervisor, agregar_ejecutor, dar_veredicto, resolver_ejecutor
 
 MAX_RENGLONES = 800   # historial por ejecutor
 FPS = 30
+
+
+def tablas_adaptadas(md, ancho):
+    """Las tablas de un Markdown que no caben en `ancho` columnas se vuelven fichas verticales (un dato por renglón);
+    las que caben quedan como tabla. Así el visor de auditorías se lee igual en horizontal que en vertical."""
+    lineas, out, i = md.splitlines(), [], 0
+    celdas = lambda l: [c.strip().replace("\\|", "|") for c in l.strip().strip("|").split(" | ")]  # noqa: E731
+    while i < len(lineas):
+        l = lineas[i]
+        sep = lineas[i + 1] if i + 1 < len(lineas) else ""
+        if l.lstrip().startswith("|") and re.fullmatch(r"\s*\|?(\s*:?-+:?\s*\|)+\s*:?-*:?\s*\|?\s*", sep or "x"):
+            cab = celdas(l)
+            filas = []
+            i += 2
+            while i < len(lineas) and lineas[i].lstrip().startswith("|"):
+                filas.append(celdas(lineas[i]))
+                i += 1
+            anchos = [max([len(cab[k])] + [len(f[k]) for f in filas if k < len(f)]) for k in range(len(cab))]
+            if sum(anchos) + 3 * len(cab) + 1 <= ancho:
+                out += [l, sep] + ["| " + " | ".join(f) + " |" for f in filas]
+                continue
+            for f in filas:
+                titulo = f"Intento {f[0]}" if cab[0] == "#" else f"{cab[0]}: {f[0]}"
+                out += ["", f"**{titulo}**", ""]
+                out += [f"- **{h}:** {v}" for h, v in zip(cab[1:], f[1:]) if v and v not in ("—", "-")]
+            out.append("")
+            continue
+        out.append(l)
+        i += 1
+    return "\n".join(out)
 
 
 def ansi(s, ellipsis=True):
@@ -79,7 +113,7 @@ class Seguidor:
 
     def __init__(self, slot):
         self.slot = slot
-        self.ad = ejecutor.ADAPTADORES.get(slot.cli)
+        self.ad = ejecutor.adaptador(slot.cli) or ejecutor.ADAPTADORES["falso"]
         self.pant = PantallaLista()
         self.log = ""
         self.f = None
@@ -303,6 +337,60 @@ class Caja(Static):
         self.update(ansi("\n".join([encabezado, ""] + cuerpo)))
 
 
+class ListaEjecutores(Static):
+    """Columna con un renglón doble por ejecutor (estado animado, tarea y acción). Clic o rueda del ratón para elegir."""
+
+    def on_click(self, ev):
+        i = (ev.y - 3) // 2  # relleno de arriba + título + renglón en blanco; dos renglones por ejecutor
+        if 0 <= i < len(self.app.seguidores):
+            self.app.elegir(i)
+
+    def on_mouse_scroll_down(self, ev):
+        self.app.elegir(self.app.sel + 1)
+
+    def on_mouse_scroll_up(self, ev):
+        self.app.elegir(self.app.sel - 1)
+
+
+class SelectorEjecutor(Static):
+    """En ventanas angostas, la lista se vuelve una línea: ◀ 2/3 Falso B ▶ (clic en las flechas o rueda)."""
+
+    def on_click(self, ev):
+        ancho = self.size.width
+        if ev.x <= 6:
+            self.app.elegir(self.app.sel - 1)
+        elif ev.x >= ancho - 6:
+            self.app.elegir(self.app.sel + 1)
+
+    def on_mouse_scroll_down(self, ev):
+        self.app.elegir(self.app.sel + 1)
+
+    def on_mouse_scroll_up(self, ev):
+        self.app.elegir(self.app.sel - 1)
+
+
+class PanelEjecutores(Horizontal):
+    """Una sola pestaña para todos los ejecutores del proyecto (1, 2, 3…): la lista a la izquierda y la vista en vivo
+    del elegido a la derecha. Con poco ancho, la lista se vuelve un selector de una línea."""
+
+    def __init__(self, seguidores, **kw):
+        super().__init__(**kw)
+        self.seguidores = seguidores
+
+    def compose(self):
+        yield ListaEjecutores(id="ej-lista")
+        with Vertical(id="ej-der"):
+            yield SelectorEjecutor(id="ej-selector")
+            with ContentSwitcher(id="ej-switch", initial="ej0"):
+                for i, seg in enumerate(self.seguidores):
+                    yield PanelEjecutor(seg, id=f"ej{i}")
+
+    def on_resize(self, ev):
+        angosto = ev.size.width < 100
+        self.query_one("#ej-lista").display = not angosto
+        self.query_one("#ej-selector").display = angosto
+
+
 class PanelTablero(Vertical):
     """Diseño fijo: banner, ejecutores (dos renglones cada uno), cola y Para ti lado a lado (se llevan el espacio
     que sobra) y una franja corta de eventos abajo."""
@@ -374,6 +462,37 @@ class Veredicto(ModalScreen):
 
     def on_option_list_option_selected(self, ev):
         self.dismiss({"decision": ev.option.id, "motivo": self.query_one("#motivo", Input).value.strip()})
+
+    def action_cancelar(self):
+        self.dismiss(None)
+
+
+class NuevoEjecutor(ModalScreen):
+    """Suma un ejecutor al proyecto: nombre, modelo (opcional) y su CLI (Enter en la lista lo agrega)."""
+    BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
+
+    def __init__(self, clis):
+        super().__init__()
+        self.clis = clis  # [(clave, nombre visible)]
+
+    def compose(self):
+        with Vertical(id="dialogo"):
+            yield Label("Nuevo ejecutor", classes="titulo")
+            yield Label("Se guarda en config.json y rige en segundos (actualización en caliente); nadie se detiene. "
+                        "Una CLI nueva se declara con «flujo.cmd cli-agregar».")
+            yield Input(placeholder="Nombre (p. ej. Gemini 2)", id="nombre")
+            yield Input(placeholder="Modelo (opcional; si no, el de la CLI en config.json)", id="modelo")
+            yield OptionList(*[Option(f"{nombre}  ·  {clave}", id=clave) for clave, nombre in self.clis], id="opciones")
+
+    def on_input_submitted(self, ev):
+        self.focus_next()
+
+    def on_option_list_option_selected(self, ev):
+        nombre = self.query_one("#nombre", Input).value.strip()
+        if not nombre:
+            self.query_one("#nombre", Input).focus()
+            return
+        self.dismiss({"nombre": nombre, "cli": ev.option.id, "modelo": self.query_one("#modelo", Input).value.strip()})
 
     def action_cancelar(self):
         self.dismiss(None)
@@ -502,7 +621,14 @@ class FlujoApp(App):
     #parati { width: 1fr; margin: 0 0 0 1; border-left: tall #F59E0B; }
     #eventos { height: 9; margin: 1 0 1 0; border-left: tall $apagado; }
     DataTable { height: 1fr; margin: 1; background: $panel; }
-    NuevaTarea, Confirmar, Reasignar, Veredicto { align: center middle; background: #0B1220 70%; }
+    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor { align: center middle; background: #0B1220 70%; }
+    PanelEjecutores { height: 1fr; }
+    #ej-lista { width: 36; height: 100%; margin: 1 0 1 1; padding: 1 1; background: $panel; border-left: tall $acento;
+                overflow-y: auto; }
+    #ej-der { width: 1fr; height: 100%; }
+    #ej-switch { height: 1fr; }
+    #ej-selector { height: 3; margin: 1 1 0 1; padding: 1 2; background: $panel; border-left: tall $acento;
+                   display: none; }
     PanelAuditorias { height: 1fr; padding: 0 1; }
     #aud-actividad { height: 9; margin: 1 0 0 0; }
     #aud-fila { height: 1fr; margin: 1 0 1 0; }
@@ -538,6 +664,9 @@ class FlujoApp(App):
         Binding("e", "reasignar", "Reasignar"),
         Binding("r", "reintentar", "Reintentar"),
         Binding("v", "veredicto", "Veredicto"),
+        Binding("n", "nuevo_ejecutor", "Nuevo ejecutor"),
+        Binding("left_square_bracket", "ejecutor(-1)", "Ejecutor anterior", show=False),
+        Binding("right_square_bracket", "ejecutor(1)", "Ejecutor siguiente", show=False),
         Binding("q", "salir", "Salir"),
         *[Binding(str(i), f"pestana({i})", show=False) for i in range(1, 10)],
         Binding("tab", "siguiente", show=False, priority=True),
@@ -564,6 +693,10 @@ class FlujoApp(App):
         self.eventos = []
         self._db_cada = 0.0
         self._cache = {}
+        try:
+            self.sel = int(self.sup.db.meta("ui:ejecutor") or 0) % max(1, len(self.seguidores))
+        except ValueError:
+            self.sel = 0
 
     # ------------------------------------------------------------------------------------------- armado
     def compose(self) -> ComposeResult:
@@ -571,22 +704,21 @@ class FlujoApp(App):
         with TabbedContent(id="pestanas"):
             with TabPane("1 Tablero", id="p-tablero"):
                 yield PanelTablero(len(self.seguidores))
-            for i, seg in enumerate(self.seguidores):
-                with TabPane(f"{i + 2} {seg.slot.nombre}", id=f"p-ej{i}"):
-                    yield PanelEjecutor(seg, id=f"ej{i}")
-            with TabPane(f"{len(self.seguidores) + 2} Cola", id="p-cola"):
+            with TabPane("2 Ejecutores", id="p-ej"):
+                yield PanelEjecutores(self.seguidores)
+            with TabPane("3 Cola", id="p-cola"):
                 yield DataTable(id="cola", cursor_type="row", zebra_stripes=True)
-            with TabPane(f"{len(self.seguidores) + 3} Auditorías", id="p-aud"):
+            with TabPane("4 Auditorías", id="p-aud"):
                 yield PanelAuditorias()
         yield Footer()
 
     def on_mount(self):
-        tabla = self.query_one("#cola", DataTable)
-        tabla.add_columns("Tarea", "Estado", "Intentos", "Ejecutor", "Tokens", "Título")
-        self.query_one("#aud-lista", DataTable).add_columns("Tarea", "Estado", "Veredicto", "Int.", "Tokens", "Título")
+
         self.sup.iniciar()
         self.set_interval(0.1, self.refrescar)
         self.set_interval(1 / FPS, self.animar)
+        if self.seguidores:
+            self.query_one("#ej-switch", ContentSwitcher).current = f"ej{self.sel}"
         if self._pestana_inicial:
             try:
                 self.query_one(TabbedContent).active = self._pestana_inicial
@@ -643,10 +775,8 @@ class FlujoApp(App):
     def _refrescar(self):
         for seg in self.seguidores:
             seg.leer()
-        activo = self.query_one(TabbedContent).active
-        for i, seg in enumerate(self.seguidores):
-            if activo == f"p-ej{i}":
-                self.query_one(f"#ej{i}", PanelEjecutor).refrescar()
+        if self.query_one(TabbedContent).active == "p-ej":
+            self.query_one(f"#ej{self.sel}", PanelEjecutor).refrescar()
         if time.time() - self._db_cada >= 0.5:
             self._db_cada = time.time()
             self._leer_base()
@@ -674,30 +804,97 @@ class FlujoApp(App):
             filas.append((t["id"], t["estado"].replace("_", " "), f"{t['intentos']}/{t['max_intentos']}",
                           t.get("asignada") or it.get("ejecutor") or "",
                           tok, t["titulo"]))
-        if filas != self._cache.get("filas"):
-            self._cache["filas"] = filas
-            fila = tabla.cursor_row
-            tabla.clear()
-            for f in filas:
-                tabla.add_row(*f, key=f[0])
-            if filas:
-                tabla.move_cursor(row=min(fila, len(filas) - 1))
-        for i, seg in enumerate(self.seguidores):
-            self._etiqueta(i, seg)
+        self._poner_tabla(tabla, "cola", self.COLUMNAS_COLA, filas)
+        self._etiqueta()
         self._lista_auditorias(intentos)
 
-    def _etiqueta(self, i, seg):
-        s = seg.slot
-        marca = {"trabajando": "●", "verificando": "◐", "deteniendo": "◌"}.get(s.fase, "○")
-        if not s.ocupado and self.sup.db.sin_cuota(s.nombre):
-            marca = "⊘"
-        texto = f"{i + 2} {marca} {s.nombre}"
-        if self._cache.get(f"tab{i}") != texto:
-            self._cache[f"tab{i}"] = texto
+    # Columnas de las tablas: (título, posición en la fila, ancho mínimo de la tabla para mostrarla). La primera es la
+    # clave de la fila; en ventanas angostas se ocultan las menos importantes.
+    COLUMNAS_COLA = (("Tarea", 0, 0), ("Estado", 1, 0), ("Intentos", 2, 70), ("Ejecutor", 3, 90), ("Tokens", 4, 110),
+                     ("Título", 5, 0))
+    COLUMNAS_AUD = (("Tarea", 0, 0), ("Estado", 1, 60), ("Veredicto", 2, 0), ("Int.", 3, 56), ("Tokens", 4, 60),
+                    ("Título", 5, 0))
+
+    def _poner_tabla(self, tabla, clave, columnas, filas):
+        ancho = tabla.size.width or self.size.width
+        visibles = [c for c in columnas if ancho >= c[2]]
+        firma = tuple(c[0] for c in visibles)
+        datos = [tuple(f[c[1]] for c in visibles) for f in filas]
+        if self._cache.get(clave + "-cols") != firma:
+            tabla.clear(columns=True)
+            tabla.add_columns(*firma)
+            self._cache[clave + "-cols"], self._cache[clave] = firma, None
+        if datos != self._cache.get(clave):
+            self._cache[clave] = datos
+            fila = tabla.cursor_row
+            tabla.clear()
+            for d, f in zip(datos, filas):
+                tabla.add_row(*d, key=f[0])
+            if datos:
+                tabla.move_cursor(row=min(max(fila, 0), len(datos) - 1))
+
+    def _etiqueta(self):
+        n = sum(1 for x in self.seguidores if x.slot.ocupado)
+        texto = f"2 Ejecutores · {n}/{len(self.seguidores)}"
+        if self._cache.get("tab-ej") != texto:
+            self._cache["tab-ej"] = texto
             try:
-                self.query_one(TabbedContent).get_tab(f"p-ej{i}").label = texto
+                self.query_one(TabbedContent).get_tab("p-ej").label = texto
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------------------------------- ejecutores
+    def elegir(self, i):
+        """Muestra el ejecutor i (da la vuelta en los extremos) y abre la pestaña Ejecutores."""
+        if not self.seguidores:
+            return
+        self.sel = i % len(self.seguidores)
+        self.query_one("#ej-switch", ContentSwitcher).current = f"ej{self.sel}"
+        self.query_one(TabbedContent).active = "p-ej"
+        self.sup.db.poner_meta("ui:ejecutor", self.sel)
+        self.refrescar()
+
+    def action_ejecutor(self, d):
+        self.elegir(self.sel + d)
+
+    def _simbolo(self, s, t):
+        if s.fase == "trabajando":
+            return estilo.carga(t)
+        if s.fase == "verificando":
+            return estilo.arco(t)
+        if s.fase == "deteniendo":
+            return estilo.pinta("aviso", "◌")
+        if self.sup.db.sin_cuota(s.nombre):
+            return estilo.pinta("aviso", "⊘")
+        return estilo.pinta("tenue", "○")
+
+    def _lista_ejecutores(self, t):
+        lista = self.query_one("#ej-lista", ListaEjecutores)
+        if lista.display:
+            ancho = max(10, lista.content_region.width)
+            filas = ["\033[1m" + estilo.pinta("texto", "Ejecutores") + estilo.pinta("tenue", "  [ ] o rueda"), ""]
+            for i, seg in enumerate(self.seguidores):
+                s = seg.slot
+                elegido = i == self.sel
+                marca = estilo.pinta("marca", "▌") if elegido else " "
+                nombre = ("\033[1m" + estilo.pinta("texto", s.nombre)) if elegido else estilo.pinta("tenue", s.nombre)
+                tarea = estilo.pinta("marca_clara", "  " + s.tarea["id"]) if s.tarea else ""
+                filas.append(estilo.recortar(f"{marca} {self._simbolo(s, t)}  {nombre}{tarea}", ancho))
+                sub = seg.pant.text if s.fase == "trabajando" else (
+                    "verificando" if s.fase == "verificando" else ("sin cuota" if self.sup.db.sin_cuota(s.nombre)
+                                                                    else s.fase))
+                filas.append(estilo.recortar(f"{marca}    {estilo.pinta('tenue', sub)}", ancho))
+            lista.update(ansi("\n".join(filas)))
+        sel = self.query_one("#ej-selector", SelectorEjecutor)
+        if sel.display and self.seguidores:
+            s = self.seguidores[self.sel].slot
+            ancho = max(20, sel.content_region.width)
+            centro = (f"{self.sel + 1}/{len(self.seguidores)}  {self._simbolo(s, t)}  \033[1m"
+                      f"{estilo.pinta('texto', s.nombre)}" + (estilo.pinta("marca_clara", "  " + s.tarea["id"])
+                                                              if s.tarea else estilo.pinta("tenue", "  " + s.fase)))
+            izq, der = estilo.pinta("marca", "◀"), estilo.pinta("marca", "▶")
+            hueco = max(1, (ancho - estilo.visible(centro) - 2) // 2)
+            sel.update(ansi(estilo.recortar(izq + " " * hueco + centro + " " * hueco + der, ancho)))
 
     def animar(self):
         try:
@@ -713,9 +910,9 @@ class FlujoApp(App):
             self._tablero(t)
         elif activo == "p-aud":
             self._actividad_auditorias(t)
-        for i in range(len(self.seguidores)):
-            if activo == f"p-ej{i}":
-                self.query_one(f"#ej{i}", PanelEjecutor).animar(t)
+        elif activo == "p-ej" and self.seguidores:
+            self._lista_ejecutores(t)
+            self.query_one(f"#ej{self.sel}", PanelEjecutor).animar(t)
 
     def _barra(self, t):
         sup = self.sup
@@ -855,7 +1052,7 @@ class FlujoApp(App):
 
     # ------------------------------------------------------------------------------------------- acciones
     def _ids(self):
-        return ["p-tablero"] + [f"p-ej{k}" for k in range(len(self.seguidores))] + ["p-cola", "p-aud"]
+        return ["p-tablero", "p-ej", "p-cola", "p-aud"]
 
     def action_pestana(self, i):
         ids = self._ids()
@@ -907,10 +1104,8 @@ class FlujoApp(App):
             self.notify("En pausa: lo que corre termina; no se lanza nada nuevo")
 
     def _slot_visible(self):
-        activo = self.query_one(TabbedContent).active
-        for i, seg in enumerate(self.seguidores):
-            if activo == f"p-ej{i}":
-                return seg.slot
+        if self.query_one(TabbedContent).active == "p-ej" and self.seguidores:
+            return self.seguidores[self.sel].slot
         return None
 
     def action_detener(self):
@@ -991,14 +1186,7 @@ class FlujoApp(App):
             it = intentos.get(t["id"]) or {}
             tok = f"{it['total']:,}".replace(",", " ") if it.get("total") else ("no rep." if it.get("sin") else "—")
             filas.append((t["id"], t["estado"].replace("_", " "), ver, str(t["intentos"]), tok, t["titulo"]))
-        if filas != self._cache.get("aud-filas"):
-            self._cache["aud-filas"] = filas
-            fila = tabla.cursor_row
-            tabla.clear()
-            for f in filas:
-                tabla.add_row(*f, key=f[0])
-            if filas:
-                tabla.move_cursor(row=min(max(fila, 0), len(filas) - 1))
+        self._poner_tabla(tabla, "aud", self.COLUMNAS_AUD, filas)
         self._mostrar_auditoria()
 
     def _mostrar_auditoria(self):
@@ -1011,12 +1199,13 @@ class FlujoApp(App):
             m = os.path.getmtime(path) if path else None
         except OSError:
             m = None
-        if self._cache.get("aud-vista") == (tid, m):
+        ancho = max(20, self.query_one("#aud-visor").content_region.width - 4)
+        if self._cache.get("aud-vista") == (tid, m, ancho):
             return
-        self._cache["aud-vista"] = (tid, m)
+        self._cache["aud-vista"] = (tid, m, ancho)
         try:
             with open(path, encoding="utf-8") as f:
-                texto = f.read()
+                texto = tablas_adaptadas(f.read(), ancho)  # tabla si cabe; si no, una ficha por fila
         except (OSError, TypeError):
             texto = f"_{tid} todavía no tiene auditoría._"
         self.query_one("#aud-md", Markdown).update(texto)
@@ -1069,6 +1258,23 @@ class FlujoApp(App):
                 self.sup.iniciar()
             self._db_cada = 0
         self.push_screen(Veredicto(tarea), listo)
+
+    def action_nuevo_ejecutor(self):
+        cfg = self.sup.cfg
+        clis = []
+        for clave in ejecutor.clis_disponibles(cfg):
+            ad = ejecutor.adaptador(clave, cfg)
+            clis.append((clave, ((cfg.get("ejecutores") or {}).get(clave) or {}).get("nombre") or ad.nombre))
+
+        def listo(r):
+            if not r:
+                return
+            try:
+                self.notify(agregar_ejecutor(self.sup.datos, r["nombre"], r["cli"], r["modelo"])
+                            + " · aparece en unos segundos")
+            except ValueError as e:
+                self.notify(str(e), severity="error")
+        self.push_screen(NuevoEjecutor(clis), listo)
 
     def action_reintentar(self):
         tabla = self.query_one("#cola", DataTable)

@@ -93,6 +93,25 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 El usuario hace lo mismo en la interfaz: `a` agrega, `e` reasigna (en la pestaña del ejecutor o sobre la tarea en
 Cola), `d` detiene, `p` pausa, `q` sale (las tareas en curso vuelven a la cola).
 
+La interfaz tiene cuatro pestañas fijas (1 Tablero, 2 Ejecutores, 3 Cola, 4 Auditorías), sin importar cuántos
+ejecutores tenga el proyecto. En Ejecutores hay una lista con todos; se cambia de uno a otro con `[` y `]`, con la rueda
+del ratón o con un clic. En ventanas angostas, la lista se vuelve un selector de una línea (◀ ▶).
+
+### Ejecutores y CLIs nuevas (sin tocar código)
+
+| Para | Comando |
+|---|---|
+| Sumar un ejecutor de una CLI conocida | `flujo.cmd ejecutor-agregar "Gemini 2" --cli gemini [--modelo ...] [--esfuerzo ...]`, o `n` en la interfaz. Rige en segundos (actualización en caliente) y nadie se detiene |
+| Quitar uno libre | `flujo.cmd ejecutor-quitar "Gemini 2"` |
+| Declarar una CLI nueva (p. ej. ChatGPT por la CLI de Codex) | `flujo.cmd cli-agregar codex --comando "{exe} exec {prompt}" --nombre ChatGPT --banner CHATGPT`. Usa el adaptador genérico: la salida de la CLI se ve como texto, los cambios se miden con git al terminar, el resultado sale del código de salida y el consumo queda «no reportado» |
+
+Para que una CLI nueva muestre sus herramientas y su consumo, se le escribe un adaptador propio en `ejecutor.py`
+(como `AdaptadorGemini` o `AdaptadorClaude`: cómo se lanza, cómo se leen sus eventos y cómo se llaman sus
+herramientas) y se registra en `ADAPTADORES`. Mientras tanto, el genérico la deja funcionando.
+
+Los cambios de cada turno se miden con git al terminar (foto del árbol al empezar contra foto al terminar), así que
+cuentan también los que el ejecutor hizo con comandos de shell, y funciona con cualquier CLI.
+
 ### Límites de cuota (config.json → `limites`)
 
 Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.json` está fuera de sus worktrees.

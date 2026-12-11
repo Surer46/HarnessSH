@@ -23,7 +23,8 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = {"tablero": "dispatch.py", "dispatch": "dispatch.py", "ejecutor": "ejecutor.py",
            "verificar": "verificar.py", "pruebas": "pruebas.py", "hook": "sesion.py", "app": "app.py"}
-SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar")
+SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
+              "ejecutor-agregar", "ejecutor-quitar", "cli-agregar")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan).
 CONTENIDO = ("flujo.py", "ejecutor.py", "dispatch.py", "verificar.py", "ui.py", "pruebas.py", "sesion.py", "estilo.py", "falso_cli.py", "db.py",
              "supervisor.py", "app.py", "recarga.py", "auditoria.py", "limite_lecturas.py",
