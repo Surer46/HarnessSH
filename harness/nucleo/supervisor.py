@@ -680,9 +680,20 @@ class Supervisor:
         if est.get("estado") == "tomada" and "tomada" not in s.detalle:
             s.detalle = f"{tid} · tomada por {s.nombre}"
             self._ev("remoto", f"{tid}: {s.nombre} la tomó", tid, s.nombre)
+        if est.get("estado") == "espera_cuota" and est.get("hasta") \
+                and self.db.meta(f"espera_remota:{tid}") != repr(est["hasta"]):
+            # El satélite se quedó sin cuota y la tarea sigue sola allá cuando vuelva: el plazo se corre hasta entonces.
+            self.db.poner_meta(f"espera_remota:{tid}", repr(est["hasta"]))
+            hora = time.strftime("%H:%M", time.localtime(est["hasta"]))
+            s.detalle = f"{tid} · {s.nombre} espera cuota hasta {hora}"
+            self.db.actualizar(tid, nota=f"espera cuota en {s.nombre}: sigue sola allá a las {hora}")
+            self._ev("remoto", f"{tid}: {s.nombre} se quedó sin cuota; la tarea sigue sola allá a las {hora} "
+                               "(el plazo se corre hasta entonces)", tid, s.nombre)
         res = canal.leer_json(s.nombre, f"resultados/{tid}.json")
         if not res or res.get("intento", 0) < (s.tarea.get("intentos") or 1):
-            if time.time() - s.inicio > self.max_seg * 2:  # plazo medido con el reloj del principal
+            espera = float(self.db.meta(f"espera_remota:{tid}") or 0)
+            limite = max(s.inicio, espera) + self.max_seg * 2  # plazo medido con el reloj del principal
+            if time.time() > limite:
                 self.db.cerrar_intento(s.intento, "SIN_RESPUESTA")
                 self.db.actualizar(tid, estado="bloqueada", asignada=None,
                                    nota=f"sin respuesta de {s.nombre} en {self.max_seg * 2 / 60:.0f} min")
@@ -695,6 +706,10 @@ class Supervisor:
     def _recibir_resultado(self, s, res):
         """El resultado de un satélite (asignado o propio): se registra y, si quedó por revisar, se verifica aquí."""
         tid = s.tarea["id"]
+        if self.db.meta(f"espera_remota:{tid}"):  # ya no espera cuota: el aviso no sigue en pendientes
+            self.db.borrar_meta(f"espera_remota:{tid}")
+            if (self.db.tarea(tid).get("nota") or "").startswith("espera cuota"):
+                self.db.actualizar(tid, nota="")
         self.db.cerrar_intento(s.intento, res.get("status") or "SUCCESS", res.get("uso"), res.get("duracion_s"),
                                res.get("cambios"))
         if res.get("entrega"):
@@ -809,8 +824,21 @@ class Supervisor:
         canal.subir(f"coordinación de {self.mi_nombre}")
 
     def _reportar_satelite(self):
-        """Satélite: lo que terminó (por revisar o bloqueado) sube a GitHub: su rama con los registros y el resultado."""
+        """Satélite: lo que terminó (por revisar o bloqueado) sube a GitHub: su rama con los registros y el resultado.
+        Una tarea del principal que espera cuota aquí también se avisa (estado «espera_cuota» con la hora de vuelta),
+        para que el principal no la dé por perdida mientras sigue sola."""
         canal, cambios = self._canal(), False
+        for t in self.db.tareas("pendiente"):
+            if not self.db.meta(f"importada:{t['id']}") or not (t.get("nota") or "").startswith("espera cuota"):
+                continue
+            hasta = self.db.sin_cuota(t["ejecutor"] or "") or 0
+            if hasta and self.db.meta(f"espera_avisada:{t['id']}") != repr(hasta):
+                canal.escribir(f"estado/{t['id']}.json", {"estado": "espera_cuota", "hasta": hasta,
+                                                          "hora": time.time()})
+                self.db.poner_meta(f"espera_avisada:{t['id']}", repr(hasta))
+                self._ev("remoto", f"{t['id']}: aviso al principal: espera cuota hasta "
+                                   f"{time.strftime('%H:%M', time.localtime(hasta))}", t["id"])
+                cambios = True
         for t in self.db.tareas("por_revisar", "bloqueada", "fallida"):
             propia = t["id"].startswith(self.db.meta("prefijo_id") or "\0")
             if (not self.db.meta(f"importada:{t['id']}") and not propia) \

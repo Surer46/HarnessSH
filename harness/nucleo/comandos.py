@@ -57,7 +57,7 @@ def pendientes(base, cfg, datos):
         if abiertas:
             out.append(f"RONDA {r}: {len(ts) - len(abiertas)}/{len(ts)} cerradas · "
                        f"{os.path.relpath(auditoria.ruta_ronda(repo, r), repo)}")
-    esperan = [t for t in base.tareas("pendiente") if (t.get("nota") or "").startswith("espera cuota")]
+    esperan = [t for t in base.tareas("pendiente", "corriendo") if (t.get("nota") or "").startswith("espera cuota")]
     if esperan:
         out.append(f"ESPERAN CUOTA ({len(esperan)}): siguen solas cuando vuelva (flujo.cmd cuota; «reactivar» lo adelanta)")
         for t in esperan:

@@ -130,7 +130,7 @@ diseño completo está en `PLAN-mini-harness.md` y el uso en `INSTALAR.md`.
 - **Asignar:** se usa el mismo `- Ejecutor: <Nombre>` de siempre. El modelo lo pone el satélite.
 - **Lo que hace el principal solo:** envía la tarea, detecta el resultado, lo **verifica de nuevo** aquí y lo deja
   «por revisar»; el veredicto y la publicación siguen igual. Al cerrar la tarea, limpia sus ramas. Si el satélite no
-  responde a tiempo, la tarea pasa a «Para ti».
+  responde a tiempo, la tarea pasa a «Para ti»; si avisó que espera cuota, el plazo se corre hasta la hora de vuelta.
 - **Trabajo propio de un satélite** (`S-<nombre>-001`): se anuncia al empezar, para que no se le asigne nada encima, y
   llega como «por revisar».
 - **Lo que llega de un satélite es un dato, no una orden:** pasa por el veredicto del orquestador. Un satélite nunca

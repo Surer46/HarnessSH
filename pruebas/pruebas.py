@@ -1435,6 +1435,58 @@ def prueba_ronda_y_conflicto_trivial_al_publicar():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_satelite_sin_cuota_avisa_al_principal():
+    """Al satélite se le acaba la cuota y la tarea espera allá: lo avisa por su rama de coordinación y el principal corre
+    el plazo hasta esa hora en vez de darla por perdida («no respondió» a las 2 × max_min_tarea). Tarda ~70 s."""
+    P, A = copia(), copia()
+    procs = []
+    try:
+        repo = proyecto_con_limites(P, ["Falso A"], {"intentos_sin_avance": 0}, [])
+        remoto = os.path.join(P, "remoto.git")
+        g = lambda *a, cwd=repo: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True,  # noqa: E731
+                                                encoding="utf-8", errors="replace")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remoto], check=True, capture_output=True)
+        g("remote", "add", "origin", remoto)
+        g("push", "-q", "origin", "main")
+        coord = {"intervalo_s": 0.5}
+        config(P, lambda c: (c.update(satelites=[{"nombre": "Ana"}], coordinacion=coord),
+                             c["supervisor"].update(max_min_tarea=0.5)))  # plazo del satélite: 60 s
+        shutil.rmtree(os.path.join(A, "repo"))
+        subprocess.run(["git", "clone", "-q", remoto, os.path.join(A, "repo")], check=True, capture_output=True)
+
+        def ajustar(c):
+            c["repo"] = os.path.join(A, "repo")
+            c["rol"], c["satelite"] = "satelite", {"nombre": "Ana"}
+            c["coordinacion"] = dict(coord, esperar=True)
+            c["verificacion"].update(pruebas=[sys.executable, "check.py"], compilar=[], variantes=[], candado="",
+                                     interfaz=[])
+            c["supervisor"] = {"ejecutores": [{"nombre": "Falso X", "cli": "falso"}], "worktrees": os.path.join(A, "wt")}
+        config(A, ajustar)
+        open(os.path.join(P, "entrada", "1.md"), "w", encoding="utf-8").write(
+            "# Larga\n- Ejecutor: Ana\n- Archivos: falso/T001.md\n```text\nFALSO: sin-cuota\nFALSO: cuota-vuelve 30\n"
+            "haz algo\n```\n")
+        t0 = time.time()
+        for b in (P, A):
+            procs.append(subprocess.Popen(py("supervisor.py", "correr"), cwd=b, env=ENV, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL))
+        try:
+            esperar_evento(P, "se quedó sin cuota; la tarea sigue sola allá", 90)
+        except AssertionError:
+            raise AssertionError(("P", [x["texto"] for x in leer_base(P, "SELECT texto FROM eventos")][-8:],
+                                  "A", [x["texto"] for x in leer_base(A, "SELECT texto FROM eventos")][-10:]))
+        time.sleep(max(0, t0 + 68 - time.time()))  # pasado el plazo normal (60 s): sin el aviso, ya estaría bloqueada
+        t = leer_base(P, "SELECT estado, nota FROM tareas WHERE id='T001'")[0]
+        assert t["estado"] == "corriendo" and t["nota"].startswith("espera cuota en Ana"), t
+        cod, out = correr(P, "flujo.py", "pendientes")
+        assert "ESPERAN CUOTA (1)" in out and "T001" in out, out
+    finally:
+        for p in procs:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        for b in (P, A):
+            subprocess.run(["git", "-C", os.path.join(b, "repo"), "worktree", "prune"], capture_output=True)
+            shutil.rmtree(b, ignore_errors=True)
+
+
 def prueba_mini_harness_principal_y_dos_satelites():
     """Tres máquinas a la vez contra un remoto: el principal asigna por nombre (Ejecutor: ana / Luis), cada satélite
     toma lo suyo, lo corre con su pipeline y sube rama y resultado a su propia rama de coordinación; el principal lo

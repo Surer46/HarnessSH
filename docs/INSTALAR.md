@@ -134,7 +134,10 @@ cualquier remoto de git) de por medio.** El diseño completo está en `docs/PLAN
 - **El principal** envía la tarea por su rama de coordinación (`flujo/coord/principal`) y detecta el resultado. Baja
   la rama `tarea/<id>@ana`, **la verifica de nuevo** con su propia batería y la deja «por revisar». Después siguen el
   veredicto y la publicación de siempre. Al integrar o descartar, borra la rama remota, la local y el archivo de la
-  tarea. Si el satélite no responde en el doble del tiempo máximo, la tarea pasa a «Para ti».
+  tarea. Si el satélite no responde en el doble del tiempo máximo, la tarea pasa a «Para ti». **Si al satélite se le
+  acaba la cuota**, la tarea espera allá y sigue sola cuando vuelva (como en cualquier máquina). El satélite lo avisa con
+  la hora de vuelta y el principal corre el plazo hasta entonces, en vez de darla por perdida: se ve en `pendientes`
+  («ESPERAN CUOTA»).
 - **El satélite** toma lo suyo, lo corre con su pipeline partiendo de lo último publicado (`origin/main`) y sube su
   rama con los registros (prompt y auditoría con el sufijo `@ana`) y el resultado a su rama `flujo/coord/ana`.
 
