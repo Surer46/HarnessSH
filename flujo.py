@@ -13,6 +13,9 @@ r"""Punto de entrada único del harness. Lo llama el flujo.cmd del proyecto.
   flujo.cmd cuota                    cuota de cada ejecutor: disponible o hasta cuándo no, último corte, consumo
   flujo.cmd ronda <nombre>           resumen conjunto de las tareas de una ronda («- Ronda:» en la tarea)
   flujo.cmd tira <salida.png> <imágenes...> [--recorte X,Y,AN,AL]       tira comparativa de capturas (sin IA)
+  flujo.cmd esperar                  espera (en segundo plano) a que haya trabajo para el orquestador y lo resume
+  flujo.cmd orquestador --instalar --carpeta <dir>                      hook que mantiene autónomo al orquestador
+  flujo.cmd hook-orquestador         el hook Stop de la sesión del orquestador (lo llama Claude Code)
   flujo.cmd ejecutor [...]           un turno de un ejecutor de IA
   flujo.cmd verificar [...]          una batería de verificación
   flujo.cmd pruebas [...]            pruebas del propio harness
@@ -29,6 +32,10 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # el paquete harness/ vive junto a este archivo
+if "--datos" in sys.argv[:-1]:  # los hooks de Claude Code dicen así de qué proyecto son (antes de leer la config)
+    _i = sys.argv.index("--datos")
+    os.environ["FLUJO_DATOS"] = os.path.abspath(sys.argv[_i + 1])
+    del sys.argv[_i:_i + 2]
 
 from harness.comun import rutas  # noqa: E402
 
@@ -169,6 +176,9 @@ def main():
         sys.exit(con_recarga("app", args[1:]))
     if nombre == "correr":
         sys.exit(con_recarga("supervisor", args))
+    if nombre in ("esperar", "orquestador", "hook-orquestador"):
+        from harness.hooks import orquestador
+        sys.exit(orquestador.main(args))
     if nombre == "tira":
         from harness.mecanico import tira
         sys.exit(tira.main(args[1:]))
@@ -184,7 +194,7 @@ def main():
         return
     if nombre not in SCRIPTS:
         sys.exit(f"«{nombre}» no es un comando del harness. Usa: {', '.join(sorted(set(SCRIPTS)))}, "
-                 f"{', '.join(SUPERVISOR)}, {', '.join(MANTENIMIENTO[:-1])}, tira, pruebas, demo o empaquetar.")
+                 f"{', '.join(SUPERVISOR)}, {', '.join(MANTENIMIENTO[:-1])}, tira, esperar, orquestador, pruebas, demo o empaquetar.")
     modulo = rutas.MODULOS[SCRIPTS[nombre]]
     sys.argv = [modulo] + args[1:]
     runpy.run_module(modulo, run_name="__main__", alter_sys=True)

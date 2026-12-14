@@ -1073,6 +1073,80 @@ def prueba_cuota_por_proveedor_espera_y_sigue_sola():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_orquestador_autonomo_hook_y_esperar():
+    """El hook de fin de turno no deja que el orquestador se detenga (ni pregunte) mientras haya algo suyo, lo deja ir
+    con pausa, en la segunda vuelta o si ya dejó «esperar» corriendo; «esperar» termina cuando llega algo suyo; el
+    instalador deja el hook sin tocar lo demás y sin duplicarlo."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        repo = os.path.join(base, "repo")
+        subprocess.run(["git", "init", "-q", repo], check=True, capture_output=True)
+        config(base, lambda c: c.update(repo=repo))
+        env = dict(ENV, FLUJO_DATOS=base)
+
+        def hook(evento=None):
+            r = subprocess.run(py(os.path.join(base, "flujo.py"), "hook-orquestador", "--datos", base), cwd=repo, env=ENV,
+                               input=json.dumps(evento or {"hook_event_name": "Stop"}), capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=60)
+            assert r.returncode == 0, r.stderr
+            return json.loads(r.stdout)["reason"] if r.stdout.strip() else ""
+
+        assert hook() == ""  # sin base todavía: nada que hacer
+        b = dbmod.abrir(base)
+        t1 = b.agregar("Uno", "x")
+        b.actualizar(t1, estado="por_revisar")
+        razon = hook()
+        assert "sin preguntar" in razon and t1 in razon and "veredicto" in razon, razon
+        assert hook({"hook_event_name": "Stop", "stop_hook_active": True}) == ""  # segunda vuelta: lo deja ir
+        open(os.path.join(base, "estado", "PAUSA"), "w").write("pausa")
+        assert hook() == ""
+        os.remove(os.path.join(base, "estado", "PAUSA"))
+        b.actualizar(t1, estado="aceptada")
+        t2 = b.agregar("Dos", "y")  # en cola, sin supervisor corriendo
+        assert "supervisor no está corriendo" in hook()
+        b.poner_meta("supervisor_latido", time.time())
+        assert "flujo.cmd esperar" in hook()  # trabaja, pero nada lo despertaría
+        json.dump({"pid": 1, "latido": time.time()}, open(os.path.join(base, "estado", "esperando.json"), "w"))
+        assert hook() == ""  # trabaja y «esperar» lo despertará
+        os.remove(os.path.join(base, "estado", "esperando.json"))
+        b.actualizar(t2, estado="bloqueada", nota="algo")
+        assert t2 in hook()
+        assert hook() == "" or t2 not in hook()  # una bloqueada se avisa una vez
+        # «esperar» termina cuando aparece algo para el orquestador.
+        t3 = b.agregar("Tres", "z")
+        b.poner_meta("supervisor_latido", time.time())
+        p = subprocess.Popen(py("flujo.py", "esperar", "--max-min", "1"), cwd=base, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        time.sleep(3)
+        assert p.poll() is None and os.path.exists(os.path.join(base, "estado", "esperando.json"))
+        b.actualizar(t3, estado="por_revisar")
+        out, _ = p.communicate(timeout=30)
+        assert p.returncode == 0 and "Hay trabajo para el orquestador" in out and t3 in out, out
+        assert not os.path.exists(os.path.join(base, "estado", "esperando.json"))
+        b.cerrar()
+        # Instalador: conserva lo que había, no duplica y saca el archivo de git.
+        ses = os.path.join(base, "sesion")
+        subprocess.run(["git", "init", "-q", ses], check=True, capture_output=True)
+        os.makedirs(os.path.join(ses, ".claude"))
+        json.dump({"permissions": {"allow": ["Bash(ls)"]},
+                   "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo otro"}]}]}},
+                  open(os.path.join(ses, ".claude", "settings.local.json"), "w"))
+        for _ in range(2):
+            cod, out = correr(base, "flujo.py", "orquestador", "--instalar", "--carpeta", ses)
+            assert cod == 0 and "Hook del orquestador" in out, out
+        a = json.load(open(os.path.join(ses, ".claude", "settings.local.json"), encoding="utf-8"))
+        cmds = [h["command"] for g in a["hooks"]["Stop"] for h in g["hooks"]]
+        assert a["permissions"] == {"allow": ["Bash(ls)"]} and cmds[0] == "echo otro", a
+        assert sum("hook-orquestador" in c for c in cmds) == 1, cmds
+        assert "/.claude/settings.local.json" in open(os.path.join(ses, ".git", "info", "exclude")).read()
+        cod, out = correr(base, "flujo.py", "revisar")
+        assert "orquestador autónomo: hook en" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def leer_base(base, sql):
     import sqlite3
     cx = sqlite3.connect(os.path.join(base, "flujo.db"))

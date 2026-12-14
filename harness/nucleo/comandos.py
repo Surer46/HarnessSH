@@ -32,8 +32,8 @@ def pendientes(base, cfg, datos):
     bloqueadas = [t for t in base.tareas("bloqueada", "fallida")
                   if not (t["tipo"] == "comando" and t["id"] in alimentan)]  # su error es el dato de otra tarea
     if revisar:
-        out.append(f"POR REVISAR ({len(revisar)}): lee la auditoría y el diff; luego «flujo.cmd veredicto <tarea> "
-                   "acepta|corrige|descarta \"motivo\"»")
+        out.append(f"POR REVISAR ({len(revisar)}): lee la auditoría y el diff y da tu veredicto ya, sin preguntar al "
+                   "usuario: «flujo.cmd veredicto <tarea> acepta|corrige|descarta \"motivo\"»")
         for t in revisar:
             aud = os.path.relpath(auditoria.ruta(repo, t["id"]), repo)
             stat = (auditoria._git(repo, "diff", "--shortstat", f"{rama_base}...{t.get('rama') or 'tarea/' + t['id']}")

@@ -21,7 +21,7 @@ una interfaz de terminal.
 | `harness/mecanico/` | El ejecutor mecánico: corre comandos sin IA (`mecanico_cli.py`), extrae la causa raíz de salidas largas (`extracto.py`) y arma tiras comparativas de capturas (`tira.py`) |
 | `harness/verificacion/` | La batería de pruebas del proyecto (`verificar.py`) |
 | `harness/interfaz/` | La interfaz de Textual (`app.py`) |
-| `harness/hooks/` | Hook de Claude Code que corta la muestra de imágenes (`limite_lecturas.py`) |
+| `harness/hooks/` | Hooks de Claude Code: la muestra de imágenes (`limite_lecturas.py`) y la autonomía del orquestador (`orquestador.py`: fin de turno y `esperar`) |
 | `config/` | Lo que leen las CLIs: instrucciones base (`instrucciones/base.md`) y el plugin «caveman» de AGY |
 | `docs/` | `INSTALAR.md` (instalar y usar), `flujo-autonomo.md` (el protocolo), `ARQUITECTURA.md` (cómo está hecho), `PLAN-mecanizacion.md` (próximo paso propuesto) |
 | `pruebas/` | Las pruebas del harness, con ejecutores falsos |

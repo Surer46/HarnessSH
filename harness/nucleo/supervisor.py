@@ -159,6 +159,7 @@ class Supervisor:
         self.detener_si_vacio = sup.get("detener_si_vacio", True)
         self.espera_cuota = float(sup.get("espera_cuota_min", 60)) * 60
         self.respaldo = sup.get("respaldo") or {}
+        self._ult_latido = 0.0
         self.entrada = os.path.join(self.datos, "entrada")
         lim = self.cfg.get("limites") or {}
         self.tope_tarea = lim.get("tokens_por_tarea", 500000) or None
@@ -410,6 +411,9 @@ class Supervisor:
     def paso(self):
         """Una vuelta: revisa lo que corre y reparte lo pendiente. Se puede llamar a mano (pruebas)."""
         with self.lock:
+            if time.time() - self._ult_latido >= 5:  # para el orquestador: «el supervisor está corriendo»
+                self._ult_latido = time.time()
+                self.db.poner_meta("supervisor_latido", self._ult_latido)
             self._importar_entrada()
             self._atender_pedidos()
             self._auditar()

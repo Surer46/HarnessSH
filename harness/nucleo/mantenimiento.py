@@ -123,6 +123,13 @@ def revisar():
             linea("ok" if os.path.isdir(os.path.join(repo, d)) else "aviso", f"variante {d}"
                   + ("" if os.path.isdir(os.path.join(repo, d)) else " (la carpeta no existe todavía)"))
 
+    from harness.hooks import orquestador
+    carpeta_orq = (cfg.get("orquestador") or {}).get("carpeta", "")
+    if carpeta_orq and orquestador.instalado(carpeta_orq):
+        linea("ok", f"orquestador autónomo: hook en {carpeta_orq}")
+    else:
+        linea("aviso", "la sesión del orquestador no tiene el hook que la mantiene autónoma (sin él puede detenerse a "
+                       "preguntar): «flujo.cmd orquestador --instalar --carpeta <carpeta de su sesión>»")
     sup = cfg.get("supervisor") or {}
     usa_mecanico = cfg.get("recetas") or any((e.get("cli") or "") == "mecanico" for e in sup.get("ejecutores") or [])
     if usa_mecanico and not (cfg.get("mecanico") or {}).get("permitidos"):

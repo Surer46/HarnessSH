@@ -31,6 +31,7 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   ├── harness/verificacion/verificar.py    la batería del proyecto (otro proceso)
   │
   ├── harness/hooks/limite_lecturas.py     hook de Claude Code: corta la muestra de imágenes
+  ├── harness/hooks/orquestador.py         hook de fin de turno y «esperar»: el orquestador no se detiene solo
   │
   └── harness/comun/                       ui.py (configuración, paleta, horario), estilo.py (dibujo), rutas.py
 ```
@@ -74,3 +75,6 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
 
   Un `settings.json` que todavía llame a esos hooks debe quitarlos. Lo que seguía haciendo falta pasó a
   `mantenimiento.py`.
+- **Vuelto en la 3.2.1:** lo que hacían `no-parar` y `aviso-fin` (que el orquestador no se detenga ni pregunte
+  mientras haya trabajo suyo, y que lo despierten), adaptado al supervisor: `hooks/orquestador.py`
+  (`flujo.cmd orquestador --instalar`, `flujo.cmd esperar`).

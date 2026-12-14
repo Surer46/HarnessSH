@@ -34,9 +34,10 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
    sin esta línea corre sola), `- Depende de:` y `- Ronda:` (agrupa tareas: el harness mantiene un resumen conjunto en
    `Auditorias/ronda-<fecha>-<ronda>.md`), seguido del prompt en un bloque ```text. El harness lo encola para ese
    ejecutor y lo lanza cuando esté libre. Un nombre de ejecutor que no existe se rechaza con el motivo
-   (`entrada/rechazadas/`). **Sin pedir visto bueno:** el orquestador elige y escribe las tareas (también las
-   correcciones) sin mostrarle el prompt al usuario. Solo le pregunta lo de «Cuándo se detiene y pasa a «Para ti»» y
-   las dudas que los datos del proyecto no resuelven.
+   (`entrada/rechazadas/`). **Sin pedir visto bueno:** el orquestador elige y escribe las tareas
+   (también las correcciones), revisa las auditorías y da los veredictos sin preguntar al usuario ni mostrarle el
+   prompt antes. Nunca pregunta «¿quieres que revise las auditorías?» ni «¿lanzo la siguiente?»: lo hace. Solo le
+   pregunta lo de «Cuándo se detiene y pasa a «Para ti»» y las dudas que los datos del proyecto no resuelven.
 2. **Lo que hace el harness solo:**
    - **Prepara el prompt.** Antepone las instrucciones base (`config/instrucciones/base.md`, con las lecciones
      aprobadas) y las del proyecto, y archiva el prompt tal cual se envía.
@@ -68,6 +69,23 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
 
 **A mano:** `flujo.cmd ejecutor --cli <cli> --bloque <B> --prompt <archivo>` corre un turno suelto y `flujo.cmd
 verificar` una batería suelta. Sirve para probar una CLI; el trabajo del proyecto va siempre por el ciclo de arriba.
+
+## El orquestador no se detiene solo
+
+Lo que en la 1.4.2 hacían `no_parar.py` y `avisar_fin.py`, adaptado al supervisor (`harness/hooks/orquestador.py`):
+
+- **Hook de fin de turno** (`flujo.cmd orquestador --instalar --carpeta <carpeta de su sesión>`, una vez por
+  proyecto). Al terminar cada turno, mira la base:
+  - si hay algo suyo (por revisar, una bloqueada nueva, la cola vacía), no lo deja terminar y le dice qué hacer, sin
+    preguntar al usuario;
+  - si el supervisor trabaja y no hay nada suyo, lo deja terminar solo si ya dejó corriendo `flujo.cmd esperar`;
+  - si hay tareas en cola y el supervisor no corre, le pide abrirlo.
+
+  Nunca lo retiene con pausa, en el horario de cierre ni en la segunda vuelta (lo que queda es del usuario y ya lo
+  dijo). Una bloqueada se le avisa una vez: si su decisión es del usuario, no lo retiene turno tras turno.
+- **Despertar:** `flujo.cmd esperar` en segundo plano. Termina cuando hay trabajo para el orquestador (o pausa) y su
+  salida lo resume: la sesión se despierta y sigue.
+- `flujo.cmd revisar` avisa si la sesión del orquestador no tiene el hook.
 
 ## La interfaz
 
