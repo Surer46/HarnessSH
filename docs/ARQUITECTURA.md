@@ -9,7 +9,12 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   │
   ├── harness/interfaz/app.py              muestra y manda (Textual); la lógica es del supervisor
   │
-  ├── harness/nucleo/supervisor.py         reparte, lanza, vigila, verifica, reintenta, audita, topes
+  ├── harness/nucleo/comandos.py           los comandos de la cola: pendientes, veredicto, publicar, cuota, ronda...
+  │
+  ├── harness/nucleo/supervisor.py         el bucle: reparte, lanza, vigila, verifica, reintenta, audita, topes
+  │     ├── tareas.py                      leer y encolar tareas (Markdown), ejecutores y sus nombres, la entrega
+  │     ├── cuota.py                       reconocer la falta de cuota y cuándo vuelve
+  │     ├── lecciones.py                   lecciones propuestas y su decisión
   │     ├── db.py                          cola, intentos, eventos, valores sueltos (SQLite)
   │     ├── auditoria.py                   la auditoría de cada tarea
   │     ├── recarga.py                     actualización en caliente
@@ -20,7 +25,8 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   ├── harness/ejecutores/ejecutor.py       un turno de un ejecutor (otro proceso por turno)
   │     └── adaptadores.py                 lo que cambia de una CLI a otra
   │
-  ├── harness/mecanico/                    comandos sin IA (mecanico_cli.py, lanzado como una CLI más) y extracto.py
+  ├── harness/mecanico/                    comandos sin IA (mecanico_cli.py, lanzado como una CLI más), extracto.py y
+  │                                        tira.py (tiras comparativas de capturas)
   │
   ├── harness/verificacion/verificar.py    la batería del proyecto (otro proceso)
   │
@@ -51,7 +57,7 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
 | Otro tope o límite | `limites` en `config.json`; se aplica en `supervisor.py` (`_revisar_topes_del_dia`, `_vigilar_turno`) |
 | Otra pestaña o panel | `harness/interfaz/app.py` (lee la base y los registros; no decide nada) |
 | Otra columna en la auditoría | `harness/nucleo/auditoria.py` (`armar`) |
-| Otro comando de `flujo.cmd` | `main()` de `supervisor.py` (cola, ejecutores), `mantenimiento.py` (diagnóstico, horario) o `SCRIPTS` en `flujo.py` |
+| Otro comando de `flujo.cmd` | `main()` de `comandos.py` (cola, ejecutores, cuota, rondas), `mantenimiento.py` (diagnóstico, horario) o `SCRIPTS` en `flujo.py` |
 
 ## Compatibilidad
 

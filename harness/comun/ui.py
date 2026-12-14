@@ -14,7 +14,7 @@ HERE = rutas.RAIZ  # carpeta del código del harness (donde está flujo.py), com
 # Datos del proyecto (config.json, flujo.db, estado/, logs/, uso-*.csv). Por omisión, junto al código; para otro
 # proyecto, la carpeta que diga la variable FLUJO_DATOS (la prepara «flujo.cmd nuevo-proyecto»).
 DATOS = os.path.abspath(os.environ.get("FLUJO_DATOS") or HERE)
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 # Copia portátil (extraída de un ZIP): lleva el archivo .portatil y crea su configuración sola al primer uso.
 PORTATIL = os.path.exists(os.path.join(HERE, ".portatil"))
 
@@ -317,6 +317,38 @@ def matar_arbol(proc):
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
     else:
         proc.terminate()
+
+
+def matar_lanzados_desde(proc, desde):
+    """Corta lo que la CLI lanzó desde el instante `desde` (un comando colgado), sin matar a la CLI: busca en el árbol
+    de procesos de `proc` los creados desde `desde` (quien llama lo pone después del primer evento de la CLI, así la
+    CLI misma nunca entra) y los detiene con los suyos. Devuelve cuántos cortó (0 si no
+    encontró ninguno o si el sistema no permite verlo: entonces quien llama decide cortar el turno entero)."""
+    import subprocess
+    import json as _json
+    if proc.poll() is not None or os.name != "nt":
+        return 0
+    ps = ("Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,"
+          "@{n='Creado';e={(($_.CreationDate.ToUniversalTime()) - [datetime]'1970-01-01').TotalSeconds}} "
+          "| ConvertTo-Json -Compress")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=30)
+        filas = _json.loads(r.stdout or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+    hijos = {}
+    creado = {}
+    for f in filas if isinstance(filas, list) else [filas]:
+        hijos.setdefault(f.get("ParentProcessId"), []).append(f.get("ProcessId"))
+        creado[f.get("ProcessId")] = f.get("Creado") or 0
+    raices, pila = [], [proc.pid]
+    while pila:  # baja por el árbol: el primero creado después de `desde` en cada rama es la raíz del comando
+        pid = pila.pop()
+        for h in hijos.get(pid, []):
+            (raices if creado.get(h, 0) >= desde else pila).append(h)
+    for pid in raices:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+    return len(raices)
 
 
 def pausar(motivo):

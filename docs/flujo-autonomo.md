@@ -31,7 +31,8 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
 
 1. **Escribir (un solo paso).** El orquestador deja un Markdown en `entrada/` con el título, `- Ejecutor:` (nombre o
    alias; sin esta línea, el primero libre), y si hace falta `- Modelo:`, `- Esfuerzo:`, `- Archivos:` (lo que toca;
-   sin esta línea corre sola) y `- Depende de:`, seguido del prompt en un bloque ```text. El harness lo encola para ese
+   sin esta línea corre sola), `- Depende de:` y `- Ronda:` (agrupa tareas: el harness mantiene un resumen conjunto en
+   `Auditorias/ronda-<fecha>-<ronda>.md`), seguido del prompt en un bloque ```text. El harness lo encola para ese
    ejecutor y lo lanza cuando esté libre. Un nombre de ejecutor que no existe se rechaza con el motivo
    (`entrada/rechazadas/`). **Sin pedir visto bueno:** el orquestador elige y escribe las tareas (también las
    correcciones) sin mostrarle el prompt al usuario. Solo le pregunta lo de «Cuándo se detiene y pasa a «Para ti»» y
@@ -60,7 +61,9 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
 
 **Emergencias** (la tarea sigue con su avance y no gasta un intento):
 - **Un ejecutor sin cuota a mitad:** su avance pasa a un commit provisional y la tarea pasa a otro ejecutor, sin
-  intervención.
+  intervención. Queda fuera hasta la hora que dijo la CLI (o `espera_cuota_min`), junto con los de su mismo
+  `proveedor`. Si nadie más tiene cuota, la tarea espera y sigue sola cuando vuelva: no hace falta un prompt de
+  reanudación. `flujo.cmd cuota` muestra cómo está cada uno.
 - **A mano:** `flujo.cmd asignar <tarea> <ejecutor> "motivo"`, o la tecla `e` en la interfaz.
 
 **A mano:** `flujo.cmd ejecutor --cli <cli> --bloque <B> --prompt <archivo>` corre un turno suelto y `flujo.cmd
@@ -96,8 +99,13 @@ Están en `config.json` → `limites`. Los ejecutores no los pueden cambiar:
 - **Tokens por tarea:** antes de lanzar; y a mitad del turno, con las CLIs que informan el consumo por partes.
 - **Tokens por día:** el total, y por ejecutor.
 - **Racha sin avance:** pausa tras varios intentos seguidos sin avance verificado.
-- **Imágenes por turno:** una muestra máxima.
+- **Imágenes por turno:** una muestra máxima. Para comparar capturas, `flujo.cmd tira` arma una sola imagen chica con la
+  misma zona de cada una, y el prompt apunta a ella.
+- **Comando colgado:** un comando de shell del ejecutor que pasa `max_min_comando` (10 min) se corta solo; la CLI sigue
+  su turno.
 - **Tiempo y reintentos:** tiempo máximo por intento y 2 reintentos.
+- **Aviso antes de lanzar:** si la tarea se ve cara para lo que le queda al ejecutor (imágenes de más, o un turno típico
+  suyo que no cabe en su tope del día). Avisa, no frena.
 
 Un consumo que la CLI no informa queda como «no reportado», nunca como 0 inventado. El detalle, y dónde no se puede
 imponer en código, está en `INSTALAR.md`.
@@ -168,8 +176,12 @@ Classic, donde un recorte puede esconder la causa. Ahí el ejecutor de IA corre 
 - Una tarea bloqueada por:
   - quedarse sin intentos;
   - un tope de tokens;
-  - falta de cuota en todos los ejecutores;
-  - un satélite que no respondió a tiempo.
+  - un satélite que no respondió a tiempo;
+  - un proyecto sin `verificacion.pruebas` (no se lanza: sin pruebas no se acepta nada).
+
+  La falta de cuota ya no bloquea: la tarea espera y sigue sola («ESPERAN CUOTA» en `pendientes`).
+- Una publicación que no subió: conflicto no trivial, credenciales, rama protegida, o la unión con lo último del
+  remoto no pasa las pruebas.
 - La pausa por varios intentos seguidos sin avance verificado (se reanuda con `p`).
 - Las lecciones propuestas (las decide el usuario).
 - Una prueba que no se puede correr por el entorno (escritorio bloqueado, hardware real).

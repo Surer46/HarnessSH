@@ -10,6 +10,9 @@ r"""Punto de entrada único del harness. Lo llama el flujo.cmd del proyecto.
   flujo.cmd nuevo-proyecto <carpeta> --nombre "..." --repo <repo>     datos de otro proyecto
   flujo.cmd uso [--dias 7]           tokens por día, ejecutor y tarea
   flujo.cmd pausa | reanudar | extension | fin-extension               horario nocturno (solo en el principal)
+  flujo.cmd cuota                    cuota de cada ejecutor: disponible o hasta cuándo no, último corte, consumo
+  flujo.cmd ronda <nombre>           resumen conjunto de las tareas de una ronda («- Ronda:» en la tarea)
+  flujo.cmd tira <salida.png> <imágenes...> [--recorte X,Y,AN,AL]       tira comparativa de capturas (sin IA)
   flujo.cmd ejecutor [...]           un turno de un ejecutor de IA
   flujo.cmd verificar [...]          una batería de verificación
   flujo.cmd pruebas [...]            pruebas del propio harness
@@ -35,7 +38,7 @@ SCRIPTS = {"ejecutor": "ejecutor", "verificar": "verificar", "app": "app"}
 MANTENIMIENTO = ("revisar", "nuevo-proyecto", "uso", "pausa", "reanudar", "extension", "fin-extension", "tablero")
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
               "ejecutor-agregar", "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar",
-              "leccion-descartar", "receta", "publicar", "satelite")
+              "leccion-descartar", "receta", "publicar", "satelite", "cuota", "ronda")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan): el punto de entrada y las
 # carpetas del código, la documentación, la configuración para las CLIs y las pruebas. Nunca datos de un proyecto.
 CARPETAS_ZIP = ("harness", "docs", "config", "pruebas")
@@ -166,6 +169,9 @@ def main():
         sys.exit(con_recarga("app", args[1:]))
     if nombre == "correr":
         sys.exit(con_recarga("supervisor", args))
+    if nombre == "tira":
+        from harness.mecanico import tira
+        sys.exit(tira.main(args[1:]))
     if nombre in MANTENIMIENTO:
         from harness.nucleo import mantenimiento
         sys.exit(mantenimiento.main(args))
@@ -178,7 +184,7 @@ def main():
         return
     if nombre not in SCRIPTS:
         sys.exit(f"«{nombre}» no es un comando del harness. Usa: {', '.join(sorted(set(SCRIPTS)))}, "
-                 f"{', '.join(SUPERVISOR)}, {', '.join(MANTENIMIENTO[:-1])}, pruebas, demo o empaquetar.")
+                 f"{', '.join(SUPERVISOR)}, {', '.join(MANTENIMIENTO[:-1])}, tira, pruebas, demo o empaquetar.")
     modulo = rutas.MODULOS[SCRIPTS[nombre]]
     sys.argv = [modulo] + args[1:]
     runpy.run_module(modulo, run_name="__main__", alter_sys=True)

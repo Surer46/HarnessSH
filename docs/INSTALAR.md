@@ -81,10 +81,11 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 
 | Para | Comando |
 |---|---|
-| Crear y asignar una tarea (un solo paso) | dejar un `.md` en `<datos>\entrada\`: `# Título`, `- Ejecutor:`, `- Modelo:`, `- Esfuerzo:`, `- Archivos:` y el prompt en un bloque ```text. Sin `Ejecutor`, el primero libre |
+| Crear y asignar una tarea (un solo paso) | dejar un `.md` en `<datos>\entrada\`: `# Título`, `- Ejecutor:`, `- Modelo:`, `- Esfuerzo:`, `- Archivos:` y el prompt en un bloque ```text. Sin `Ejecutor`, el primero libre. Sin `verificacion.pruebas` en el proyecto, una tarea de IA no se lanza (se bloquea con el motivo): sin pruebas no se acepta nada y el turno se gastaría |
+| Agrupar tareas en una ronda | `- Ronda: R3` en cada tarea. El harness mantiene `Auditorias/ronda-<fecha>-R3.md`: una fila por tarea (estado, ejecutor, intentos, tokens, cambios y su auditoría) y cuántas faltan. `pendientes` muestra el avance; `flujo.cmd ronda R3` lo pone al día. El veredicto sigue yendo en la auditoría de cada tarea |
 | Lo mismo desde la terminal | `flujo.cmd entrada <archivo.md>` o `flujo.cmd tarea "título" --desc "..." --ejecutor Gemini --archivos src/a.py` |
 | Emergencia: pasar una tarea a otro ejecutor | `flujo.cmd asignar T003 Claude "motivo"`. Si corre, se detiene limpio y su avance (commit provisional en `tarea/T003`) pasa al otro; no gasta intento. `cualquiera` en lugar del nombre: el que convenga |
-| Ejecutor sin cuota | automático: su avance pasa a otro (`respaldo` en config.json) y él queda fuera `espera_cuota_min`; `flujo.cmd reactivar <ejecutor>` lo regresa antes |
+| Ejecutor sin cuota | automático: su avance pasa a otro (`respaldo` en config.json). Queda fuera hasta la hora que dijo la CLI («try again in 2h», «resets at 3pm», «retry-after»); si no la dijo, `espera_cuota_min`. Los ejecutores con el mismo `proveedor` (la misma cuenta) quedan fuera juntos. Si nadie más tiene cuota, la tarea no se bloquea: espera y sigue sola cuando vuelva, desde su rama con el avance (sin prompt de reanudación). `flujo.cmd cuota` muestra cada ejecutor (con cuota o hasta cuándo no, si lo dijo la CLI o es estimado, último corte, consumo de hoy contra su tope); `flujo.cmd reactivar <ejecutor>` lo regresa antes. Antes de lanzar, avisa si la tarea se ve cara para lo que le queda al ejecutor (imágenes de más, o un turno típico suyo que no cabe en su tope del día) |
 | Qué necesita de mí (lo primero en cada sesión) | `flujo.cmd pendientes`: qué revisar (con su auditoría y el tamaño del diff), qué está bloqueado, si hay lecciones esperando y si la cola quedó vacía (hay que planear). Unas líneas: no hace falta leer el tablero ni los registros |
 | Ver la cola | `flujo.cmd cola` |
 | Auditoría de una tarea | automática al quedar «por revisar», «bloqueada» o «aceptada»: `Auditorias/auditoria-<fecha>-<tarea>.md` en el repo del proyecto, con estado y motivo, rama y commit, cada intento (ejecutor, modelo, resultado, duración, tokens o «no reportado», verificación), `git diff --stat`, permisos negados, DECISIÓN/DUDA/PENDIENTE del ejecutor y los prompts enviados. **El orquestador no crea otra auditoría ni la reescribe a mano:** lee la existente y deja su veredicto con el comando de abajo. `flujo.cmd auditoria T003` la regenera y dice dónde está |
@@ -107,11 +108,12 @@ herramienta y el resumen final). La salida completa queda en `logs/`.
 |---|---|
 | Que corra comandos | Una tarea con `- Tipo: comando` y los pasos en un bloque ```bash (uno por renglón). Si cambia archivos, se verifica y queda «por revisar»; si no, queda hecha, o «fallida» con el error como resultado |
 | Que una tarea de IA reciba el resultado | `- Depende de: T012`: espera a que termine y recibe el extracto en su prompt (no repite el comando). Si depende de una de IA, parte de su rama |
+| Comparar capturas sin abrirlas todas | `flujo.cmd tira <salida.png> <imágenes...> --recorte X,Y,ANCHO,ALTO [--alto 360] [--etiquetas "antes,después"]`: una imagen chica con la misma zona de cada captura, lado a lado y con su nombre. El prompt apunta a la tira y el ejecutor abre una imagen en vez de varias (necesita Pillow) |
 | Que la IA empiece con datos | `- Contexto: git log -5 --oneline; pytest --co -q` (o nombres de recetas): el mecánico lo corre antes y el resultado llega en el prompt |
 | Secuencias con nombre | `recetas` en `config.json`: `{"limpiar": ["cmake --build build --target clean"]}`; `flujo.cmd receta limpiar` o `- Receta: limpiar` |
 | No repetir lo que ya corrió | Caché **por receta** (desactivada por omisión): `{"pasos": [...], "cache": {"incluye": [".godot/", "env:GODOT_BIN"]}}`. La clave es pasos + árbol de la rama base + lo declarado en `incluye` |
 | Formato y lint sin reintentar con IA | `verificacion.arreglos`: `["ruff format ."]`. Corre antes de compilar y probar; lo que cambie entra en el commit |
-| Seguridad | Los comandos salen solo de `entrada/`, de `flujo.cmd` o de `config.json`, nunca de un ejecutor de IA. `mecanico.prohibidos` trae por omisión `git push`, instalaciones y descargas. Con `mecanico.permitidos`, solo pasa lo que coincida |
+| Seguridad | Los comandos salen solo de `entrada/`, de `flujo.cmd` o de `config.json`, nunca de un ejecutor de IA, y corren en el worktree del mecánico. **No es un aislamiento:** corren con tus permisos. `mecanico.prohibidos` trae por omisión una red mínima (`git push`, `git reset --hard`, `git clean`, borrados recursivos, instalaciones, descargas, apagar). Para cerrarlo de verdad, `mecanico.permitidos`: solo pasa lo que coincida y todo lo demás se niega; `flujo.cmd revisar` avisa si el proyecto usa el mecánico sin esa lista |
 
 El tablero muestra cuántas corridas hizo el mecánico hoy y cuánto tiempo, con 0 tokens.
 
@@ -155,7 +157,8 @@ valida y lo aplica sin detener a nadie. Si un satélite usa otra versión princi
 ### Publicar en GitHub (opcional, por proyecto)
 
 **Viene desactivado.** Se configura en la interfaz con la tecla `g`, o con `publicar` en `config.json`:
-`{"activo": true, "remoto": "origin", "rama": "main", "incluir_registros": true}`. Con la tecla `g` se puede escribir
+`{"activo": true, "remoto": "origin", "rama": "main", "incluir_registros": true, "verificar_integracion": true,
+"union": ["*.md", "*.txt"]}`. Con la tecla `g` se puede escribir
 la dirección del repositorio si el proyecto todavía no la tiene.
 
 **Cuándo sube algo:** solo si está activo, el proyecto tiene ese remoto en git y la tarea pasó todo: pruebas,
@@ -163,9 +166,14 @@ auditoría y el veredicto `acepta` del orquestador (o tuyo con `v`).
 
 **Qué hace, en un worktree propio** (tu carpeta de trabajo no se toca):
 1. trae lo último del remoto;
-2. une la rama de la tarea (`merge --no-ff`);
-3. agrega en otro commit su prompt y su auditoría;
-4. sube. Si el remoto avanzó mientras tanto, lo intenta una vez más.
+2. une la rama de la tarea (`merge --no-ff`). **Conflictos triviales:** en los archivos de `union` (`*.md` y `*.txt`
+   por omisión), si en cada choque los dos lados solo agregaron renglones en el mismo punto (dos secciones nuevas al
+   final de `DECISIONES.md`), se quedan ambos. Cualquier otro conflicto no se toca;
+3. **si el remoto traía algo que la tarea no tenía** (otra tarea integrada mientras tanto), corre otra vez las pruebas
+   del proyecto sobre la unión. Cada tarea pasó sola, pero la combinación no se había probado. Si fallan, no sube: queda
+   «sin publicar» con el motivo (`verificar_integracion: false` lo apaga). Esto cuesta tiempo, no tokens;
+4. agrega en otro commit su prompt y su auditoría (y el resumen de su ronda, si tiene);
+5. sube. Si el remoto avanzó mientras tanto, lo intenta una vez más.
 
 **Qué nunca hace:**
 - **Forzar.** Un conflicto o un rechazo (credenciales, rama protegida) deja la tarea aceptada pero «sin publicar», con
@@ -216,6 +224,7 @@ Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.
 | Tokens por día de un ejecutor | `tokens_por_dia_ejecutor`: `{"Gemini": 1500000}` | Ese ejecutor queda fuera hasta mañana y sus tareas pasan a otro |
 | Intentos seguidos sin avance verificado | `intentos_sin_avance` (4) | Pausa y aviso en «Para ti»; `p` reanuda |
 | Muestra de imágenes por turno | `imagenes_por_turno` (5; 0 = sin límite) | Se corta el turno; en Claude, un hook niega la lectura de más antes de que ocurra |
+| Comando colgado del ejecutor | `max_min_comando` (10; 0 = sin límite) | Un comando de shell del ejecutor que pasa ese tiempo (un Godot que nunca cierra) se corta solo, sin cortar a la CLI: recibe el error y sigue su turno. Queda en la auditoría y en los eventos. Si no se puede cortar solo el comando, se detiene el turno. No aplica al mecánico ni a los comandos en segundo plano |
 | Tiempo y reintentos | `supervisor.max_min_tarea`, `supervisor.max_intentos` | Se detiene limpio / pasa a «Para ti» |
 
 Dónde no se puede imponer en código:

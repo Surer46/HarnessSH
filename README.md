@@ -16,9 +16,9 @@ una interfaz de terminal.
 |---|---|
 | `flujo.py`, `flujo.cmd` | Punto de entrada único: todos los comandos pasan por aquí |
 | `harness/comun/` | Configuración, paleta y horario (`ui.py`), dibujo en la terminal (`estilo.py`), rutas (`rutas.py`) |
-| `harness/nucleo/` | El supervisor (`supervisor.py`), la cola en SQLite (`db.py`), las auditorías (`auditoria.py`), la actualización en caliente (`recarga.py`), el mantenimiento: diagnóstico, uso y horario (`mantenimiento.py`), la publicación en GitHub (`publicar.py`) y los satélites del mini harness (`satelites.py`) |
+| `harness/nucleo/` | El supervisor (`supervisor.py`, el bucle), sus comandos (`comandos.py`), las tareas en Markdown (`tareas.py`), la cuota (`cuota.py`), las lecciones (`lecciones.py`), la cola en SQLite (`db.py`), las auditorías (`auditoria.py`), la actualización en caliente (`recarga.py`), el mantenimiento: diagnóstico, uso y horario (`mantenimiento.py`), la publicación en GitHub (`publicar.py`) y los satélites del mini harness (`satelites.py`) |
 | `harness/ejecutores/` | Un turno de un ejecutor (`ejecutor.py`), un adaptador por CLI (`adaptadores.py`) y la CLI falsa (`falso_cli.py`) |
-| `harness/mecanico/` | El ejecutor mecánico: corre comandos sin IA (`mecanico_cli.py`) y extrae la causa raíz de salidas largas (`extracto.py`) |
+| `harness/mecanico/` | El ejecutor mecánico: corre comandos sin IA (`mecanico_cli.py`), extrae la causa raíz de salidas largas (`extracto.py`) y arma tiras comparativas de capturas (`tira.py`) |
 | `harness/verificacion/` | La batería de pruebas del proyecto (`verificar.py`) |
 | `harness/interfaz/` | La interfaz de Textual (`app.py`) |
 | `harness/hooks/` | Hook de Claude Code que corta la muestra de imágenes (`limite_lecturas.py`) |

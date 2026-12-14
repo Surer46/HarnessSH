@@ -10,6 +10,7 @@ Instrucciones dentro del prompt (un renglón cada una, opcionales):
   FALSO: rompe <ruta>     escribe «ROTO» en ese archivo (para que fallen las pruebas del proyecto)
   FALSO: sin-cuota [nombre]   a mitad del turno se queda «sin cuota» (429), solo si es ese ejecutor
                           (FLUJO_EJECUTOR, lo pone el supervisor); sin nombre, cualquiera
+  FALSO: cuota-vuelve <min>   con sin-cuota, el mensaje dice cuándo vuelve («try again in <min> minutes»)
   FALSO: segundos <n>     duración aproximada del turno (por omisión 6)
   FALSO: imagenes <n>     lee n imágenes (para probar la muestra máxima)
   FALSO: leccion <texto>  propone esa lección en su entrega
@@ -86,7 +87,9 @@ def main():
         cuota = ins.get("sin-cuota")
         if "sin-cuota" in ins and (not cuota or cuota.lower() == os.environ.get("FLUJO_EJECUTOR", "").lower()):
             e(tipo="texto", texto="Error: Quota exceeded for this model (429 RESOURCE_EXHAUSTED).")
-            e(tipo="fin", status="CUOTA", respuesta="Quota exceeded (429)", uso={}, duracion=round(time.time() - t0, 2),
+            vuelve = ins.get("cuota-vuelve")
+            e(tipo="fin", status="CUOTA", uso={}, duracion=round(time.time() - t0, 2),
+              respuesta="Quota exceeded (429)" + (f". Please try again in {vuelve} minutes." if vuelve else ""),
               conv=conv)
             sys.exit(4)
 

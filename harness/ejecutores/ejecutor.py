@@ -355,7 +355,36 @@ def footer(ok, status, code, duration, tools, usage, resp_rel, diff=None, negado
 
 def nuevo_acc(conv=""):
     return {"conv_id": conv, "status": "SIN_RESULTADO", "response": "", "usage": {}, "duration": 0.0, "tools": 0,
-            "diff": {}, "snap": {}, "edits": {}, "descs": {}, "negados": [], "base": {}, "fondo": {}}
+            "diff": {}, "snap": {}, "edits": {}, "descs": {}, "negados": [], "base": {}, "fondo": {},
+            "comandos": {}, "cortados": []}
+
+
+# Guardián de comandos colgados («limites.max_min_comando» de config.json; 0 = sin límite). Un comando de shell del
+# ejecutor que pasa ese tiempo (un Godot que nunca cierra, SXGPC 2026-12) se corta solo: la CLI recibe el error y sigue
+# su turno. Si no se puede cortar solo el comando, se detiene el turno entero con el motivo.
+MAX_MIN_COMANDO = 10
+
+
+def vigilar_comandos(acc, scr):
+    if not MAX_MIN_COMANDO or "proc" not in acc:
+        return
+    ahora = time.time()
+    for cid, (inicio, desc) in list(acc["comandos"].items()):
+        if ahora - inicio < MAX_MIN_COMANDO * 60:
+            continue
+        acc["comandos"].pop(cid, None)
+        motivo = f"comando colgado más de {MAX_MIN_COMANDO:g} min: {fit(desc, 80)}"
+        acc["cortados"].append(motivo)
+        # Desde 2 s antes del anuncio (algunas CLIs lanzan el comando antes de anunciarlo), pero nunca antes del primer
+        # evento de la CLI: la CLI ya existía entonces, así que no se corta a sí misma.
+        desde = max(inicio - 2, acc.get("t_primer_evento") or inicio)
+        if ui.matar_lanzados_desde(acc["proc"], desde):
+            scr.line(f"  {ui.c('aviso')}⏹ Cortado{R}  {ui.c('texto')}{motivo}{R}")
+        else:
+            acc["detener"] = motivo
+            scr.set("comando", f"Deteniendo: {motivo}")
+            ui.matar_arbol(acc["proc"])
+            return
 
 
 # ----------------------------------------------------------------------------------------------- medición de cambios
@@ -471,6 +500,7 @@ def procesar(ad, ev, scr, acc):
         else:
             scr.line(f"  {ui.c('tenue')}{fit(texto, cols() - 4)}{R}")
         return
+    acc.setdefault("t_primer_evento", time.time())
     for n in ad.traducir(ev):
         t = n["t"]
         if t == "init":
@@ -485,6 +515,9 @@ def procesar(ad, ev, scr, acc):
                 if n.get("id") is not None:
                     padre["hijos"].add(n["id"])
                 continue
+            if (label == "Comando" and not n.get("fondo") and ad.clave != "mecanico" and padre is None
+                    and n.get("id") is not None):
+                acc["comandos"][n["id"]] = (time.time(), describir(params))  # para el guardián de colgados
             if label == "Agente" or n.get("fondo"):
                 acc["fondo"][n["id"]] = {"tipo": "Subagente" if label == "Agente" else "Comando",
                                          "nombre": str(params.get("description") or describir(params)),
@@ -522,6 +555,7 @@ def procesar(ad, ev, scr, acc):
                 acc["edits"][n["id"]] = path
             scr.tool(label, sym, col, describir(params))
         elif t == "tool_fin":
+            acc["comandos"].pop(n["id"], None)
             f = acc["fondo"].get(n["id"])
             if f is not None and not f["persiste"]:
                 f["fin"] = time.time()  # un comando en segundo plano sigue hasta el final del turno
@@ -669,6 +703,8 @@ def main():
     args = ap.parse_args()
     adaptadores.LIMITE_IMAGENES = int((cfg.get("limites") or {}).get("imagenes_por_turno",
                                                                       adaptadores.LIMITE_IMAGENES) or 0)
+    global MAX_MIN_COMANDO
+    MAX_MIN_COMANDO = float((cfg.get("limites") or {}).get("max_min_comando", MAX_MIN_COMANDO) or 0)
     repo = os.path.abspath(args.repo) if args.repo else cfg.get("repo", "")
     REPO_PREFIX = repo
     ui.init_terminal()
@@ -741,6 +777,8 @@ def main():
                 acc["detener"] = motivo
                 scr.set("comando", f"Deteniendo: {motivo}")
                 ui.matar_arbol(acc["proc"])
+            else:
+                vigilar_comandos(acc, scr)
 
     scr.on_tick = latido
     th = threading.Thread(target=scr.run, daemon=True)
@@ -812,7 +850,7 @@ def main():
                    "exit_code": proc.returncode, "respuesta": resp_path, "log": raw_path,
                    "cambios": cambios if cambios is not None else
                    {k: {"añadidas": v[0], "quitadas": v[1]} for k, v in acc["diff"].items()},
-                   "negados": acc["negados"], "uso_reportado": bool(usage),
+                   "negados": acc["negados"], "comandos_cortados": acc["cortados"], "uso_reportado": bool(usage),
                    "fin": datetime.datetime.now().isoformat(timespec="seconds")}, f, ensure_ascii=False, indent=2)
     # El latido se borra recién con el resultado escrito: quien siga este turno por archivos (un supervisor que se
     # reinició) nunca ve un momento sin latido ni resultado (antes lo daba por muerto mientras se medían los cambios).

@@ -123,6 +123,11 @@ def revisar():
             linea("ok" if os.path.isdir(os.path.join(repo, d)) else "aviso", f"variante {d}"
                   + ("" if os.path.isdir(os.path.join(repo, d)) else " (la carpeta no existe todavía)"))
 
+    sup = cfg.get("supervisor") or {}
+    usa_mecanico = cfg.get("recetas") or any((e.get("cli") or "") == "mecanico" for e in sup.get("ejecutores") or [])
+    if usa_mecanico and not (cfg.get("mecanico") or {}).get("permitidos"):
+        linea("aviso", "el mecánico corre comandos con tus permisos y solo una lista mínima de prohibidos: define "
+                       "«mecanico.permitidos» para negar todo lo que no esté en ella")
     est = os.path.join(ui.DATOS, "estado")
     for path in glob.glob(os.path.join(est, "*.vivo.json")):
         viejo = time.time() - os.path.getmtime(path) > VIVO_VIEJO

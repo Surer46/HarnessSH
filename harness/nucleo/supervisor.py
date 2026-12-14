@@ -19,8 +19,10 @@ archivados) y el supervisor lo toma, lo encola para ese ejecutor y lo lanza cuan
   ```
 
 Emergencia por cuota: si un ejecutor se queda sin cuota a mitad de una tarea, su avance se guarda en la rama de la
-tarea (commit provisional), el ejecutor queda fuera «espera_cuota_min» y la tarea pasa a otro ejecutor («respaldo» de
-config.json, o cualquier otro), sin contar como intento fallido. Es la única reasignación que hace el harness solo.
+tarea (commit provisional), el ejecutor queda fuera hasta la hora que dijo la CLI (si no la dijo, «espera_cuota_min»;
+cuota.py) junto con los de su mismo «proveedor», y la tarea pasa a otro ejecutor («respaldo» de config.json, o
+cualquier otro), sin contar como intento fallido. Si nadie más tiene cuota, la tarea espera y sigue sola cuando vuelva.
+Es la única reasignación que hace el harness solo.
 
 Emergencia a mano (mismo mecanismo, el ejecutor anterior sigue disponible):
   flujo.cmd asignar T003 Claude ["motivo"]    el orquestador: un comando, una línea de respuesta
@@ -29,8 +31,8 @@ Si la tarea corre, se detiene limpio, su avance va a un commit provisional y la 
 solo cambia de ejecutor. Desde la línea de comandos queda como pedido en la base y el supervisor lo atiende en segundos.
 
 config.json -> "supervisor" (todo opcional):
-  "ejecutores": [{"nombre": "Gemini", "cli": "gemini", "modelo": "...", "esfuerzo": "..."}, ...]
-                (por omisión, uno por cada CLI de "ejecutores")
+  "ejecutores": [{"nombre": "Gemini", "cli": "gemini", "modelo": "...", "esfuerzo": "...", "proveedor": "..."}, ...]
+                (por omisión, uno por cada CLI de "ejecutores"; los del mismo «proveedor» comparten la cuota)
   "max_intentos": 3          1 intento + 2 reintentos
   "max_min_tarea": 60        tiempo máximo de un intento; al vencer, se detiene limpio
   "rama_base": "main"        de dónde sale la rama de cada tarea (tarea/<id>)
@@ -52,9 +54,10 @@ config.json -> "limites" (topes en código; los agentes no los pueden cambiar: c
                                   pruebas) pausan el harness y lo pasan a «Para ti». Las emergencias no cuentan.
   "imagenes_por_turno": 5         muestra máxima de imágenes por turno (ejecutor.py corta el turno al pasarla; en Claude
                                   un hook la niega antes). 0 = sin límite.
+  "max_min_comando": 10           un comando de shell del ejecutor que pasa este tiempo se corta solo (la CLI sigue su
+                                  turno); 0 = sin límite.
 Un intento sin consumo informado cuenta como 0 para los topes: el harness lo marca «no reportado» y no lo inventa.
 """
-import argparse
 import datetime
 import glob
 import hashlib
@@ -70,219 +73,12 @@ from harness.comun import rutas, ui
 from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
+from harness.nucleo.cuota import RE_IMAGEN, es_sin_cuota, hasta_de_cuota
+from harness.nucleo.lecciones import anotar_leccion
+from harness.nucleo.tareas import (INSTRUCCION_ENTREGA, NADA, encolar, entrega_de, entrega_del_registro,
+                                   leer_tarea_md, recortar_texto, resolver_ejecutor, satelites_de, slug)
 
 PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "falso": "falso"}
-INSTRUCCION_ENTREGA = ("Al terminar, escribe al final de tu respuesta exactamente tres renglones, uno cada uno:\n"
-                       "DECISIÓN: <la decisión principal que tomaste>\nDUDA: <lo que no pudiste resolver, o «ninguna»>\n"
-                       "PENDIENTE: <lo que queda por hacer, o «nada»>\n"
-                       "No hagas commit ni cambies de rama: el harness integra y verifica.\n"
-                       "Si hay muchas imágenes o archivos parecidos: cuéntalos, revisa una muestra de 5 como máximo y "
-                       "amplía solo si lo justificas en DUDA.")
-RE_ENTREGA = re.compile(r"^\s*(DECISI[OÓ]N|DUDA|PENDIENTE|LECCI[OÓ]N)\s*:\s*(.+)$", re.M | re.I)
-NADA = {"ninguna", "ninguno", "nada", "-", "—", "no", "n/a"}
-MAX_TRASPASO = 700  # caracteres del resumen de un fallo que pasan al siguiente intento
-# Señales de falta de cuota en el estado o la respuesta de una CLI (Gemini/agy, Claude Code, OpenCode...).
-RE_CUOTA = re.compile(r"quota|cuota|rate.?limit|\b429\b|usage limit|resource.?exhausted|credit balance|"
-                      r"limit reached|límite de uso", re.I)
-
-
-def es_sin_cuota(status, texto=""):
-    status = (status or "").upper()
-    if status == "SUCCESS":
-        return False
-    return status in ("CUOTA", "QUOTA", "RATE_LIMIT") or bool(RE_CUOTA.search(texto or ""))
-
-
-CLAVES_MD = {"ejecutor": "ejecutor", "modelo": "modelo", "esfuerzo": "esfuerzo", "archivos": "archivos",
-             "prioridad": "prioridad", "intentos": "max_intentos", "titulo": "titulo", "título": "titulo",
-             "tipo": "tipo", "depende de": "depende", "depende": "depende", "contexto": "contexto",
-             "receta": "receta", "verificar": "verificar"}
-BLOQUE_COMANDOS = r"```(?:bash|sh|shell|powershell|ps1|cmd|bat)\s*\n(.*?)\n```"
-
-
-def leer_tarea_md(texto):
-    """Tarea escrita por el orquestador: título (# ...), datos (- Clave: valor) y el prompt en un bloque ```text.
-    Una tarea de «- Tipo: comando» la corre el mecánico (sin IA): sus pasos van en un bloque ```bash (uno por
-    renglón) o salen de una «- Receta:» de config.json."""
-    m = re.search(r"```text\s*\n(.*?)\n```", texto, re.S)
-    c = re.search(BLOQUE_COMANDOS, texto, re.S)
-    marca = min((x.start() for x in (m, c) if x), default=len(texto))
-    cab = texto[:marca]
-    t = {"descripcion": m.group(1).strip() if m else "", "archivos": [], "prioridad": 0, "tipo": "ia"}
-    if c:
-        t["pasos"] = [x.strip() for x in c.group(1).splitlines() if x.strip() and not x.strip().startswith("#")]
-    tit = re.search(r"^#\s+(.+)$", cab, re.M)
-    if tit:
-        t["titulo"] = tit.group(1).strip()
-    for k, v in re.findall(r"^\s*[-*]\s*([^:\n]+?)\s*:\s*(.*)$", cab, re.M):
-        clave = CLAVES_MD.get(k.strip().lower())
-        if not clave or not v.strip():
-            continue
-        if clave in ("archivos", "depende"):
-            t[clave] = [x.strip() for x in re.split(r"[,\s]+", v) if x.strip()]
-        elif clave in ("prioridad", "max_intentos"):
-            t[clave] = int(v.strip())
-        elif clave == "contexto":
-            t[clave] = [x.strip() for x in v.split(";") if x.strip()]
-        elif clave == "verificar":
-            t[clave] = v.strip().lower() not in ("no", "false", "0")
-        elif clave == "tipo":
-            t[clave] = "comando" if v.strip().lower() in ("comando", "mecanico", "mecánico") else "ia"
-        else:
-            t[clave] = v.strip()
-    if not t.get("titulo"):
-        raise ValueError("falta el título (# ...)")
-    if t["tipo"] == "comando":
-        if not t.get("pasos") and not t.get("receta"):
-            raise ValueError("una tarea de comando necesita un bloque ```bash con los pasos o una «- Receta:»")
-    elif not t["descripcion"]:
-        raise ValueError("falta el bloque ```text con el prompt")
-    return t
-
-
-# ----------------------------------------------------------------------------------------------- mecánico
-PROHIBIDOS_MECANICO = ("*git push*", "*rm -rf /*", "*pip install*", "*npm install*", "*curl *", "*wget *",
-                       "*invoke-webrequest*", "*shutdown*", "*format c:*", "*del /s*c:\\*")
-
-
-def receta(cfg, nombre):
-    """(pasos, cache, verificar) de una receta de config.json. Acepta la forma corta: una lista de pasos."""
-    r = (cfg.get("recetas") or {}).get(nombre)
-    if r is None:
-        raise ValueError(f"no hay una receta «{nombre}» (hay: {', '.join(cfg.get('recetas') or {}) or 'ninguna'})")
-    if isinstance(r, list):
-        return list(r), None, False
-    return list(r.get("pasos") or []), r.get("cache"), bool(r.get("verificar", False))
-
-
-def revisar_pasos(cfg, pasos):
-    """Los comandos del mecánico solo salen del orquestador o de config.json, nunca de un ejecutor de IA; aun así,
-    se revisan contra «mecanico.prohibidos» (y «mecanico.permitidos», si la hay). Devuelve el primer paso no permitido."""
-    import fnmatch
-    mec = cfg.get("mecanico") or {}
-    prohibidos = [x.lower() for x in (mec.get("prohibidos") or PROHIBIDOS_MECANICO)]
-    permitidos = [x.lower() for x in (mec.get("permitidos") or [])]
-    for paso in pasos:
-        p = paso.lower()
-        if any(fnmatch.fnmatch(p, x) for x in prohibidos):
-            return paso
-        if permitidos and not any(fnmatch.fnmatch(p, x) for x in permitidos):
-            return paso
-    return None
-
-
-def encolar(base, cfg, t, max_intentos=3, id=None):
-    """Encola una tarea leída de entrada/ (o armada por un comando): resuelve recetas, revisa los pasos del mecánico y
-    convierte el «Contexto» en una tarea de comando previa de la que depende. Devuelve el id."""
-    t = dict(t)
-    if t.get("receta"):
-        pasos, cache, verificar = receta(cfg, t["receta"])
-        t.setdefault("pasos", pasos)
-        t.setdefault("cache", cache)
-        t.setdefault("verificar", verificar)
-    depende = list(t.get("depende") or [])
-    for d in depende:
-        if not base.tarea(d):
-            raise ValueError(f"depende de {d}, que no existe")
-    if t.get("contexto"):  # comandos (o recetas) que el mecánico corre antes; el resultado llega al prompt
-        pasos = []
-        for x in t["contexto"]:
-            pasos += receta(cfg, x)[0] if x in (cfg.get("recetas") or {}) else [x]
-        malo = revisar_pasos(cfg, pasos)
-        if malo:
-            raise ValueError(f"comando no permitido para el mecánico: «{malo}»")
-        ctx = base.agregar(f"Contexto para: {t['titulo']}", "", [f".contexto/{time.time_ns()}"], t.get("prioridad", 0),
-                           max_intentos=1, tipo="comando", pasos=pasos, verificar=False)
-        depende.append(ctx)
-    if t.get("tipo") == "comando":
-        malo = revisar_pasos(cfg, t.get("pasos") or [])
-        if malo:
-            raise ValueError(f"comando no permitido para el mecánico: «{malo}»")
-        return base.agregar(t["titulo"], t.get("descripcion", ""), t.get("archivos") or [], t.get("prioridad", 0),
-                            max_intentos=1, tipo="comando", depende=depende, pasos=t["pasos"], cache=t.get("cache"),
-                            verificar=t.get("verificar", True))
-    return base.agregar(t["titulo"], t["descripcion"], t.get("archivos") or [], t.get("prioridad", 0),
-                        t.get("ejecutor"), t.get("max_intentos", max_intentos), id=id, modelo=t.get("modelo"),
-                        esfuerzo=t.get("esfuerzo"), depende=depende)
-
-
-def nombres_ejecutores(cfg):
-    sup = cfg.get("supervisor") or {}
-    confs = sup.get("ejecutores") or [{"nombre": c.get("nombre", k), "cli": k}
-                                      for k, c in (cfg.get("ejecutores") or {}).items()]
-    return [(c["nombre"], c["cli"]) for c in confs] + [(x["nombre"], "satelite") for x in satelites_de(cfg)]
-
-
-def satelites_de(cfg):
-    """Los satélites registrados en el principal: [{"nombre": "Ana", "alias": [...]}]."""
-    if (cfg.get("rol") or "principal") != "principal":
-        return []
-    return [x for x in (cfg.get("satelites") or []) if x.get("nombre")]
-
-
-def resolver_ejecutor(cfg, nombre):
-    """Nombre del ejecutor tal como está en la configuración (acepta el nombre o la CLI, sin importar mayúsculas)."""
-    if not nombre:
-        return None
-    for n, cli in nombres_ejecutores(cfg):
-        if nombre.strip().lower() in (n.lower(), cli.lower()) and cli != "satelite":
-            return n
-    for x in satelites_de(cfg):  # un satélite por su nombre o cualquiera de sus alias
-        if nombre.strip().lower() in [x["nombre"].lower()] + [a.lower() for a in x.get("alias") or []]:
-            return x["nombre"]
-    raise ValueError(f"no hay un ejecutor «{nombre}» (hay: {', '.join(n for n, _ in nombres_ejecutores(cfg))})")
-
-
-def slug(s):
-    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "x"
-
-
-def recortar_texto(texto, n=MAX_TRASPASO):
-    """Para dárselo a un modelo: el final (donde suelen estar los errores), con aviso de lo omitido."""
-    texto = (texto or "").strip()
-    if len(texto) <= n:
-        return texto
-    return f"[… {len(texto) - n} caracteres omitidos]\n" + texto[-n:]
-
-
-def entrega_del_registro(log, cola=256 * 1024):
-    """Respaldo: DECISIÓN/DUDA/PENDIENTE en los textos del final del registro del turno (algunas CLIs los dejan en un
-    mensaje anterior y la respuesta final es solo «Listo»)."""
-    try:
-        with open(log, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - cola))
-            crudo = f.read().decode("utf-8", "replace")
-    except (OSError, TypeError):
-        return {}
-    textos = []
-
-    def juntar(x):
-        if isinstance(x, str):
-            if RE_ENTREGA.search(x):
-                textos.append(x)
-        elif isinstance(x, dict):
-            for v in x.values():
-                juntar(v)
-        elif isinstance(x, list):
-            for v in x:
-                juntar(v)
-    for ln in crudo.splitlines():
-        try:
-            juntar(json.loads(ln))
-        except ValueError:
-            continue
-    return entrega_de("\n".join(textos))
-
-
-def entrega_de(respuesta):
-    """DECISIÓN, DUDA y PENDIENTE de la respuesta del ejecutor (una línea cada una)."""
-    out = {}
-    for m in RE_ENTREGA.finditer(respuesta or ""):
-        clave = m.group(1).upper().replace("Ó", "O")
-        out[{"DECISION": "decision", "DUDA": "duda", "PENDIENTE": "pendiente",
-             "LECCION": "leccion"}[clave]] = m.group(2).strip()[:300]
-    return out
 
 
 class Seguimiento:
@@ -327,6 +123,9 @@ class Slot:
         self.cli = conf["cli"]
         self.modelo = conf.get("modelo", "")
         self.esfuerzo = conf.get("esfuerzo", "")
+        # Los ejecutores con el mismo «proveedor» comparten la cuota (dos instancias de la misma cuenta): si uno se
+        # queda sin cuota, los demás también. Por omisión cada ejecutor es su propio proveedor.
+        self.proveedor = (conf.get("proveedor") or conf["nombre"]).lower()
         self.prefijo = PREFIJOS.get(self.cli, self.cli)
         self.proc = None
         self.tarea = None        # dict de la tarea en curso
@@ -640,6 +439,13 @@ class Supervisor:
                                      t["id"])
                         elif t and t["tipo"] == "comando" and self._desde_cache(s, t):
                             pass  # mismo comando sobre el mismo árbol: el resultado guardado basta
+                        elif t and t["tipo"] == "ia" and not ui.verificacion(self.cfg).get("pruebas"):
+                            # Sin pruebas no se acepta nada: lanzar a la IA solo gastaría el turno (2026-12-13).
+                            self.db.actualizar(t["id"], estado="bloqueada", asignada=None,
+                                               nota="el proyecto no define verificacion.pruebas: sin pruebas no se "
+                                                    "acepta nada, así que no se lanza (flujo.cmd revisar)")
+                            self._ev("bloqueo", f"{t['id']}: el proyecto no define pruebas; no se lanza para no "
+                                                "gastar el turno", t["id"])
                         elif t:
                             self._lanzar(s, t)
             if self.detener_si_vacio and not self.ocupados() and not self.esperar_tareas:
@@ -1057,6 +863,7 @@ class Supervisor:
             self._ev("bloqueo", f"{tarea['id']}: no se pudo preparar el worktree ({e})", tarea["id"], s.nombre)
             return
         texto = self._componer_prompt(s, tarea, n)
+        self._aviso_costo(s, tarea, texto)
         prompt, h = self._archivar_prompt(s, tarea, n, texto)
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         log = os.path.join(self.logs_dir, f"{s.prefijo}-{tarea['id']}-{n}-{stamp}.jsonl")
@@ -1082,6 +889,27 @@ class Supervisor:
         self._ev("lanzado", f"{s.nombre} toma {tarea['id']} (intento {n}/{self.max_intentos}): {tarea['titulo']}",
                  tarea["id"], s.nombre)
 
+    def _aviso_costo(self, s, tarea, texto):
+        """Avisa (no frena) si la tarea se ve cara para lo que le queda al ejecutor: imágenes de más para la muestra
+        máxima, o un turno típico suyo que no cabe en lo que le queda de su tope del día."""
+        imgs = len(set(RE_IMAGEN.findall(tarea.get("descripcion") or texto)))
+        lim = int((self.cfg.get("limites") or {}).get("imagenes_por_turno", 5) or 0)
+        avisos = []
+        if lim and imgs > lim:
+            avisos.append(f"el prompt cita {imgs} imágenes y la muestra máxima es {lim}: el turno se cortará al pasarla")
+        tope = self.tope_dia_ejecutor.get(s.nombre)
+        if tope:
+            previos = [i["total"] for i in self.db.intentos() if i["ejecutor"] == s.nombre and i.get("total")][-10:]
+            if previos:
+                prom = sum(previos) / len(previos)
+                queda = tope - self.consumo_hoy().get(s.nombre, 0)
+                if queda < prom * (1.5 if imgs else 1):
+                    avisos.append(f"un turno de {s.nombre} gasta unos {prom:,.0f} tokens"
+                                  f"{' (más con imágenes)' if imgs else ''} y le quedan {max(queda, 0):,} de su tope "
+                                  "de hoy: puede cortarse a mitad".replace(",", " "))
+        for a in avisos:
+            self._ev("aviso", f"{tarea['id']}: {a}", tarea["id"], s.nombre)
+
     # ------------------------------------------------------------------------------------------- vigilar
     def _vigilar_turno(self, s):
         if s.proc.poll() is None:
@@ -1101,9 +929,13 @@ class Supervisor:
             return
         est = self._leer_estado(s)
         status = est.get("status") or f"SALIDA_{s.proc.returncode}"
+        cortados = [{"accion": c, "motivo": "cortado por el guardián de comandos colgados"}
+                    for c in est.get("comandos_cortados") or []]
         self.db.cerrar_intento(s.intento, status, est.get("uso"), est.get("duracion_s"), est.get("cambios"),
-                               negados=est.get("negados"))
+                               negados=(est.get("negados") or []) + cortados)
         tid = s.tarea["id"]
+        for c in cortados:
+            self._ev("limite", f"{tid}: {c['accion']}", tid, s.nombre)
         if s.tarea.get("tipo") == "comando" and not s.parada:
             self._fin_mecanico(s, est, status)
             return
@@ -1131,8 +963,9 @@ class Supervisor:
                      + ("; vuelve a la cola" if tipo == "salida" else "; queda para que decidas"), tid, s.nombre)
             self._liberar(s)
             return
-        if es_sin_cuota(status, " ".join(str(x) for x in (est.get("error"), self._leer(est.get("respuesta"))) if x)):
-            self._emergencia_cuota(s, status)
+        texto_fin = " ".join(str(x) for x in (est.get("error"), self._leer(est.get("respuesta"))) if x)
+        if es_sin_cuota(status, texto_fin):
+            self._emergencia_cuota(s, status, texto_fin)
             return
         if status != "SUCCESS":
             detalle = (self._leer(est.get("respuesta")).strip().splitlines() or [""])[-1]
@@ -1235,14 +1068,23 @@ class Supervisor:
         candidatos.sort(key=lambda x: x.ocupado)
         return candidatos[0] if candidatos else None
 
-    def _emergencia_cuota(self, s, status):
+    def _emergencia_cuota(self, s, status, texto=""):
         t = self.db.tarea(s.tarea["id"])
-        hasta = time.time() + self.espera_cuota
-        self.db.poner_sin_cuota(s.nombre, hasta)
+        informado = hasta_de_cuota(texto)
+        hasta = informado or time.time() + self.espera_cuota
+        afectados = [x for x in self.slots if x.proveedor == s.proveedor] or [s]
+        for x in afectados:  # el mismo proveedor (la misma cuenta) se queda sin cuota para todos sus ejecutores
+            self.db.poner_sin_cuota(x.nombre, hasta)
+            self.db.poner_meta(f"corte:{x.nombre}", json.dumps(
+                {"cuando": time.time(), "hasta": hasta, "informado": bool(informado), "status": status,
+                 "tarea": t["id"], "por": s.nombre}, ensure_ascii=False))
         self._guardar_avance(s, "antes de quedarse sin cuota")
         nuevo = self._elegir_respaldo(s)
         aviso = (f"{s.nombre} se quedó sin cuota ({status}) a mitad de {t['id']}; queda fuera hasta "
-                 f"{time.strftime('%H:%M', time.localtime(hasta))}")
+                 f"{time.strftime('%H:%M', time.localtime(hasta))}"
+                 f" ({'lo dijo la CLI' if informado else 'estimado: espera_cuota_min'})"
+                 + (f"; también {', '.join(x.nombre for x in afectados if x is not s)} (mismo proveedor)"
+                    if len(afectados) > 1 else ""))
         if nuevo:
             self.db.actualizar(t["id"], estado="pendiente", ejecutor=nuevo.nombre, asignada=None,
                                max_intentos=(t.get("max_intentos") or self.max_intentos) + 1,  # no cuenta como fallo
@@ -1250,9 +1092,14 @@ class Supervisor:
                                     f"{t.get('rama')} (commit provisional)")
             self._ev("emergencia", f"{aviso}. La tarea pasa a {nuevo.nombre} con su avance.", t["id"], s.nombre)
         else:
-            self.db.actualizar(t["id"], estado="bloqueada", asignada=None,
-                               nota="sin cuota en todos los ejecutores; el avance está en la rama de la tarea")
-            self._ev("bloqueo", f"{aviso}. No hay otro ejecutor con cuota: pasa a «Para ti».", t["id"], s.nombre)
+            # Nadie más tiene cuota: la tarea espera a este ejecutor y sigue sola cuando vuelva (sin prompt de
+            # reanudación: parte de su rama, con el avance guardado).
+            self.db.actualizar(t["id"], estado="pendiente", ejecutor=s.nombre, asignada=None,
+                               max_intentos=(t.get("max_intentos") or self.max_intentos) + 1,
+                               nota=f"espera cuota: sigue sola a las {time.strftime('%H:%M', time.localtime(hasta))} "
+                                    f"con {s.nombre}; el avance está en la rama {t.get('rama')}")
+            self._ev("emergencia", f"{aviso}. No hay otro ejecutor con cuota: la tarea espera y sigue sola a las "
+                                   f"{time.strftime('%H:%M', time.localtime(hasta))}.", t["id"], s.nombre)
         self._liberar(s)
 
     def _guardar_avance(self, s, por):
@@ -1411,483 +1258,11 @@ class Supervisor:
         self.db.evento(tipo, texto, tarea, ejecutor)
 
 
-# ----------------------------------------------------------------------------------------------- lecciones
-CABECERA_LECCIONES = ("# Lecciones propuestas por los ejecutores\n\n"
-                      "Las anota el harness desde la línea LECCIÓN de cada entrega. Tú decides: "
-                      "«flujo.cmd leccion-aprobar <n>» la pasa a las instrucciones base (config/instrucciones/base.md) "
-                      "y «flujo.cmd leccion-descartar <n>» la descarta.\n\n")
-RE_LECCION = re.compile(r"^- \[( |x|-)\] (\S+) · (\S+) · ([^:]+): (.+)$")
-
-
-def _lecciones(datos):
-    path = os.path.join(datos, "LECCIONES.md")
-    try:
-        with open(path, encoding="utf-8") as f:
-            lineas = f.read().splitlines()
-    except OSError:
-        lineas = []
-    return path, lineas
-
-
-def anotar_leccion(datos, texto, tarea, ejecutor):
-    path, lineas = _lecciones(datos)
-    if any(texto in x for x in lineas):
-        return  # ya está (otro intento la repitió)
-    with open(path, "a", encoding="utf-8") as f:
-        if not lineas:
-            f.write(CABECERA_LECCIONES)
-        f.write(f"- [ ] {datetime.date.today().isoformat()} · {tarea} · {ejecutor}: {texto.replace(chr(10), ' ')}\n")
-
-
-def listar_lecciones(datos, todas=False):
-    """[(n, estado, fecha, tarea, ejecutor, texto)]: n es el número para aprobar o descartar."""
-    _, lineas = _lecciones(datos)
-    out = []
-    for linea in lineas:
-        m = RE_LECCION.match(linea)
-        if m:
-            fila = (len(out) + 1, *m.groups())
-            out.append(fila)
-    return out if todas else [x for x in out if x[1] == " "]
-
-
-def decidir_leccion(datos, n, aprobar):
-    path, lineas = _lecciones(datos)
-    todas = listar_lecciones(datos, todas=True)
-    if not 1 <= n <= len(todas) or todas[n - 1][1] != " ":
-        raise ValueError(f"no hay una lección pendiente con el número {n} (mira «flujo.cmd lecciones»)")
-    _, _, fecha, tarea, ejecutor, texto = todas[n - 1]
-    vistas = 0
-    for i, linea in enumerate(lineas):
-        if RE_LECCION.match(linea):
-            vistas += 1
-            if vistas == n:
-                lineas[i] = linea.replace("- [ ]", "- [x]" if aprobar else "- [-]", 1)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lineas) + "\n")
-    if aprobar:
-        base = rutas.archivo("config", "instrucciones", "base.md")
-        with open(base, "a", encoding="utf-8") as f:
-            f.write(f"- {texto} _(de {tarea}, {fecha})_\n")
-        return f"Lección {n} aprobada: va en las instrucciones base desde la próxima tarea"
-    return f"Lección {n} descartada"
-
-
-# ----------------------------------------------------------------------------------------------- pendientes
-def pendientes(base, cfg, datos):
-    """Lo único que tiene que mirar el orquestador, en pocas líneas: qué revisar, qué está bloqueado y si hay que
-    planear. Así no lee el tablero, los registros ni la cola entera."""
-    repo = os.path.abspath(cfg.get("repo") or ".")
-    rama_base = (cfg.get("supervisor") or {}).get("rama_base") or cfg.get("rama_principal") or "main"
-    out = []
-    revisar = base.tareas("por_revisar")
-    alimentan = {d for x in base.tareas() for d in (x.get("depende") or [])}
-    bloqueadas = [t for t in base.tareas("bloqueada", "fallida")
-                  if not (t["tipo"] == "comando" and t["id"] in alimentan)]  # su error es el dato de otra tarea
-    if revisar:
-        out.append(f"POR REVISAR ({len(revisar)}): lee la auditoría y el diff; luego «flujo.cmd veredicto <tarea> "
-                   "acepta|corrige|descarta \"motivo\"»")
-        for t in revisar:
-            aud = os.path.relpath(auditoria.ruta(repo, t["id"]), repo)
-            stat = (auditoria._git(repo, "diff", "--shortstat", f"{rama_base}...{t.get('rama') or 'tarea/' + t['id']}")
-                    or "sin cambios").strip()
-            out.append(f"  {t['id']}  {t['titulo']}  ·  {stat}  ·  {aud}")
-    if bloqueadas:
-        out.append(f"BLOQUEADAS ({len(bloqueadas)}): decide (corrige, reasigna o descarta)")
-        for t in bloqueadas:
-            out.append(f"  {t['id']}  {t['titulo']}  ·  {(t.get('nota') or '').splitlines()[0][:120] if t.get('nota') else ''}")
-    sin_publicar = base.metas("publicar_pendiente:")
-    if sin_publicar:
-        out.append(f"SIN PUBLICAR ({len(sin_publicar)}): aceptadas que no subieron; «flujo.cmd publicar <tarea>»")
-        for m in sin_publicar:
-            out.append(f"  {m['clave'].split(':', 1)[1]}  ·  {m['valor'][:140]}")
-    lecciones = listar_lecciones(datos)
-    if lecciones:
-        out.append(f"LECCIONES PROPUESTAS ({len(lecciones)}): las decide el usuario (flujo.cmd lecciones)")
-    activas = base.tareas("pendiente", "corriendo", "verificando")
-    if not activas and not revisar and not bloqueadas:
-        out.append("COLA VACÍA: planea las siguientes tareas (entrada/*.md)")
-    elif not out:
-        out.append(f"Nada para ti: {len(activas)} tarea(s) en curso o en cola.")
-    return "\n".join(out)
-
-
-# ----------------------------------------------------------------------------------------------- ejecutores y CLIs
-def _leer_config(datos):
-    path = os.path.join(datos, "config.json")
-    with open(path, encoding="utf-8") as f:
-        return path, json.load(f)
-
-
-def _guardar_config(path, cfg):
-    """Se escribe entero y de una vez: la actualización en caliente lo toma (no hay que reiniciar nada)."""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
-
-
-def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo=""):
-    """Suma un ejecutor al proyecto (otra instancia de una CLI conocida). Rige en segundos, sin detener a nadie."""
-    from harness.ejecutores import ejecutor
-    path, cfg = _leer_config(datos)
-    if ejecutor.adaptador(cli, cfg) is None:
-        raise ValueError(f"no conozco la CLI «{cli}» (hay: {', '.join(ejecutor.clis_disponibles(cfg))}); "
-                         "una nueva se declara con «flujo.cmd cli-agregar»")
-    sup = cfg.setdefault("supervisor", {})
-    lista = sup.get("ejecutores") or [{"nombre": n, "cli": c} for n, c in nombres_ejecutores(cfg)]
-    if any(x["nombre"].lower() == nombre.lower() for x in lista):
-        raise ValueError(f"ya hay un ejecutor «{nombre}»")
-    nuevo = {"nombre": nombre, "cli": cli}
-    if modelo:
-        nuevo["modelo"] = modelo
-    if esfuerzo:
-        nuevo["esfuerzo"] = esfuerzo
-    sup["ejecutores"] = lista + [nuevo]
-    _guardar_config(path, cfg)
-    return f"{nombre} ({cli}) agregado: {len(sup['ejecutores'])} ejecutores"
-
-
-def quitar_ejecutor(datos, nombre, base=None):
-    path, cfg = _leer_config(datos)
-    sup = cfg.setdefault("supervisor", {})
-    lista = sup.get("ejecutores") or [{"nombre": n, "cli": c} for n, c in nombres_ejecutores(cfg)]
-    resto = [x for x in lista if x["nombre"].lower() != nombre.lower()]
-    if len(resto) == len(lista):
-        raise ValueError(f"no hay un ejecutor «{nombre}»")
-    if not resto:
-        raise ValueError("no se puede quitar el último ejecutor")
-    if base is not None and base.meta(f"slot:{nombre}"):
-        raise ValueError(f"{nombre} está trabajando: se quita cuando quede libre")
-    sup["ejecutores"] = resto
-    _guardar_config(path, cfg)
-    return f"{nombre} quitado: quedan {len(resto)} ejecutores"
-
-
-def agregar_cli(datos, clave, comando, nombre="", modelo="", banner="", exe=""):
-    """Declara una CLI nueva con el adaptador genérico (sin escribir Python)."""
-    from harness.ejecutores import ejecutor
-    path, cfg = _leer_config(datos)
-    if clave in ejecutor.ADAPTADORES:
-        raise ValueError(f"«{clave}» ya tiene adaptador propio")
-    if not comando:
-        raise ValueError("falta el comando (con {prompt}, o el prompt va por la entrada estándar)")
-    conf = {"nombre": nombre or clave.title(), "exe": exe or comando[0].replace("{exe}", clave), "comando": comando}
-    if modelo:
-        conf["modelo"] = modelo
-    if banner:
-        conf["banner"] = banner.upper()
-    cfg.setdefault("ejecutores", {})[clave] = conf
-    _guardar_config(path, cfg)
-    return f"CLI «{clave}» declarada ({conf['nombre']}); súmala con «flujo.cmd ejecutor-agregar <nombre> --cli {clave}»"
-
-
-def registrar_satelite(datos, nombre, alias=()):
-    """Principal: registra un satélite para poder asignarle tareas con «- Ejecutor: <nombre o alias>»."""
-    path, cfg = _leer_config(datos)
-    lista = [x for x in cfg.get("satelites") or [] if x.get("nombre", "").lower() != nombre.lower()]
-    lista.append({"nombre": nombre, "alias": list(alias)})
-    cfg["satelites"] = lista
-    cfg.setdefault("coordinacion", {"remoto": "origin", "intervalo_s": 120})
-    _guardar_config(path, cfg)
-    return f"Satélite «{nombre}» registrado ({len(lista)} en total). Asígnale tareas con «- Ejecutor: {nombre}»."
-
-
-def unirse_como_satelite(datos, url, nombre, carpeta=""):
-    """Satélite: clona el proyecto (si hace falta) y deja esta copia del harness con rol satélite."""
-    if not nombre:
-        raise ValueError("falta --nombre: el nombre con el que te registró el principal")
-    path, cfg = _leer_config(datos)
-    repo = cfg.get("repo") or ""
-    if not repo or not os.path.isdir(os.path.join(repo, ".git")):
-        repo = os.path.abspath(carpeta or os.path.join(os.path.dirname(os.path.abspath(datos)),
-                                                       re.sub(r"\.git$", "", url.rstrip("/\\").split("/")[-1]) or "proyecto"))
-        if not os.path.isdir(os.path.join(repo, ".git")):
-            r = subprocess.run(["git", "clone", "-q", url, repo], capture_output=True, text=True, encoding="utf-8",
-                               errors="replace")
-            if r.returncode:
-                raise ValueError(f"no se pudo clonar {url}: {(r.stderr or r.stdout).strip()[-200:]}")
-    cfg.update(repo=repo, rol="satelite", satelite={"nombre": nombre})
-    cfg["coordinacion"] = dict({"remoto": "origin", "intervalo_s": 120, "esperar": True}, **(cfg.get("coordinacion") or {}))
-    cfg.pop("satelites", None)
-    _guardar_config(path, cfg)
-    return (f"Listo: esta copia del harness es el satélite «{nombre}» del proyecto en {repo}. Abre flujo.cmd: revisa "
-            f"GitHub cada {cfg['coordinacion']['intervalo_s']:.0f} s y toma lo que el principal te asigne. Define la "
-            "verificación del proyecto en config.json si aún no está.")
-
-
-def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
-    """Veredicto sobre una tarea cerrada, escrito en su auditoría existente (nunca en otra). Lo usan
-    «flujo.cmd veredicto» (el orquestador) y la tecla v de la interfaz (el usuario). Devuelve una línea."""
-    t = base.tarea(tid)
-    if not t:
-        raise ValueError(f"no existe la tarea {tid}")
-    if t["estado"] not in ("por_revisar", "bloqueada", "fallida", "aceptada"):
-        raise ValueError(f"{tid} está {t['estado'].replace('_', ' ')}: el veredicto va cuando se cierra")
-    if decision == "corrige" and not motivo.strip():
-        raise ValueError("una corrección necesita el motivo: es lo que recibe el ejecutor")
-    repo = os.path.abspath(cfg.get("repo") or ".")
-    sup_cfg = cfg.get("supervisor") or {}
-    rama_base = sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"
-    path = auditoria.ruta(repo, tid)
-    if not os.path.exists(path):
-        path = auditoria.escribir(base, t, repo, rama_base)
-    auditoria.poner_veredicto(path, decision, motivo or "sin motivo", quien)
-    cambio = {"acepta": {"estado": "aceptada"}, "descarta": {"estado": "cancelada"},
-              "corrige": {"estado": "pendiente", "nota": f"corrección pedida por el {quien}: {motivo}",
-                          "max_intentos": (t.get("intentos") or 0) + 1}}[decision]
-    base.actualizar(tid, **cambio)
-    t = base.tarea(tid)  # la auditoría refleja el estado nuevo; la sección del veredicto se conserva
-    base.evento("veredicto", f"{tid}: {auditoria.DECISIONES[decision].lower()} ({quien}) · {motivo}", tid)
-    extra = ""
-    if decision == "acepta":
-        extra = " · " + publicar_tarea(base, cfg, tid, auditar=False)
-    elif decision == "descarta":
-        limpiar_remota(base, cfg, tid)
-    path = auditoria.escribir(base, base.tarea(tid), repo, rama_base)
-    base.poner_meta(f"auditada:{tid}", repr(base.tarea(tid)["actualizada"]))
-    return f"{tid}: {auditoria.DECISIONES[decision].lower()} · {os.path.relpath(path, repo)}{extra}"
-
-
-def limpiar_remota(base, cfg, tid):
-    """Una tarea de satélite ya integrada (o descartada): se borra su rama remota, su rama local y su archivo en la
-    rama de coordinación. Solo ramas tarea/ que creó el harness; si algo falla, se avisa y no bloquea."""
-    d = base.meta(f"remota:{tid}")
-    if not d:
-        return
-    d = json.loads(d)
-    repo = os.path.abspath(cfg.get("repo") or ".")
-    remoto = (cfg.get("coordinacion") or {}).get("remoto") or "origin"
-    ok, out = sat.borrar_rama_remota(repo, d["rama"], remoto)
-    if d.get("worktree") and os.path.exists(d["worktree"]):
-        subprocess.run(["git", "-C", d["worktree"], "checkout", "-q", "--detach"], capture_output=True)
-    subprocess.run(["git", "-C", repo, "branch", "-D", f"tarea/{tid}"], capture_output=True)
-    canal = sat.Canal(repo, publicar.carpeta_worktrees(cfg, repo), "principal", remoto, publicar.identidad(repo))
-    canal.preparar()
-    canal.borrar(f"tareas/{sat.slug(d['satelite'])}/{tid}.md")
-    canal.subir(f"{tid}: cerrada")
-    base.borrar_meta(f"remota:{tid}")
-    base.evento("remoto", f"{tid}: ramas limpias ({d['rama']})" if ok else f"{tid}: no se pudo borrar {d['rama']}: {out[-120:]}",
-                tid)
-
-
-def publicar_tarea(base, cfg, tid, auditar=True):
-    """Sube una tarea aceptada al remoto si el proyecto lo activó (pruebas, auditoría y visto bueno ya pasaron).
-    Un fallo no se fuerza: queda «sin publicar» con el motivo (pendientes y Para ti) y se reintenta con
-    «flujo.cmd publicar <tarea>». Devuelve una línea."""
-    repo = os.path.abspath(cfg.get("repo") or ".")
-    t = base.tarea(tid)
-    if not t or t["estado"] != "aceptada":
-        return f"{tid} no está aceptada: no se publica"
-    listo, motivo = publicar.lista_para_publicar(cfg, repo)
-    if not listo:
-        return f"sin publicar ({motivo})"
-    ok, texto = publicar.publicar(cfg, repo, publicar.carpeta_worktrees(cfg, repo), t, publicar.identidad(repo))
-    if ok:
-        base.poner_meta(f"publicada:{tid}", texto)
-        base.borrar_meta(f"publicar_pendiente:{tid}")
-        base.evento("publicado", f"{tid}: {texto}", tid)
-        limpiar_remota(base, cfg, tid)
-    else:
-        base.poner_meta(f"publicar_pendiente:{tid}", texto)
-        base.evento("bloqueo", f"{tid}: aceptada pero sin publicar ({texto}); «flujo.cmd publicar {tid}» la reintenta",
-                    tid)
-    if auditar:
-        rama_base = (cfg.get("supervisor") or {}).get("rama_base") or cfg.get("rama_principal") or "main"
-        auditoria.escribir(base, base.tarea(tid), repo, rama_base)
-    return texto if ok else f"sin publicar: {texto}"
-
-
 # ----------------------------------------------------------------------------------------------- comandos
-
-def correr_sin_interfaz():
-    from harness.nucleo import recarga
-    base = dbmod.abrir(ui.DATOS)
-    ultimo = (base.eventos(0, 1) or [{"id": 0}])[-1]["id"]  # antes de crear el supervisor: se ven sus avisos de arranque
-    sup = Supervisor(base=base)
-    imprimir = lambda e: print(f"{time.strftime('%H:%M:%S', time.localtime(e['ts']))}  {e['texto']}", flush=True)  # noqa: E731
-    vig = recarga.Vigilante(sup.datos)
-    sup.iniciar()
-    ultima_revision = 0.0
-    try:
-        while not sup.terminado:
-            for e in sup.db.eventos(ultimo):
-                ultimo = e["id"]
-                imprimir(e)
-            if time.time() - ultima_revision >= 1:
-                ultima_revision = time.time()
-                r = vig.revisar()
-                if r and r[0] == "error":
-                    sup._ev("error", f"Código nuevo con error; sigo con la versión que corre: {r[1]}")
-                elif r:
-                    sup._ev("actualizacion", f"Harness actualizado ({', '.join(r[1])}): se reinicia en caliente; "
-                                             f"{len(sup.ocupados())} ejecutor(es) siguen trabajando")
-                    sup.parar(esperar=True)
-                    for e in sup.db.eventos(ultimo):
-                        imprimir(e)
-                    return recarga.REINICIAR
-            time.sleep(0.3)
-    except KeyboardInterrupt:
-        sup.detener_todo("Ctrl+C en la terminal", "salida")
-        sup.parar()
-        while sup.ocupados():
-            sup.paso()
-            time.sleep(0.3)
-    for e in sup.db.eventos(ultimo):
-        imprimir(e)
-    return 0
-
-
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    ui.init_terminal()
-    if not argv or argv[0] in ("correr", "--sin-interfaz"):
-        return correr_sin_interfaz()
-    ap = argparse.ArgumentParser(prog="flujo.cmd", description="Cola de tareas del harness.")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    t = sub.add_parser("tarea", help="agrega una tarea a la cola")
-    t.add_argument("titulo")
-    t.add_argument("--desc", default="", help="qué hay que hacer y cómo se comprueba")
-    t.add_argument("--archivos", nargs="*", default=[], help="archivos o carpetas que toca (sin nada: corre sola)")
-    t.add_argument("--ejecutor", default=None, help="a qué ejecutor va (nombre o CLI); sin nada, el primero libre")
-    t.add_argument("--modelo", default=None)
-    t.add_argument("--esfuerzo", default=None)
-    t.add_argument("--prioridad", type=int, default=0)
-    e = sub.add_parser("entrada", help="encola una tarea escrita en Markdown (lo mismo que dejarla en entrada/)")
-    e.add_argument("archivo")
-    g = sub.add_parser("asignar", help="cambia el ejecutor de una tarea; si corre, emergencia: se detiene y su avance "
-                                       "pasa al otro")
-    g.add_argument("tarea")
-    g.add_argument("ejecutor", help="nombre o CLI; «cualquiera» para el que convenga")
-    g.add_argument("motivo", nargs="?", default="pedido del orquestador")
-    g.add_argument("--ya", action="store_true", help=argparse.SUPPRESS)  # aceptado; ya es el comportamiento
-    rc = sub.add_parser("receta", help="encola una receta de config.json para el mecánico (sin IA)")
-    rc.add_argument("nombre")
-    rc.add_argument("--archivos", nargs="*", default=[])
-    rc.add_argument("--depende", nargs="*", default=[])
-    st = sub.add_parser("satelite", help="mini harness: registrar un satélite (principal) o unirse como satélite")
-    st.add_argument("accion", choices=["registrar", "unirse"])
-    st.add_argument("valor", help="registrar: nombre del satélite · unirse: dirección del repositorio")
-    st.add_argument("--alias", nargs="*", default=[])
-    st.add_argument("--nombre", default="", help="unirse: con qué nombre te registró el principal")
-    st.add_argument("--carpeta", default="", help="unirse: dónde clonar el proyecto (por omisión, junto a los datos)")
-    pb = sub.add_parser("publicar", help="sube una tarea aceptada al remoto (si la publicación está activa)")
-    pb.add_argument("tarea")
-    sub.add_parser("pendientes", help="lo que necesita al orquestador: por revisar, bloqueadas, cola vacía")
-    sub.add_parser("lecciones", help="las lecciones que propusieron los ejecutores y esperan tu decisión")
-    la = sub.add_parser("leccion-aprobar", help="pasa una lección a las instrucciones base")
-    la.add_argument("n", type=int)
-    ld = sub.add_parser("leccion-descartar", help="descarta una lección propuesta")
-    ld.add_argument("n", type=int)
-    au = sub.add_parser("auditoria", help="escribe (o reescribe) la auditoría de una tarea y muestra dónde quedó")
-    au.add_argument("tarea")
-    v = sub.add_parser("veredicto", help="el veredicto del orquestador, escrito en la auditoría que ya existe")
-    v.add_argument("tarea")
-    v.add_argument("decision", choices=list(auditoria.DECISIONES),
-                   help="acepta (queda aceptada) · corrige (vuelve a la cola con el motivo como traspaso) · descarta")
-    v.add_argument("motivo")
-    ea = sub.add_parser("ejecutor-agregar", help="suma un ejecutor al proyecto (rige en segundos, sin detener a nadie)")
-    ea.add_argument("nombre")
-    ea.add_argument("--cli", required=True)
-    ea.add_argument("--modelo", default="")
-    ea.add_argument("--esfuerzo", default="")
-    eq = sub.add_parser("ejecutor-quitar", help="quita un ejecutor que esté libre")
-    eq.add_argument("nombre")
-    ca = sub.add_parser("cli-agregar", help="declara una CLI de IA nueva con el adaptador genérico")
-    ca.add_argument("clave")
-    ca.add_argument("--comando", required=True,
-                    help='la línea de la CLI con {exe} {modelo} {esfuerzo} {prompt}, p. ej. "{exe} exec {prompt}"')
-    ca.add_argument("--nombre", default="")
-    ca.add_argument("--exe", default="")
-    ca.add_argument("--modelo", default="")
-    ca.add_argument("--banner", default="")
-    c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
-    c.add_argument("ejecutor")
-    sub.add_parser("cola", help="lista las tareas")
-    r = sub.add_parser("respaldar", help="copia consistente de la base (aunque el harness esté corriendo)")
-    r.add_argument("destino")
-    a = ap.parse_args(argv)
-    cfg = ui.load_config()
-    base = dbmod.abrir(ui.DATOS)
-    if (cfg.get("rol") or "").lower() == "satelite":  # sus tareas propias no chocan con los números del principal
-        base.poner_meta("prefijo_id", f"S-{sat.slug((cfg.get('satelite') or {}).get('nombre', ''))}-")
-    try:
-        if a.cmd == "tarea":
-            print(base.agregar(a.titulo, a.desc, a.archivos, a.prioridad, resolver_ejecutor(cfg, a.ejecutor),
-                               int((cfg.get("supervisor") or {}).get("max_intentos", 3)),
-                               modelo=a.modelo, esfuerzo=a.esfuerzo))
-        elif a.cmd == "entrada":
-            with open(a.archivo, encoding="utf-8") as f:
-                t = leer_tarea_md(f.read())
-            t["ejecutor"] = resolver_ejecutor(cfg, t.get("ejecutor"))
-            print(encolar(base, cfg, t, int((cfg.get("supervisor") or {}).get("max_intentos", 3))))
-        elif a.cmd == "asignar":
-            t = base.tarea(a.tarea)
-            if not t:
-                raise ValueError(f"no existe la tarea {a.tarea}")
-            nuevo = None if a.ejecutor.lower() == "cualquiera" else resolver_ejecutor(cfg, a.ejecutor)
-            if t["estado"] in dbmod.ACTIVOS:  # la tiene el supervisor (interfaz o «correr»): se le deja el pedido
-                base.poner_meta(f"pedido_reasignar:{a.tarea}", json.dumps({"ejecutor": nuevo, "motivo": a.motivo},
-                                                                          ensure_ascii=False))
-                print(f"{a.tarea}: emergencia pedida → {nuevo or 'el que convenga'}; se guarda su avance")
-            else:
-                if t["estado"] in ("por_revisar", "aceptada", "cancelada"):
-                    raise ValueError(f"{a.tarea} ya está {t['estado'].replace('_', ' ')}")
-                base.actualizar(a.tarea, ejecutor=nuevo,
-                                **({"estado": "pendiente"} if t["estado"] in ("bloqueada", "fallida") else {}))
-                base.evento("emergencia", f"{a.tarea} reasignada a {nuevo or 'cualquier ejecutor'} ({a.motivo})",
-                            a.tarea)
-                print(f"{a.tarea} → {nuevo or 'cualquier ejecutor'}")
-        elif a.cmd == "auditoria":
-            t = base.tarea(a.tarea)
-            if not t:
-                raise ValueError(f"no existe la tarea {a.tarea}")
-            sup_cfg = cfg.get("supervisor") or {}
-            print(auditoria.escribir(base, t, os.path.abspath(cfg.get("repo") or "."),
-                                     sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"))
-        elif a.cmd == "receta":
-            print(encolar(base, cfg, {"titulo": f"Receta {a.nombre}", "tipo": "comando", "receta": a.nombre,
-                                      "archivos": a.archivos, "depende": a.depende}))
-        elif a.cmd == "satelite":
-            print(registrar_satelite(ui.DATOS, a.valor, a.alias) if a.accion == "registrar"
-                  else unirse_como_satelite(ui.DATOS, a.valor, a.nombre, a.carpeta))
-        elif a.cmd == "publicar":
-            print(publicar_tarea(base, cfg, a.tarea))
-        elif a.cmd == "pendientes":
-            print(pendientes(base, cfg, ui.DATOS))
-        elif a.cmd == "lecciones":
-            ls = listar_lecciones(ui.DATOS)
-            print("\n".join(f"{n}. [{t} · {e}] {x}" for n, _, _, t, e, x in ls) if ls else "No hay lecciones pendientes.")
-        elif a.cmd in ("leccion-aprobar", "leccion-descartar"):
-            print(decidir_leccion(ui.DATOS, a.n, a.cmd == "leccion-aprobar"))
-        elif a.cmd == "veredicto":
-            print(dar_veredicto(base, cfg, a.tarea, a.decision, a.motivo))
-        elif a.cmd == "ejecutor-agregar":
-            print(agregar_ejecutor(ui.DATOS, a.nombre, a.cli, a.modelo, a.esfuerzo))
-        elif a.cmd == "ejecutor-quitar":
-            print(quitar_ejecutor(ui.DATOS, a.nombre, base))
-        elif a.cmd == "cli-agregar":
-            import shlex
-            print(agregar_cli(ui.DATOS, a.clave, shlex.split(a.comando, posix=os.name != "nt"), a.nombre, a.modelo,
-                              a.banner, a.exe))
-        elif a.cmd == "reactivar":
-            n = resolver_ejecutor(cfg, a.ejecutor)
-            base.poner_sin_cuota(n, 0)
-            base.evento("cuota", f"{n} reactivado a mano")
-            print(f"{n} vuelve a recibir tareas")
-    except ValueError as e:
-        sys.exit(str(e))
-    if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
-                 "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
-                 "receta", "publicar", "satelite"):
-        return 0
-    elif a.cmd == "cola":
-        for x in base.tareas():
-            print(f"{x['id']}  {x['estado']:<12} {x['intentos']}/{x['max_intentos']}  {x['titulo']}")
-    elif a.cmd == "respaldar":
-        print(base.respaldar(a.destino))
-    return 0
+    """Los comandos de la cola viven en comandos.py; «python -m harness.nucleo.supervisor <comando>» sigue igual."""
+    from harness.nucleo import comandos
+    return comandos.main(argv)
 
 
 if __name__ == "__main__":

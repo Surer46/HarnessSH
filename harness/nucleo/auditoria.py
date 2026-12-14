@@ -125,7 +125,7 @@ def armar(db, tarea, repo, rama_base="main"):
     lineas += (["```", ult["verificacion"].strip(), "```"] if ult else ["No se llegó a verificar."])
 
     negados = [(i["n"], x) for i in intentos for x in i.get("negados") or []]
-    lineas += ["", "## Permisos negados", ""]
+    lineas += ["", "## Permisos negados y comandos cortados", ""]
     lineas += [f"- Intento {n}: `{_celda(x.get('accion'))}` — {_celda(x.get('motivo'))}" for n, x in negados] \
         or ["Ninguno."]
 
@@ -168,11 +168,59 @@ def poner_veredicto(path, decision, texto, quien="orquestador"):
 
 
 def escribir(db, tarea, repo, rama_base="main"):
-    """Escribe (o reescribe) la auditoría conservando el veredicto del orquestador. Devuelve la ruta."""
+    """Escribe (o reescribe) la auditoría conservando el veredicto del orquestador. Devuelve la ruta. Si la tarea es
+    de una ronda, pone al día también el resumen de la ronda."""
     path = ruta(repo, tarea["id"])
     previo = veredicto_previo(path)
     texto = armar(db, tarea, repo, rama_base) + f"\n{VEREDICTO}\n\n{previo or SIN_VEREDICTO}\n"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(texto)
+    if tarea.get("ronda"):
+        escribir_ronda(db, tarea["ronda"], repo, rama_base)
+    return path
+
+
+def ruta_ronda(repo, ronda):
+    carpeta = os.path.join(repo, "Auditorias")
+    previas = sorted(glob.glob(os.path.join(carpeta, f"ronda-*-{ronda}.md")))
+    return previas[-1] if previas else os.path.join(carpeta, f"ronda-{datetime.date.today().isoformat()}-{ronda}.md")
+
+
+ESTADOS_CORTOS = {"por_revisar": "por revisar", "aceptada": "aceptada", "bloqueada": "bloqueada",
+                  "fallida": "fallida", "cancelada": "descartada", "pendiente": "en cola", "corriendo": "corriendo",
+                  "verificando": "verificando"}
+
+
+def escribir_ronda(db, ronda, repo, rama_base="main"):
+    """Resumen de una ronda («- Ronda: R3» en las tareas): una fila por tarea con su estado, ejecutor, consumo, cambios
+    y su auditoría; arriba, cuántas faltan. No reemplaza las auditorías de cada tarea: las junta. Devuelve la ruta."""
+    tareas = [t for t in db.tareas() if t.get("ronda") == ronda]
+    path = ruta_ronda(repo, ronda)
+    cerradas = [t for t in tareas if t["estado"] in ("aceptada", "cancelada")]
+    por_revisar = [t for t in tareas if t["estado"] == "por_revisar"]
+    total = 0
+    filas = []
+    for t in tareas:
+        intentos = db.intentos(t["id"])
+        tok = sum(i["total"] or 0 for i in intentos)
+        total += tok
+        ejecutores = ", ".join(dict.fromkeys(i["ejecutor"] for i in intentos if i.get("ejecutor"))) or "—"
+        stat = _git(repo, "diff", "--shortstat", f"{rama_base}...{t.get('rama') or 'tarea/' + t['id']}") or "—"
+        aud = os.path.relpath(ruta(repo, t["id"]), os.path.dirname(path)).replace(os.sep, "/")
+        filas.append(f"| {t['id']} | {_celda(t['titulo'])} | {ESTADOS_CORTOS.get(t['estado'], t['estado'])} | "
+                     f"{_celda(ejecutores)} | {len(intentos)} | {_miles(tok)} | {_celda(stat)} | [auditoría]({aud}) |")
+    lineas = [f"# Ronda {ronda}", "",
+              f"- **Tareas:** {len(tareas)} · cerradas {len(cerradas)} · por revisar {len(por_revisar)}"
+              f" · en curso o en cola {len(tareas) - len(cerradas) - len(por_revisar)}",
+              f"- **Tokens de la ronda:** {_miles(total)}",
+              f"- **Actualizado:** {datetime.datetime.now():%Y-%m-%d %H:%M}", "",
+              "| Tarea | Título | Estado | Ejecutor | Intentos | Tokens | Cambios | Auditoría |",
+              "|---|---|---|---|---|---|---|---|", *filas, ""]
+    if por_revisar:
+        lineas += ["Por revisar: " + ", ".join(t["id"] for t in por_revisar)
+                   + " (el veredicto va en la auditoría de cada tarea).", ""]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lineas))
     return path

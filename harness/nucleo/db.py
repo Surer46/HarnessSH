@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 
-VERSION = 4
+VERSION = 5
 ESTADOS = ("pendiente", "corriendo", "verificando", "por_revisar", "aceptada", "bloqueada", "fallida", "cancelada")
 ACTIVOS = ("corriendo", "verificando")
 
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS tareas (
     estado TEXT NOT NULL DEFAULT 'pendiente', prioridad INTEGER DEFAULT 0, intentos INTEGER DEFAULT 0,
     max_intentos INTEGER DEFAULT 3, ejecutor TEXT, asignada TEXT, rama TEXT, nota TEXT DEFAULT '',
     creada REAL, actualizada REAL, modelo TEXT, esfuerzo TEXT, tipo TEXT DEFAULT 'ia', depende TEXT DEFAULT '[]',
-    pasos TEXT, cache TEXT, verificar INTEGER DEFAULT 1);
+    pasos TEXT, cache TEXT, verificar INTEGER DEFAULT 1, ronda TEXT);
 CREATE TABLE IF NOT EXISTS intentos (
     id INTEGER PRIMARY KEY AUTOINCREMENT, tarea TEXT NOT NULL, n INTEGER NOT NULL, ejecutor TEXT, cli TEXT,
     modelo TEXT, esfuerzo TEXT, inicio REAL, fin REAL, estado TEXT, log TEXT, prompt TEXT, prompt_hash TEXT,
@@ -81,6 +81,8 @@ class Base:
                                      ("tareas", "verificar", "INTEGER DEFAULT 1"), ("intentos", "resultado", "TEXT")):
                 if col not in {r["name"] for r in self.q(f"PRAGMA table_info({tabla})")}:
                     self.x(f"ALTER TABLE {tabla} ADD COLUMN {col} {tipo}")
+        if v < 5 and "ronda" not in {r["name"] for r in self.q("PRAGMA table_info(tareas)")}:
+            self.x("ALTER TABLE tareas ADD COLUMN ronda TEXT")  # 2026-12-13: tareas agrupadas en rondas
         self.poner_meta("version", VERSION)
 
     def q(self, sql, args=()):
@@ -138,18 +140,19 @@ class Base:
         return f"{self.meta('prefijo_id') or 'T'}{n:03d}"
 
     def agregar(self, titulo, descripcion="", archivos=(), prioridad=0, ejecutor=None, max_intentos=3, id=None,
-                modelo=None, esfuerzo=None, tipo="ia", depende=(), pasos=None, cache=None, verificar=True):
+                modelo=None, esfuerzo=None, tipo="ia", depende=(), pasos=None, cache=None, verificar=True,
+                ronda=None):
         """tipo: «ia» (un ejecutor de IA) o «comando» (el mecánico corre `pasos`, sin IA). `depende`: tareas que tienen
         que terminar antes; su resultado llega al prompt de esta."""
         with self.lock:
             id = id or self.nuevo_id()
             ahora = time.time()
             self.x("INSERT INTO tareas(id, titulo, descripcion, archivos, prioridad, ejecutor, max_intentos, creada, "
-                   "actualizada, modelo, esfuerzo, tipo, depende, pasos, cache, verificar) "
-                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   "actualizada, modelo, esfuerzo, tipo, depende, pasos, cache, verificar, ronda) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (id, titulo, descripcion, json.dumps(list(archivos)), prioridad, ejecutor, max_intentos, ahora, ahora,
                     modelo, esfuerzo, tipo, json.dumps(list(depende)), json.dumps(pasos) if pasos else None,
-                    json.dumps(cache) if cache else None, 1 if verificar else 0))
+                    json.dumps(cache) if cache else None, 1 if verificar else 0, ronda or None))
             self.evento("tarea", f"Nueva tarea {id}: {titulo}" + (f" → {ejecutor}" if ejecutor else ""), tarea=id)
             return id
 

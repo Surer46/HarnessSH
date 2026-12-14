@@ -224,6 +224,55 @@ def prueba_cambios_medidos_aunque_la_cli_escriba_antes_de_anunciar():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_guardian_corta_un_comando_colgado():
+    """Un comando del ejecutor que no termina (un Godot que nunca cierra) se corta solo al pasar
+    limites.max_min_comando: la CLI recibe el error y sigue su turno, y el corte queda en el estado."""
+    base = copia()
+    try:
+        config(base, lambda c: c.setdefault("limites", {}).update(max_min_comando=0.05))  # 3 s
+        cli_falsa(base, INIT + herramienta(1, "ACTIVE", "run_command", {"CommandLine": "godot --headless"})
+                  + 'time.sleep(1.5)\n'
+                  + 'h = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+                  + 'h.wait()\n'
+                  + herramienta(1, "DONE", "run_command", {"CommandLine": "godot --headless"}) + FIN)
+        t0 = time.time()
+        cod, out = correr(base, "ejecutor.py", "--cli", "gemini", "--repo", "repo", "--bloque", "G",
+                          "--prompt", "prompt.txt")
+        est = estado(base, "gemini-G")
+        assert time.time() - t0 < 40, "el comando colgado no se cortó"
+        assert est["status"] == "SUCCESS", (est, out[-600:])  # la CLI siguió: solo se cortó el comando
+        assert est["comandos_cortados"] and "godot" in est["comandos_cortados"][0], est
+        assert "Cortado" in out, out[-600:]
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_tira_de_imagenes():
+    """«flujo.cmd tira» junta capturas recortadas a la misma zona en una imagen chica con sus nombres."""
+    base = copia()
+    try:
+        from PIL import Image
+    except ImportError:
+        return "omitida: falta Pillow"
+    try:
+        rutas_img = []
+        for i, color in enumerate(((200, 0, 0), (0, 200, 0), (0, 0, 200))):
+            r = os.path.join(base, f"cap{i}.png")
+            Image.new("RGB", (1920, 1080), color).save(r)
+            rutas_img.append(r)
+        salida = os.path.join(base, "tiras", "comparar.png")
+        cod, out = correr(base, "flujo.py", "tira", salida, *rutas_img, "--recorte", "100,100,400,300",
+                          "--alto", "200", "--etiquetas", "antes,medio,después")
+        assert cod == 0 and "Tira lista" in out, out
+        with Image.open(salida) as t:
+            assert t.height < 300 and t.width <= 1600, t.size  # tres cuadros de 200 de alto, no tres capturas enteras
+            assert t.getpixel((20, 100))[0] > 150 and t.getpixel((t.width - 20, 100))[2] > 150
+        cod, out = correr(base, "flujo.py", "tira", salida, "no-existe.png")
+        assert cod == 1 and "No existen" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def prueba_detener_un_turno_y_sus_hijos():
     base = copia()
     try:
@@ -975,6 +1024,55 @@ def proyecto_con_limites(base, ejecutores, limites, tareas, max_intentos=3):
     return repo
 
 
+def prueba_sin_pruebas_no_se_lanza_la_ia():
+    """Sin verificacion.pruebas no se acepta nada: la tarea de IA se bloquea antes de lanzarla (no gasta el turno), y
+    revisar avisa del mecánico sin lista de permitidos."""
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A"], {}, [("Uno", "uno", ["falso/T001.md"])])
+        config(base, lambda c: (c["verificacion"].update(pruebas=[]),
+                                c["supervisor"]["ejecutores"].append({"nombre": "Mecánico", "cli": "mecanico"})))
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        t = leer_base(base, "SELECT estado, nota FROM tareas WHERE id='T001'")[0]
+        assert t["estado"] == "bloqueada" and "no define verificacion.pruebas" in t["nota"], t
+        assert leer_base(base, "SELECT COUNT(*) n FROM intentos")[0]["n"] == 0  # nunca se lanzó
+        cod, out = correr(base, "flujo.py", "revisar")
+        assert "mecanico.permitidos" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_cuota_por_proveedor_espera_y_sigue_sola():
+    """Sin cuota: la hora de vuelta sale de lo que dijo la CLI, el corte alcanza a los ejecutores del mismo proveedor y,
+    sin nadie más con cuota, la tarea no se bloquea: espera y sigue sola. «cuota» y «pendientes» lo muestran."""
+    base = copia()
+    p = None
+    try:
+        proyecto_con_limites(base, ["Falso A", "Falso B"], {"intentos_sin_avance": 0},
+                             [("Uno", "FALSO: sin-cuota Falso A\nFALSO: cuota-vuelve 30\nuno", ["falso/T001.md"])])
+        config(base, lambda c: [x.update(proveedor="cuenta-1") for x in c["supervisor"]["ejecutores"]])
+        txt = open(os.path.join(base, "entrada", "00.md"), encoding="utf-8").read()
+        open(os.path.join(base, "entrada", "00.md"), "w", encoding="utf-8").write(
+            txt.replace("# Uno\n", "# Uno\n- Ejecutor: Falso A\n"))
+        p = subprocess.Popen(py("supervisor.py", "correr"), cwd=base, env=ENV, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        assert esperar_evento(base, "espera y sigue sola", 60), leer_base(base, "SELECT texto FROM eventos")[-5:]
+        t = leer_base(base, "SELECT estado, ejecutor, nota FROM tareas WHERE id='T001'")[0]
+        assert t["estado"] == "pendiente" and t["ejecutor"] == "Falso A" and t["nota"].startswith("espera cuota"), t
+        meta = {r["clave"]: r["valor"] for r in leer_base(base, "SELECT clave, valor FROM meta")}
+        a, b = float(meta["sin_cuota:Falso A"]), float(meta["sin_cuota:Falso B"])  # B también: mismo proveedor
+        assert abs(a - b) < 1 and 25 * 60 < a - time.time() < 31 * 60, (a - time.time())
+        assert json.loads(meta["corte:Falso A"])["informado"] is True
+        cod, out = correr(base, "flujo.py", "cuota")
+        assert "Falso A: sin cuota hasta" in out and "lo dijo la CLI" in out and "proveedor cuenta-1" in out, out
+        cod, out = correr(base, "flujo.py", "pendientes")
+        assert "ESPERAN CUOTA (1)" in out and "T001" in out, out
+    finally:
+        if p:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def leer_base(base, sql):
     import sqlite3
     cx = sqlite3.connect(os.path.join(base, "flujo.db"))
@@ -1268,6 +1366,70 @@ def prueba_publicar_tras_el_visto_bueno():
         assert "sin publicar: el remoto rechazó la subida" in out, out
         cod, out = correr(base, "supervisor.py", "pendientes")
         assert "SIN PUBLICAR (1)" in out and "T003" in out, out
+        # Otra cosa llegó al remoto mientras tanto y, unida a T003, rompe las pruebas: no se sube aunque T003 pasó sola.
+        os.remove(hook)
+        otro = os.path.join(base, "otro")
+        subprocess.run(["git", "clone", "-q", remoto, otro], check=True, capture_output=True)
+        open(os.path.join(otro, "ajeno.py"), "w").write("ROTO\n")
+        g("add", "-A", cwd=otro)
+        g("-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "cambio ajeno", cwd=otro)
+        g("push", "-q", "origin", "main", cwd=otro)
+        cod, out = correr(base, "supervisor.py", "publicar", "T003")
+        assert "no pasa las pruebas" in out, out
+        assert "T003" not in g("log", "--format=%s", "main", cwd=remoto).stdout
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_ronda_y_conflicto_trivial_al_publicar():
+    """Las tareas de una ronda tienen su resumen conjunto (se pone al día solo y «pendientes» lo muestra). Al publicar,
+    si lo último del remoto y la tarea agregaron cada uno una sección al final de DECISIONES.md, se quedan ambas, se
+    verifica la unión y sube; un choque que cambia algo existente no se toca."""
+    base = copia()
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {"intentos_sin_avance": 0}, [])
+        g = lambda *a, cwd=repo: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True,  # noqa: E731
+                                                encoding="utf-8", errors="replace")
+        open(os.path.join(repo, "DECISIONES.md"), "w").write("# Decisiones\n")
+        g("add", "-A")
+        g("-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "decisiones")
+        remoto = os.path.join(base, "remoto.git")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remoto], check=True, capture_output=True)
+        g("remote", "add", "origin", remoto)
+        g("push", "-q", "origin", "main")
+        for i, (titulo, prompt) in enumerate((("Uno", "FALSO: edita DECISIONES.md\nuno"), ("Dos", "dos"))):
+            path = os.path.join(base, "entrada", f"{i}.md")
+            open(path, "w", encoding="utf-8").write(f"# {titulo}\n- Ronda: R1\n- Archivos: falso/{titulo}.md "
+                                                    f"DECISIONES.md\n```text\n{prompt}\n```\n")
+            os.utime(path, (time.time() + i, time.time() + i))
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        assert cod == 0, out[-1000:]
+        aud = os.path.join(repo, "Auditorias")
+        ronda = [x for x in os.listdir(aud) if x.startswith("ronda-") and x.endswith("-R1.md")]
+        assert len(ronda) == 1, os.listdir(aud)
+        texto = open(os.path.join(aud, ronda[0]), encoding="utf-8").read()
+        assert "| T001 | Uno | por revisar |" in texto and "| T002 | Dos | por revisar |" in texto, texto
+        cod, out = correr(base, "flujo.py", "pendientes")
+        assert "RONDA R1: 0/2 cerradas" in out, out
+        # Mientras tanto, otra sección nueva llega al final de DECISIONES.md en el remoto.
+        otro = os.path.join(base, "otro")
+        subprocess.run(["git", "clone", "-q", remoto, otro], check=True, capture_output=True)
+        open(os.path.join(otro, "DECISIONES.md"), "a").write("## Del remoto\n")
+        g("-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qam", "otra decisión", cwd=otro)
+        g("push", "-q", "origin", "main", cwd=otro)
+        config(base, lambda c: c.__setitem__("publicar", {"activo": True, "remoto": "origin", "rama": "main"}))
+        cod, out = correr(base, "supervisor.py", "veredicto", "T001", "acepta", "bien")
+        assert "publicada en origin/main" in out, out
+        final = g("show", "main:DECISIONES.md", cwd=remoto).stdout
+        assert "## Del remoto" in final and "T001" in final and "<<<<<<<" not in final, final
+        assert "Conflictos triviales resueltos" in g("log", "-3", "--format=%B", "main", cwd=remoto).stdout
+        cod, out = correr(base, "flujo.py", "ronda", "R1")
+        texto = open(os.path.join(aud, ronda[0]), encoding="utf-8").read()
+        assert cod == 0 and "| T001 | Uno | aceptada |" in texto and "cerradas 1" in texto, (out, texto)
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo.publicar import unir_agregados
+        assert unir_agregados("<<<<<<< a\nx\n||||||| b\nviejo\n=======\ny\n>>>>>>> c\n") is None
     finally:
         subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
         shutil.rmtree(base, ignore_errors=True)

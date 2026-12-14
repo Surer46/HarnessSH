@@ -37,8 +37,10 @@ from textual.widgets.option_list import Option
 from harness.comun import estilo, ui
 from harness.ejecutores import ejecutor
 from harness.nucleo import auditoria, publicar, recarga
-from harness.nucleo.supervisor import (Supervisor, _guardar_config, _leer_config, agregar_ejecutor, dar_veredicto,
-                                       listar_lecciones, resolver_ejecutor)
+from harness.nucleo.comandos import _guardar_config, _leer_config, agregar_ejecutor, dar_veredicto
+from harness.nucleo.lecciones import listar_lecciones
+from harness.nucleo.supervisor import Supervisor
+from harness.nucleo.tareas import resolver_ejecutor
 
 MAX_RENGLONES = 800   # historial por ejecutor
 FPS = 30
