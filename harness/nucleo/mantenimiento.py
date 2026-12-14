@@ -55,6 +55,47 @@ def nuevo_proyecto(carpeta, nombre, repo, subtitulo):
     return 0
 
 
+def _modelos_configurados(cfg):
+    """(clave de la CLI, su entrada, modelo) de cada modelo que el proyecto pide: el de cada CLI y el de cada
+    ejecutor del supervisor."""
+    clis = cfg.get("ejecutores") or {}
+    vistos = []
+    for clave, conf in clis.items():
+        if conf.get("modelo"):
+            vistos.append((clave, conf, conf["modelo"]))
+    for e in (cfg.get("supervisor") or {}).get("ejecutores") or []:
+        if e.get("modelo") and e.get("cli") in clis:
+            vistos.append((e["cli"], clis[e["cli"]], e["modelo"]))
+    return list({(c, m): (c, conf, m) for c, conf, m in vistos}.values())
+
+
+def comprobar_modelo(cfg, clave, conf, modelo):
+    """Aviso (no error) si la CLI lista sus modelos y el configurado no está: el modelo es cosa de cada proyecto y la
+    lista de la CLI puede no traerlos todos, así que el harness no lo cambia ni lo da por malo. "" si está o si no se
+    puede comprobar (la CLI no lista modelos, no está instalada o no respondió)."""
+    from harness.ejecutores import ejecutor
+    ad = ejecutor.adaptador(clave, cfg)
+    if ad is None or not ad.listar_modelos:
+        return ""
+    exe = conf.get("exe", clave)
+    if not (os.path.exists(exe) or shutil.which(exe)):
+        return ""
+    try:
+        import subprocess
+        r = subprocess.run([shutil.which(exe) or exe, *ad.listar_modelos], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    lista = (r.stdout or "") + (r.stderr or "")
+    if r.returncode != 0 or not lista.strip():
+        return ""
+    nombre = modelo.split("#", 1)[0].strip()
+    if nombre and nombre.lower() not in lista.lower():
+        return (f"el modelo «{modelo}» de {clave} no aparece en «{exe} {' '.join(ad.listar_modelos)}»: si la CLI ya no "
+                "lo tiene, los intentos fallarán al arrancar (cámbialo en config.json)")
+    return ""
+
+
 def revisar():
     """Diagnóstico rápido. Código 0 si no hay problemas (los avisos no cuentan), 1 si hay alguno."""
     R = ui.RESET
@@ -91,6 +132,10 @@ def revisar():
         linea("ok" if ruta else "mal", f"ejecutor {clave}: {exe}{'' if ruta else ' (no se encuentra)'} · modelo {conf.get('modelo', '?')}")
         if clave == "claude" and not conf.get("permitidos"):
             linea("aviso", "ejecutor claude sin «permitidos»: en modo automático se negará todo comando que pida aprobación")
+    for clave, conf, modelo in _modelos_configurados(cfg):
+        estado = comprobar_modelo(cfg, clave, conf, modelo)
+        if estado:
+            linea("aviso", estado)
     if cfg.get("cli_por_omision") not in (cfg.get("ejecutores") or {}):
         linea("mal", f"cli_por_omision «{cfg.get('cli_por_omision')}» no está en ejecutores")
 
@@ -225,11 +270,24 @@ def main(argv=None):
         print(f"Pausa creada: {ui.motivo_pausa()}")
         return 0
     if a.cmd == "reanudar":
+        quitadas = []
         try:
             os.remove(ui.PAUSA)
-            print("Pausa quitada: el flujo sigue.")
+            quitadas.append("la del horario")
         except OSError:
-            print("No había pausa.")
+            pass
+        if os.path.exists(os.path.join(ui.DATOS, "flujo.db")):  # la del supervisor (tecla p, o intentos sin avance)
+            from harness.nucleo import db as dbmod
+            base = dbmod.abrir(ui.DATOS)
+            try:
+                if base.meta("pausa") == "1":
+                    quitadas.append(f"la del supervisor ({base.meta('pausa_motivo') or 'sin motivo'})")
+                    base.poner_meta("pausa", "0")
+                    base.poner_meta("racha_sin_avance", 0)
+                    base.evento("pausa", "Reanudado con «flujo.cmd reanudar»")
+            finally:
+                base.cerrar()
+        print(f"Pausa quitada ({' y '.join(quitadas)}): el flujo sigue." if quitadas else "No había pausa.")
         return 0
     if not ui.horario_aplica(cfg):
         print("Este harness es un satélite: el horario nocturno no aplica aquí.")

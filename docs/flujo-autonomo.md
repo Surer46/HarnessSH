@@ -43,7 +43,12 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
      aprobadas) y las del proyecto, y archiva el prompt tal cual se envía.
    - **Lanza al ejecutor** en su worktree, en una rama `tarea/<id>`.
    - **Verifica** con las pruebas del proyecto. Si fallan, reintenta hasta 2 veces con un traspaso breve y contexto
-     nuevo; si pasan, hace commit.
+     nuevo; si pasan, hace commit **solo con lo que cambió el ejecutor** (y lo que los arreglos de formato tocaron).
+     Lo que la verificación deja sin seguimiento, como un `dist/` compilado, se borra: no entra al commit ni pasa a la
+     tarea siguiente del mismo worktree.
+   - **Un fallo al arrancar** (error de la CLI sin consumo ni cambios, como un modelo que ya no existe) no gasta
+     intentos ni cuenta para la pausa sin avance: se prueba una vez más y, si se repite, queda bloqueada como error de
+     configuración. Se corrige y se reintenta con `flujo.cmd reintentar`.
    - **Escribe la auditoría** (`Auditorias/auditoria-<fecha>-<tarea>.md`).
 3. **Revisar.** En cada sesión, lo primero es `flujo.cmd pendientes`, que en pocas líneas muestra:
    - qué está «por revisar», con su auditoría y el tamaño del diff;
@@ -56,7 +61,9 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
 4. **Decidir.** El orquestador lee la auditoría y el diff y da su veredicto:
    `flujo.cmd veredicto <tarea> acepta|corrige|descarta "motivo"`. **No crea otra auditoría ni la reescribe:** el
    veredicto se escribe en la última sección de la existente. `corrige` devuelve la tarea a la cola con el motivo como
-   traspaso.
+   traspaso. Una **bloqueada** cuyo error fue suyo (un prompt equivocado, una dependencia, la configuración) la
+   reintenta él mismo: `flujo.cmd reintentar <tarea> "motivo" [--prompt <archivo>] [--desde-cero]`, con intentos
+   nuevos. Si el error fue del ejecutor, reasigna (`asignar`) o descarta.
 5. **Publicar (si el proyecto lo activó).** Una tarea aceptada se integra en `main` y sube sola, con sus registros (ver
    «Publicar en GitHub» en `INSTALAR.md`). Si no está activo, integrar y subir es decisión del usuario.
 

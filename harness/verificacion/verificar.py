@@ -174,21 +174,30 @@ def resumen_compilacion(texto):
     return f"{len(re.findall(r'warning:', texto, re.I))} advertencias"
 
 
-# Líneas de resumen de los ejecutores de pruebas más comunes; si ninguna aparece, la última línea con texto.
+# Líneas de resumen de los ejecutores de pruebas más comunes. Un comando de pruebas puede correr varias suites (un
+# script que corre las de Laravel y las del panel): se juntan todas, en orden, no solo la última. Si ninguna aparece,
+# la última línea con texto.
 RESUMENES = (r"\d+% tests passed.*",                       # CTest
              r"test result: .*",                            # cargo test
              r"(?:Passed|Failed)!\s+-.*",                   # dotnet test
              r"Tests run: \d+, Failures: \d+.*",            # Maven / Surefire
-             r"Tests?:\s+\d+.*(?:passed|failed).*",         # Jest / Vitest
+             r"Tests?:\s+\d+.*(?:passed|failed).*",         # Jest / Pest / Laravel
+             r"^\s*Tests?\s{2,}\d+.*(?:passed|failed).*",   # Vitest («Tests  12 passed (12)»)
+             r"^OK \(\d+ tests?.*\)",                        # PHPUnit
+             r"^\s*\d+ passing\b.*",                         # Mocha
              r"=+ .*(?:passed|failed|error).* =+",          # pytest
              r"^(?:ok|FAIL)\s+\S+.*")                       # go test
 
 
 def resumen_pruebas(texto):
+    hallados = []
     for patron in RESUMENES:
-        hallado = re.findall(patron, texto, re.M)
-        if hallado:
-            return hallado[-1].strip("= \t")[:90]
+        for m in re.finditer(patron, texto, re.M):
+            hallados.append((m.start(), " ".join(m.group(0).strip("= \t").split())[:90]))
+    if hallados:
+        vistos = list(dict.fromkeys(x for _, x in sorted(hallados)))
+        texto_res = " · ".join(vistos[-6:])
+        return (f"{len(vistos)} suites: " if len(vistos) > 1 else "") + texto_res[:400]
     lineas = [x.strip() for x in texto.splitlines() if x.strip()]
     return lineas[-1][:90] if lineas else "sin salida"
 
@@ -243,6 +252,7 @@ def main():
 
     candado = conf.get("candado", "")  # vacío: el proyecto no usa candado (pruebas que no se pisan entre sí)
     tomado, error = False, ""
+    tras_arreglos = None
     try:
         bat.esperar(lambda: ocupado(conf), "Esperando turno")
         if candado and not bat.detenida:  # si se pidió parar mientras esperaba, no toma el candado
@@ -261,6 +271,12 @@ def main():
             bat.pasos.append({"paso": f"arreglo {i + 1}: {arreglo}", "codigo": 0, "inicio": ahora(), "fin": ahora(),
                               "resumen": (f"código {r.returncode} · " if r.returncode else "") + ultima})
             print(f"{ui.c('tenue')}· arreglo {arreglo} · código {r.returncode}{R}", flush=True)
+        if conf.get("arreglos") and not args.solo_interfaz:
+            # Lo que quedó sin seguimiento después de los arreglos (y antes de compilar): eso sí es de la tarea y
+            # entra al commit; lo que aparezca después (compilados, informes) no.
+            g = subprocess.run(["git", "-C", repo, "ls-files", "--others", "--exclude-standard", "-z"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+            tras_arreglos = [x for x in g.stdout.split("\0") if x]
         for d in compilar:
             if bat.detenida:
                 break
@@ -305,6 +321,8 @@ def main():
     ok = len(bat.pasos) == total and all(p["codigo"] == 0 for p in bat.pasos)
     estado = {"nombre": args.nombre, "repo": repo, "ok": ok, "error": error, "pasos": bat.pasos, "total": total,
               "logs": os.path.relpath(bat.logdir, ui.DATOS), "fin": datetime.datetime.now().isoformat(timespec="seconds")}
+    if tras_arreglos is not None:
+        estado["sin_seguimiento_tras_arreglos"] = tras_arreglos
     with open(os.path.join(ESTADO, f"verificacion-{args.nombre}.json"), "w", encoding="utf-8") as f:
         json.dump(estado, f, ensure_ascii=False, indent=2)
     col = "ok" if ok else "error"

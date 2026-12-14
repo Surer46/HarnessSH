@@ -12,6 +12,7 @@ Instrucciones dentro del prompt (un renglón cada una, opcionales):
                           (FLUJO_EJECUTOR, lo pone el supervisor); sin nombre, cualquiera
   FALSO: cuota-vuelve <min>   con sin-cuota, el mensaje dice cuándo vuelve («try again in <min> minutes»)
   FALSO: segundos <n>     duración aproximada del turno (por omisión 6)
+  FALSO: no-arranca       falla al instante, sin consumo ni cambios (como un modelo que ya no existe)
   FALSO: imagenes <n>     lee n imágenes (para probar la muestra máxima)
   FALSO: leccion <texto>  propone esa lección en su entrega
   FALSO: lento <n> [nombre]   tras la primera edición espera n segundos de verdad (aunque FLUJO_FALSO_VEL sea 0);
@@ -46,6 +47,9 @@ def main():
     t0 = time.time()
     conv = "falso-" + uuid.uuid4().hex[:8]
     e(tipo="init", conv=conv, modelo="falso-1")
+    if "no-arranca" in ins:
+        e(tipo="fin", status="ERROR", respuesta="Error: model not found", uso={}, duracion=0.1, conv=conv)
+        sys.exit(3)
 
     archivos = sorted(f for f in os.listdir(".") if os.path.isfile(f) and not f.startswith("."))[:3]
     for i, f in enumerate(archivos):

@@ -61,8 +61,10 @@ def para_el_orquestador(base, marcar=True):
         for t in bloqueadas:
             base.poner_meta(f"visto_bloqueo:{t['id']}", repr(t.get("actualizada")))
     if bloqueadas:
-        out.append(f"{len(bloqueadas)} bloqueada(s) ({', '.join(t['id'] for t in bloqueadas)}): decide (corrige, "
-                   "reasigna o descarta); solo si de verdad la decisión es del usuario, déjalo en «Para ti»")
+        out.append(f"{len(bloqueadas)} bloqueada(s) ({', '.join(t['id'] for t in bloqueadas)}): lee su auditoría y "
+                   "decide. Si el error fue tuyo (prompt, dependencia, configuración), «flujo.cmd reintentar <tarea> "
+                   "\"motivo\" [--prompt <archivo>] [--desde-cero]»; si no, reasigna o descarta. Solo si de verdad la "
+                   "decisión es del usuario, déjalo en «Para ti»")
     activas = base.tareas("pendiente", "corriendo", "verificando")
     if not activas and not revisar:
         out.append("la cola está vacía: planea y escribe las siguientes tareas en entrada/")

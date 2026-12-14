@@ -150,7 +150,8 @@ def duplicadas(repo, tarea):
     return sorted(glob.glob(os.path.join(repo, "Auditorias", f"auditoria-*-{tarea}.md")))
 
 
-DECISIONES = {"acepta": "Aceptada", "corrige": "Pide corrección", "descarta": "Descartada"}
+DECISIONES = {"acepta": "Aceptada", "corrige": "Pide corrección", "descarta": "Descartada",
+              "reintenta": "Reintento"}  # «reintenta»: flujo.cmd reintentar (una bloqueada vuelve a la cola)
 
 
 def poner_veredicto(path, decision, texto, quien="orquestador"):

@@ -30,7 +30,12 @@ escribe código de producción.
    ```
 
    La primera vez crea `config.json` con el nombre del proyecto y su repo, detectados solos: la primera carpeta con
-   `.git` subiendo desde `<proyecto>`. Muestra qué falta ajustar.
+   `.git` subiendo desde `<proyecto>`. Muestra qué falta ajustar. Si la CLI lista sus modelos (`agy models`,
+   `opencode models`), avisa cuando el modelo configurado no aparece: no lo cambia, porque el modelo es de cada
+   proyecto, pero evita que los intentos fallen al arrancar.
+
+   **Entorno propio:** si el proyecto tiene `flujo\.venv` (por ejemplo, con `textual`), `flujo.cmd` lo usa solo. Así,
+   extraer un ZIP nuevo encima no pierde ese ajuste.
 3. **Configurar** `<proyecto>\flujo\config.json`:
    - `ejecutores`: para cada CLI, `exe` (ruta o nombre en el `PATH`), `modelo`, `nombre` y, para Claude, `esfuerzo`,
      `permitidos` y `prohibidos` (los decide el usuario). Además, `cli_por_omision`.
@@ -72,7 +77,7 @@ Con el supervisor, el orquestador escribe tareas y da veredictos (ver la secció
 |---|---|
 | Diagnóstico | `revisar` |
 | Consumo por día, ejecutor y tarea | `uso [--dias 7]` |
-| Horario (solo en el principal) | `pausa`, `reanudar`, `extension`, `fin-extension` |
+| Horario (solo en el principal) | `pausa`, `reanudar`, `extension`, `fin-extension`. `reanudar` quita también la pausa del supervisor (tecla `p` o la de intentos seguidos sin avance) |
 | Datos de otro proyecto | `nuevo-proyecto <carpeta> --nombre "..." --repo <repo>` |
 | Un turno suelto, a mano | `ejecutor --cli gemini --bloque T1 --prompt <archivo>` (con `--conv <id>` continúa la conversación) |
 | Una batería suelta, a mano | `verificar T1`, con `--interfaz <pruebas>` si el proyecto las tiene |
@@ -93,7 +98,8 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 | Qué necesita de mí (lo primero en cada sesión) | `flujo.cmd pendientes`: qué revisar (con su auditoría y el tamaño del diff), qué está bloqueado, si hay lecciones esperando y si la cola quedó vacía (hay que planear). Unas líneas: no hace falta leer el tablero ni los registros |
 | Ver la cola | `flujo.cmd cola` |
 | Auditoría de una tarea | automática al quedar «por revisar», «bloqueada» o «aceptada»: `Auditorias/auditoria-<fecha>-<tarea>.md` en el repo del proyecto, con estado y motivo, rama y commit, cada intento (ejecutor, modelo, resultado, duración, tokens o «no reportado», verificación), `git diff --stat`, permisos negados, DECISIÓN/DUDA/PENDIENTE del ejecutor y los prompts enviados. **El orquestador no crea otra auditoría ni la reescribe a mano:** lee la existente y deja su veredicto con el comando de abajo. `flujo.cmd auditoria T003` la regenera y dice dónde está |
-| Veredicto del orquestador | `flujo.cmd veredicto T003 acepta "motivo"` (o `corrige`: vuelve a la cola con el motivo como traspaso; o `descarta`). Se escribe en la última sección de la auditoría existente; nunca en un archivo nuevo |
+| Reintentar una bloqueada cuyo error fue del orquestador | `flujo.cmd reintentar T003 "motivo" [--prompt <archivo.md>] [--intentos N] [--desde-cero]`: vuelve a la cola con intentos nuevos (por omisión, `max_intentos`). Con `--prompt`, el corregido reemplaza al anterior; con `--desde-cero`, se descarta lo que dejaron los intentos anteriores. Queda en la auditoría. Si el harness estaba pausado por intentos sin avance, la pausa se levanta. Tope: `limites.reintentos_orquestador` (2 por tarea); pasado, decide el usuario con la tecla `r`. El tope de tokens por tarea sigue valiendo |
+| Veredicto del orquestador | `flujo.cmd veredicto T003 acepta "motivo"` (o `corrige`: vuelve a la cola con el motivo como traspaso; o `descarta`). Se escribe en la última sección de la auditoría existente; nunca en un archivo nuevo. Desde la interfaz o la terminal: un `corrige` o un `reintentar` despierta al supervisor de la interfaz si se había detenido con la cola vacía; si no hay interfaz ni `correr`, el comando lo avisa |
 
 El usuario hace lo mismo en la interfaz: `a` agrega, `e` reasigna (en la pestaña del ejecutor o sobre la tarea en
 Cola), `d` detiene, `p` pausa, `q` sale (las tareas en curso vuelven a la cola).
@@ -229,7 +235,8 @@ Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.
 | Tokens por tarea (suma de sus intentos) | `tokens_por_tarea` (500000 por omisión; 0 = sin tope) | No se lanza otro intento y la tarea pasa a «Para ti». A mitad del turno, se corta si la CLI informa consumo por partes |
 | Tokens por día, todos juntos | `tokens_por_dia` (sin tope por omisión) | No se lanza nada nuevo hasta mañana; lo que corre termina |
 | Tokens por día de un ejecutor | `tokens_por_dia_ejecutor`: `{"Gemini": 1500000}` | Ese ejecutor queda fuera hasta mañana y sus tareas pasan a otro |
-| Intentos seguidos sin avance verificado | `intentos_sin_avance` (4) | Pausa y aviso en «Para ti»; `p` reanuda |
+| Intentos seguidos sin avance verificado | `intentos_sin_avance` (4) | Pausa y aviso en «Para ti»; `p` reanuda. Si la causa fue un error del orquestador, `flujo.cmd reintentar` la levanta |
+| Reintentos del orquestador | `reintentos_orquestador` (2 por tarea) | `flujo.cmd reintentar` se niega y la decisión pasa al usuario (tecla `r`) |
 | Muestra de imágenes por turno | `imagenes_por_turno` (5; 0 = sin límite) | Se corta el turno; en Claude, un hook niega la lectura de más antes de que ocurra |
 | Comando colgado del ejecutor | `max_min_comando` (10; 0 = sin límite) | Un comando de shell del ejecutor que pasa ese tiempo (un Godot que nunca cierra) se corta solo, sin cortar a la CLI: recibe el error y sigue su turno. Queda en la auditoría y en los eventos. Si no se puede cortar solo el comando, se detiene el turno. No aplica al mecánico ni a los comandos en segundo plano |
 | Tiempo y reintentos | `supervisor.max_min_tarea`, `supervisor.max_intentos` | Se detiene limpio / pasa a «Para ti» |

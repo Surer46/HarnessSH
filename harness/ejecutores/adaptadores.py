@@ -51,6 +51,7 @@ class Adaptador:
     tools = {}        # herramienta -> (etiqueta, símbolo, color)
     edicion = set()   # herramientas que modifican archivos (se miden sus cambios)
     prompt_por_stdin = False
+    listar_modelos = None  # argumentos con los que la CLI lista sus modelos («revisar» comprueba el configurado)
 
     def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
         """Línea de comando del turno. `conf` es la entrada de config.json; `ajustes`, una ruta libre en estado/ por si
@@ -90,8 +91,9 @@ class Adaptador:
 
 
 class AdaptadorGemini(Adaptador):
-    """Gemini 4 Neon por la CLI de AntiGravity (agy). Los registros anteriores al 2026-12-01 se llamaban neon-*."""
+    """Gemini por la CLI de AntiGravity (agy). Los registros anteriores al 2026-12-01 se llamaban neon-*."""
     clave, nombre, prefijo, banner = "gemini", "Gemini", "gemini", "GEMINI"
+    listar_modelos = ["models"]
     tools = {
         "read_file": ("Lee", "→", "aqua"), "view_file": ("Lee", "→", "aqua"), "list_dir": ("Lista", "→", "aqua"),
         "grep_search": ("Busca", "⌕", "aqua"), "find_by_name": ("Busca", "⌕", "aqua"),
@@ -118,7 +120,9 @@ class AdaptadorGemini(Adaptador):
         return modelo, esfuerzo
 
     def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
-        cmd = [exe, "-p", prompt, "--mode", "accept-edits", "--output-format", "stream-json", "--model", modelo]
+        cmd = [exe, "-p", prompt, "--mode", "accept-edits", "--output-format", "stream-json"]
+        if modelo:  # sin modelo, el que la CLI tenga por omisión
+            cmd += ["--model", modelo]
         if conv:
             cmd += ["--conversation", conv]
         if esfuerzo:  # solo con un modelo sin esfuerzo en el nombre
@@ -126,7 +130,8 @@ class AdaptadorGemini(Adaptador):
         return cmd
 
     def esfuerzo_por_omision(self, modelo, conf):
-        return modelo.rsplit("-", 1)[-1]  # gemini-4-neon-medium -> medium
+        fin = (modelo or "").rsplit("-", 1)[-1]  # gemini-4-neon-medium -> medium
+        return fin if fin in self.ESFUERZOS else ""
 
     def traducir(self, ev):
         kind = ev.get("event")
@@ -278,6 +283,7 @@ class AdaptadorOpenCode(Adaptador):
     """DeepSeek (u otro modelo) por OpenCode (opencode run --format json). Sin evento de resultado: el estado sale
     del código de salida. Los permisos van en un opencode.json propio (OPENCODE_CONFIG): «permitidos» y
     «prohibidos» de config.json son patrones de orden de shell; todo lo demás se niega."""
+    listar_modelos = ["models"]
     clave, nombre, prefijo, banner = "opencode", "OpenCode", "opencode", "OPENCODE"
     tools = {
         "read": ("Lee", "→", "aqua"), "list": ("Lista", "→", "aqua"), "glob": ("Busca", "⌕", "aqua"),

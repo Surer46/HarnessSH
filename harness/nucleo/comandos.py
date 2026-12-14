@@ -40,7 +40,9 @@ def pendientes(base, cfg, datos):
                     or "sin cambios").strip()
             out.append(f"  {t['id']}  {t['titulo']}  ·  {stat}  ·  {aud}")
     if bloqueadas:
-        out.append(f"BLOQUEADAS ({len(bloqueadas)}): decide (corrige, reasigna o descarta)")
+        out.append(f"BLOQUEADAS ({len(bloqueadas)}): decide. Si el error fue tuyo (prompt, dependencia, configuración): "
+                   "«flujo.cmd reintentar <tarea> \"motivo\" [--prompt <archivo>] [--desde-cero]»; si no, reasigna "
+                   "(asignar) o descarta (veredicto ... descarta)")
         for t in bloqueadas:
             out.append(f"  {t['id']}  {t['titulo']}  ·  {(t.get('nota') or '').splitlines()[0][:120] if t.get('nota') else ''}")
     sin_publicar = base.metas("publicar_pendiente:")
@@ -238,9 +240,75 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
         extra = " · " + publicar_tarea(base, cfg, tid, auditar=False)
     elif decision == "descarta":
         limpiar_remota(base, cfg, tid)
+    else:
+        extra = aviso_si_no_corre(base)
     path = auditoria.escribir(base, base.tarea(tid), repo, rama_base)
     base.poner_meta(f"auditada:{tid}", repr(base.tarea(tid)["actualizada"]))
     return f"{tid}: {auditoria.DECISIONES[decision].lower()} · {os.path.relpath(path, repo)}{extra}"
+
+
+def aviso_si_no_corre(base):
+    """Si el supervisor no está corriendo, lo que se acaba de encolar no arranca solo: se avisa en la misma línea."""
+    if time.time() - float(base.meta("supervisor_latido") or 0) < 30:
+        return ""
+    return " · el supervisor no está corriendo: ábrelo («flujo.cmd») o «flujo.cmd correr» en segundo plano"
+
+
+def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intentos=0, desde_cero=False):
+    """Devuelve a la cola una tarea bloqueada o fallida con intentos nuevos: el error fue del orquestador (un prompt
+    equivocado, una dependencia, la configuración), no del ejecutor. Con `prompt`, el corregido reemplaza al anterior;
+    con `desde_cero`, se descarta lo que dejaron los intentos anteriores. El orquestador tiene un tope por tarea
+    («limites.reintentos_orquestador», 2): pasado, la decisión es del usuario (tecla r). El tope de tokens por tarea
+    sigue valiendo. Si el harness estaba pausado por intentos seguidos sin avance, la pausa se levanta: su causa era
+    este error. Devuelve una línea."""
+    t = base.tarea(tid)
+    if not t:
+        raise ValueError(f"no existe la tarea {tid}")
+    if t["estado"] not in ("bloqueada", "fallida"):
+        raise ValueError(f"{tid} está {t['estado'].replace('_', ' ')}: se reintenta una bloqueada o fallida "
+                         "(una por revisar se corrige con «veredicto <tarea> corrige»)")
+    if not motivo.strip():
+        raise ValueError("el reintento necesita el motivo: qué estaba mal y qué se corrigió")
+    limites = cfg.get("limites") or {}
+    hechos = int(base.meta(f"reintentos:{tid}") or 0)
+    tope = int(limites.get("reintentos_orquestador", 2) or 0)
+    if quien == "orquestador" and tope and hechos >= tope:
+        raise ValueError(f"{tid} ya se reintentó {hechos} veces por el orquestador (tope "
+                         "limites.reintentos_orquestador): ahora decide el usuario (tecla r en la interfaz)")
+    sup_cfg = cfg.get("supervisor") or {}
+    nuevos = intentos or int(sup_cfg.get("max_intentos", 3))
+    repo = os.path.abspath(cfg.get("repo") or ".")
+    cambio = {"estado": "pendiente", "asignada": None, "max_intentos": (t.get("intentos") or 0) + nuevos,
+              "nota": f"reintento ({quien}): {motivo}"}
+    if prompt:
+        cambio["descripcion"] = prompt
+    if desde_cero and t.get("rama"):
+        rama = t["rama"]
+        for bloque in subprocess.run(["git", "-C", repo, "worktree", "list", "--porcelain"], capture_output=True,
+                                     text=True, encoding="utf-8", errors="replace").stdout.split("\n\n"):
+            if f"branch refs/heads/{rama}" in bloque:  # un worktree la tiene: se suelta antes de borrarla
+                wt = bloque.splitlines()[0].split(" ", 1)[1]
+                subprocess.run(["git", "-C", wt, "checkout", "-q", "--detach"], capture_output=True)
+        subprocess.run(["git", "-C", repo, "branch", "-D", rama], capture_output=True)
+        cambio["rama"] = None
+    base.actualizar(tid, **cambio)
+    if quien == "orquestador":
+        base.poner_meta(f"reintentos:{tid}", hechos + 1)
+    levantada = ""
+    if base.meta("pausa") == "1" and "sin avance" in (base.meta("pausa_motivo") or ""):
+        base.poner_meta("pausa", "0")
+        base.poner_meta("racha_sin_avance", 0)
+        levantada = " · se levanta la pausa por intentos sin avance (su causa era este error)"
+    rama_base = sup_cfg.get("rama_base") or cfg.get("rama_principal") or "main"
+    path = auditoria.ruta(repo, tid)
+    if not os.path.exists(path):
+        path = auditoria.escribir(base, t, repo, rama_base)
+    detalle = motivo + (" · prompt corregido" if prompt else "") + (" · desde cero" if desde_cero else "") \
+        + f" · {nuevos} intento(s) nuevo(s)"
+    auditoria.poner_veredicto(path, "reintenta", detalle, quien)
+    auditoria.escribir(base, base.tarea(tid), repo, rama_base)
+    base.evento("tarea", f"{tid}: vuelve a la cola ({quien}): {detalle}{levantada}", tid)
+    return f"{tid} vuelve a la cola con {nuevos} intento(s) nuevo(s){levantada}" + aviso_si_no_corre(base)
 
 
 def limpiar_remota(base, cfg, tid):
@@ -375,9 +443,16 @@ def main(argv=None):
     au.add_argument("tarea")
     v = sub.add_parser("veredicto", help="el veredicto del orquestador, escrito en la auditoría que ya existe")
     v.add_argument("tarea")
-    v.add_argument("decision", choices=list(auditoria.DECISIONES),
+    v.add_argument("decision", choices=("acepta", "corrige", "descarta"),
                    help="acepta (queda aceptada) · corrige (vuelve a la cola con el motivo como traspaso) · descarta")
     v.add_argument("motivo")
+    ri = sub.add_parser("reintentar", help="devuelve a la cola una tarea bloqueada o fallida (el error fue del "
+                                           "orquestador: prompt, dependencia, configuración), con intentos nuevos")
+    ri.add_argument("tarea")
+    ri.add_argument("motivo", help="qué estaba mal y qué se corrigió (queda en la auditoría)")
+    ri.add_argument("--prompt", help="archivo con el prompt corregido (un .md de entrada con su bloque text, o texto)")
+    ri.add_argument("--intentos", type=int, default=0, help="intentos nuevos (por omisión, supervisor.max_intentos)")
+    ri.add_argument("--desde-cero", action="store_true", help="descarta lo que dejaron los intentos anteriores")
     ea = sub.add_parser("ejecutor-agregar", help="suma un ejecutor al proyecto (rige en segundos, sin detener a nadie)")
     ea.add_argument("nombre")
     ea.add_argument("--cli", required=True)
@@ -457,6 +532,16 @@ def main(argv=None):
             print(decidir_leccion(ui.DATOS, a.n, a.cmd == "leccion-aprobar"))
         elif a.cmd == "veredicto":
             print(dar_veredicto(base, cfg, a.tarea, a.decision, a.motivo))
+        elif a.cmd == "reintentar":
+            prompt = None
+            if a.prompt:
+                if not os.path.isfile(a.prompt):
+                    raise ValueError(f"no existe {a.prompt}")
+                with open(a.prompt, encoding="utf-8") as f:
+                    texto = f.read()
+                prompt = leer_tarea_md(texto).get("descripcion") or texto.strip()
+            print(reintentar(base, cfg, a.tarea, a.motivo, prompt=prompt, intentos=a.intentos,
+                             desde_cero=a.desde_cero))
         elif a.cmd == "ejecutor-agregar":
             print(agregar_ejecutor(ui.DATOS, a.nombre, a.cli, a.modelo, a.esfuerzo))
         elif a.cmd == "ejecutor-quitar":
@@ -486,7 +571,7 @@ def main(argv=None):
         sys.exit(str(e))
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
                  "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
-                 "receta", "publicar", "satelite", "cuota", "ronda"):
+                 "receta", "publicar", "satelite", "cuota", "ronda", "reintentar"):
         return 0
     elif a.cmd == "cola":
         for x in base.tareas():

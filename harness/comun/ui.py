@@ -14,7 +14,7 @@ HERE = rutas.RAIZ  # carpeta del código del harness (donde está flujo.py), com
 # Datos del proyecto (config.json, flujo.db, estado/, logs/, uso-*.csv). Por omisión, junto al código; para otro
 # proyecto, la carpeta que diga la variable FLUJO_DATOS (la prepara «flujo.cmd nuevo-proyecto»).
 DATOS = os.path.abspath(os.environ.get("FLUJO_DATOS") or HERE)
-VERSION = "3.2.1"
+VERSION = "3.3.0"
 # Copia portátil (extraída de un ZIP): lleva el archivo .portatil y crea su configuración sola al primer uso.
 PORTATIL = os.path.exists(os.path.join(HERE, ".portatil"))
 
@@ -22,7 +22,8 @@ PORTATIL = os.path.exists(os.path.join(HERE, ".portatil"))
 PLANTILLA = {
     "cli_por_omision": "gemini",
     "ejecutores": {
-        "gemini": {"exe": "agy", "modelo": "gemini-4-neon-medium", "nombre": "Gemini 4 Neon"},
+        # Sin modelo fijo: el que la CLI tenga por omisión. El de cada proyecto se elige en su config.json.
+        "gemini": {"exe": "agy", "nombre": "Gemini (agy)"},
         "claude": {"exe": "claude", "modelo": "sonnet", "esfuerzo": "medium", "nombre": "Claude Code",
                    "permitidos": []},
     },
@@ -164,6 +165,8 @@ setlocal
 set "FLUJO_DATOS=%~dp0."
 set "PY=python"
 where python >nul 2>nul || set "PY=py -3"
+rem Si el proyecto tiene su propio entorno (flujo\\.venv, con textual), se usa ese: extraer un ZIP nuevo no lo pierde.
+if exist "%~dp0.venv\\Scripts\\python.exe" set "PY="%~dp0.venv\\Scripts\\python.exe""
 %PY% "%~dp0flujo.py" %*
 """
 

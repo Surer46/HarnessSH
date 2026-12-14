@@ -81,6 +81,9 @@ from harness.nucleo.tareas import (INSTRUCCION_ENTREGA, NADA, encolar, entrega_d
 PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "falso": "falso"}
 
 
+ARRANQUE_FALLIDO_S = 20  # un fallo sin consumo ni cambios en menos de esto es de configuración
+
+
 class Seguimiento:
     """Un proceso que lanzó otro supervisor (antes de un reinicio en caliente) y que se sigue por sus archivos, sin
     handle: vivo mientras su latido (estado/*.vivo.json, se reescribe cada segundo) esté fresco; terminado cuando
@@ -252,6 +255,13 @@ class Supervisor:
         self.db.poner_meta("pausa", "1")
         self.db.poner_meta("pausa_motivo", motivo)
         self._ev("pausa", f"En pausa: {motivo}. Lo que está en curso termina; no se lanza nada nuevo.")
+
+    def hay_trabajo_nuevo(self):
+        """Con el supervisor detenido (cola vacía o pausa): ¿apareció algo que lanzar? Una tarea en cola (un veredicto
+        «corrige» o un «reintentar» desde la terminal), un .md en entrada/, y sin pausa ni tope del día."""
+        if self.pausado or self.tope_dia_alcanzado():
+            return False
+        return bool(self.db.tareas("pendiente") or glob.glob(os.path.join(self.entrada, "*.md")))
 
     def reanudar(self):
         self.db.poner_meta("pausa", "0")
@@ -999,17 +1009,65 @@ class Supervisor:
         if es_sin_cuota(status, texto_fin):
             self._emergencia_cuota(s, status, texto_fin)
             return
+        uso_total = (est.get("uso") or {}).get("total_tokens") or 0
+        if status not in ("SUCCESS", "DETENIDO", "INTERRUMPIDO") and not uso_total and not est.get("cambios") \
+                and float(est.get("duracion_s") or 0) < ARRANQUE_FALLIDO_S:
+            # Falló al arrancar, sin consumo ni cambios (un modelo que ya no existe, una CLI mal configurada): es
+            # configuración, no trabajo. No gasta intento ni cuenta para la pausa sin avance, y no se repite igual:
+            # queda bloqueada con el error para que se corrija y se reintente («flujo.cmd reintentar»).
+            t = self.db.tarea(s.tarea["id"])
+            detalle = " ".join(texto_fin.split())[:200] or status
+            veces = int(self.db.meta(f"arranque:{t['id']}") or 0) + 1
+            self.db.poner_meta(f"arranque:{t['id']}", veces)
+            if veces == 1:  # puede ser un tropiezo de la red: una vez más, sin gastar intento
+                self.db.actualizar(t["id"], estado="pendiente", asignada=None,
+                                   max_intentos=(t.get("max_intentos") or self.max_intentos) + 1)
+                self._ev("reintento", f"{t['id']}: {s.nombre} falló al arrancar sin consumo ({detalle[:120]}); se "
+                                      "prueba una vez más sin gastar intento", t["id"], s.nombre)
+                self._liberar(s)
+                return
+            self.db.borrar_meta(f"arranque:{t['id']}")
+            self.db.actualizar(t["id"], estado="bloqueada", asignada=None,
+                               max_intentos=(t.get("max_intentos") or self.max_intentos) + 1,
+                               nota=f"falló al arrancar (configuración, no gastó intento): {detalle}")
+            self._ev("bloqueo", f"{t['id']}: {s.nombre} falló al arrancar sin consumo ({detalle[:120]}); es "
+                                "configuración: corrígela y «flujo.cmd reintentar» (no gastó intento)", t["id"], s.nombre)
+            self._liberar(s)
+            return
         if status != "SUCCESS":
             detalle = (self._leer(est.get("respuesta")).strip().splitlines() or [""])[-1]
             self._fallo(s, f"el ejecutor terminó con {status}"
                         + (f" ({detalle[:160]})" if status == "DETENIDO" and detalle else ""))
             return
+        self.db.borrar_meta(f"arranque:{s.tarea['id']}")
         if not est.get("cambios"):
             self._fallo(s, "el ejecutor no cambió ningún archivo")
             return
         self._verificar(s)
 
+    def _estado_arbol(self, wt):
+        """(rutas cambiadas, rutas sin seguimiento) del worktree, según git (no cuenta lo ignorado)."""
+        out = self._git(wt, "status", "--porcelain", "-z", "-uall", check=False).stdout
+        partes, todas, nuevas, i = out.split("\0"), set(), set(), 0
+        while i < len(partes):
+            e = partes[i]
+            i += 1
+            if len(e) < 4:
+                continue
+            xy, ruta = e[:2], e[3:]
+            todas.add(ruta)
+            if xy == "??":
+                nuevas.add(ruta)
+            if "R" in xy or "C" in xy:  # renombrado: el siguiente campo es la ruta de antes
+                todas.add(partes[i])
+                i += 1
+        return todas, nuevas
+
     def _verificar(self, s):
+        # Lo que cambió el ejecutor, antes de que la verificación compile o genere archivos: el commit lleva solo esto
+        # (y lo que los arreglos toquen en archivos seguidos), nunca lo que dejó la compilación (un dist/, por ejemplo).
+        todas, _ = self._estado_arbol(s.worktree)
+        self.db.poner_meta(f"cambios_ej:{s.intento}", json.dumps(sorted(todas), ensure_ascii=False))
         conf = ui.verificacion(self.cfg)
         if not conf.get("pruebas"):
             self.db.poner_verificacion(s.intento, "SIN PRUEBAS: el proyecto no define verificacion.pruebas")
@@ -1046,9 +1104,25 @@ class Supervisor:
         est = self._json(os.path.join(self.estado_dir, f"verificacion-{s.verif_nombre}.json"))
         resumen = self._resumen_verificacion(est, s.verif.returncode)
         self.db.poner_verificacion(s.intento, resumen)
+        previas = self.db.meta(f"cambios_ej:{s.intento}")
+        del_ejecutor = set(json.loads(previas)) if previas else None
+        if del_ejecutor is not None:
+            del_ejecutor |= set(est.get("sin_seguimiento_tras_arreglos") or [])  # lo que crearon los arreglos
+            # Lo que la verificación dejó sin seguimiento (compilados, informes) no es del ejecutor: se borra, para
+            # que no entre en este commit ni pase a la tarea siguiente en este mismo worktree.
+            _, nuevas = self._estado_arbol(s.worktree)
+            sobrantes = sorted(nuevas - del_ejecutor)
+            for i in range(0, len(sobrantes), 100):
+                self._git(s.worktree, "clean", "-qfd", "--", *sobrantes[i:i + 100], check=False)
         if s.verif.returncode == 0 and est.get("ok", True):
             tid = s.tarea["id"]
-            self._git(s.worktree, "add", "-A")
+            if del_ejecutor is None:  # sin la foto previa (p. ej. el supervisor se reinició a mitad): todo
+                self._git(s.worktree, "add", "-A")
+            else:
+                self._git(s.worktree, "add", "-u", check=False)  # lo seguido, también lo que tocaron los arreglos
+                lista = sorted(del_ejecutor)
+                for i in range(0, len(lista), 100):
+                    self._git(s.worktree, "add", "-A", "--", *lista[i:i + 100], check=False)
             nada = not self._git(s.worktree, "status", "--porcelain", check=False).stdout.strip()
             r = subprocess.CompletedProcess([], 0, "", "") if nada else self._git(
                 s.worktree, *self._identidad(s.worktree), "commit", "-q", "-m",

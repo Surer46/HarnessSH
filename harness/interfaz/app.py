@@ -37,7 +37,7 @@ from textual.widgets.option_list import Option
 from harness.comun import estilo, ui
 from harness.ejecutores import ejecutor
 from harness.nucleo import auditoria, publicar, recarga
-from harness.nucleo.comandos import _guardar_config, _leer_config, agregar_ejecutor, dar_veredicto
+from harness.nucleo.comandos import _guardar_config, _leer_config, agregar_ejecutor, dar_veredicto, reintentar
 from harness.nucleo.lecciones import listar_lecciones
 from harness.nucleo.supervisor import Supervisor
 from harness.nucleo.tareas import resolver_ejecutor
@@ -818,6 +818,7 @@ class FlujoApp(App):
         self.banner_hasta = self.t0 + (0.9 if banner_animado else 0)
         self.ultimo_evento = 0
         self.eventos = []
+        self._reactivar_cada = 0.0
         self._db_cada = 0.0
         self._cache = {}
         try:
@@ -909,6 +910,13 @@ class FlujoApp(App):
             self._leer_base()
         if self.sup.terminado and self.salir_al_terminar:
             self.exit()
+        elif self.sup.terminado and time.time() - self._reactivar_cada >= 2:
+            # Lo que se hace desde la terminal (veredicto corrige, reintentar, reanudar, una tarea en entrada/) también
+            # lo despierta, no solo las teclas de la interfaz.
+            self._reactivar_cada = time.time()
+            if self.sup.hay_trabajo_nuevo():
+                self.sup.terminado = False
+                self.sup.iniciar()
 
     def _leer_base(self):
         db = self.sup.db
@@ -1472,8 +1480,11 @@ class FlujoApp(App):
         if t["estado"] not in ("bloqueada", "fallida"):
             self.notify(f"{tid} no está bloqueada", severity="warning")
             return
-        self.sup.db.actualizar(tid, estado="pendiente", max_intentos=(t["intentos"] or 0) + 1)
-        self.sup.db.evento("tarea", f"{tid}: el usuario la devuelve a la cola para un intento más", tid)
+        try:  # lo mismo que «flujo.cmd reintentar», sin el tope del orquestador: lo decide el usuario
+            reintentar(self.sup.db, self.sup.cfg, tid, "el usuario la devuelve a la cola", quien="usuario", intentos=1)
+        except ValueError as e:
+            self.notify(str(e), severity="warning")
+            return
         if self.sup.terminado:
             self.sup.terminado = False
             self.sup.iniciar()

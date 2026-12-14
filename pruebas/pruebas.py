@@ -1147,6 +1147,105 @@ def prueba_orquestador_autonomo_hook_y_esperar():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_orquestador_reintenta_tras_su_error():
+    """Una tarea agota sus intentos por un prompt equivocado (rompe las pruebas) y el harness se pausa por la racha sin
+    avance. El orquestador la reintenta él mismo con el prompt corregido y desde cero: vuelve a la cola, la pausa se
+    levanta, pasa y queda en la auditoría. Su tope por tarea se respeta; el usuario (tecla r) no tiene ese tope."""
+    base = copia()
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {"intentos_sin_avance": 3},
+                                    [("Uno", "FALSO: rompe falso/roto.md\nuno", ["falso/"])])
+        config(base, lambda c: c["limites"].update(reintentos_orquestador=1))
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        t = leer_base(base, "SELECT estado, intentos, max_intentos, rama FROM tareas WHERE id='T001'")[0]
+        assert t["estado"] == "bloqueada" and t["intentos"] == 3, (t, out[-800:])
+        meta = {r["clave"]: r["valor"] for r in leer_base(base, "SELECT clave, valor FROM meta")}
+        assert meta.get("pausa") == "1" and "sin avance" in meta.get("pausa_motivo", ""), meta
+        cod, out = correr(base, "flujo.py", "veredicto", "T001", "acepta", "x")  # aceptar una bloqueada sí se puede;
+        cod, out = correr(base, "flujo.py", "reintentar", "T001", "y")          # reintentar solo bloqueada/fallida
+        assert "se reintenta una bloqueada o fallida" in out, out
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        b = dbmod.abrir(base)
+        b.actualizar("T001", estado="bloqueada")
+        b.cerrar()
+        open(os.path.join(base, "prompt.md"), "w", encoding="utf-8").write("# Uno\n```text\nuno, bien escrito\n```\n")
+        cod, out = correr(base, "flujo.py", "reintentar", "T001", "el prompt pedía romper un archivo",
+                          "--prompt", os.path.join(base, "prompt.md"), "--desde-cero")
+        assert cod == 0 and "vuelve a la cola con 3 intento(s) nuevo(s)" in out and "se levanta la pausa" in out, out
+        t = leer_base(base, "SELECT estado, max_intentos, descripcion FROM tareas WHERE id='T001'")[0]
+        assert t["estado"] == "pendiente" and t["max_intentos"] == 6 and t["descripcion"] == "uno, bien escrito", t
+        assert "tarea/T001" not in subprocess.run(["git", "-C", repo, "branch"], capture_output=True, text=True).stdout
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        t = leer_base(base, "SELECT estado FROM tareas WHERE id='T001'")[0]
+        assert t["estado"] == "por_revisar", (t, out[-800:])
+        aud = next(x for x in os.listdir(os.path.join(repo, "Auditorias")) if x.endswith("T001.md"))
+        texto = open(os.path.join(repo, "Auditorias", aud), encoding="utf-8").read()
+        assert "**Reintento**" in texto and "prompt corregido" in texto and "desde cero" in texto, texto[-800:]
+        b = dbmod.abrir(base)
+        b.actualizar("T001", estado="bloqueada")
+        b.cerrar()
+        cod, out = correr(base, "flujo.py", "reintentar", "T001", "otra vez")
+        assert cod != 0 and "ahora decide el usuario" in out, out  # tope del orquestador (1 en esta prueba)
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_arranque_fallido_compilados_y_reanudar():
+    """Un fallo al arrancar (sin consumo ni cambios) no gasta intentos: una vez más y luego bloqueada como
+    configuración. Lo que deja la verificación sin seguimiento (un dist/ compilado) no entra al commit ni pasa a la
+    tarea siguiente. «flujo.cmd reanudar» quita también la pausa del supervisor."""
+    base = copia()
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {"intentos_sin_avance": 0},
+                                    [("Rota", "FALSO: no-arranca\nx", ["a/"]), ("Buena", "y", ["falso/"])])
+        # La verificación «compila»: deja panel/web/dist/app.js sin seguimiento.
+        open(os.path.join(repo, "check.py"), "a").write(
+            "os.makedirs('panel/web/dist', exist_ok=True)\nopen('panel/web/dist/app.js', 'w').write('x')\n")
+        subprocess.run(["git", "-C", repo, "commit", "-qam", "check compila"], capture_output=True)
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        t = {x["id"]: x for x in leer_base(base, "SELECT id, estado, intentos, max_intentos, nota FROM tareas")}
+        assert t["T001"]["estado"] == "bloqueada" and "falló al arrancar" in t["T001"]["nota"], (t, out[-800:])
+        assert t["T001"]["max_intentos"] - t["T001"]["intentos"] == 3, t["T001"]  # no gastó intentos
+        assert t["T002"]["estado"] == "por_revisar", t
+        arbol = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "--name-only", "tarea/T002"], capture_output=True,
+                               text=True).stdout
+        assert "falso/T002.md" in arbol and "dist" not in arbol, arbol
+        wt = os.path.join(base, "wt", "falso-a")
+        assert not os.path.exists(os.path.join(wt, "panel", "web", "dist")), "el compilado quedó en el worktree"
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        b = dbmod.abrir(base)
+        b.poner_meta("pausa", "1")
+        b.poner_meta("pausa_motivo", "4 intentos seguidos sin avance verificado")
+        b.cerrar()
+        cod, out = correr(base, "flujo.py", "reanudar")
+        assert "la del supervisor" in out, out
+        assert {r["clave"]: r["valor"] for r in leer_base(base, "SELECT clave, valor FROM meta")}["pausa"] == "0"
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_revisar_avisa_modelo_que_la_cli_no_tiene():
+    """Si la CLI lista sus modelos y el configurado no está, revisar avisa (no lo da por error ni lo cambia)."""
+    base = copia()
+    try:
+        open(os.path.join(base, "agy_falso.py"), "w").write(
+            "import sys\nif sys.argv[1:] == ['models']:\n    print('gemini-5-orbit-low\\ngemini-5-orbit-medium')\n")
+        open(os.path.join(base, "agy.cmd"), "w").write(f'@"{sys.executable}" "{os.path.join(base, "agy_falso.py")}" %*\r\n')
+        config(base, lambda c: c["ejecutores"]["gemini"].update(exe=os.path.join(base, "agy.cmd"),
+                                                                 modelo="gemini-4-neon-medium"))
+        cod, out = correr(base, "flujo.py", "revisar")
+        assert "! el modelo «gemini-4-neon-medium» de gemini no aparece" in out, out
+        config(base, lambda c: c["ejecutores"]["gemini"].update(modelo="gemini-5-orbit-medium"))
+        cod, out = correr(base, "flujo.py", "revisar")
+        assert "no aparece" not in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def leer_base(base, sql):
     import sqlite3
     cx = sqlite3.connect(os.path.join(base, "flujo.db"))
