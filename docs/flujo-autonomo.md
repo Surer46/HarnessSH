@@ -31,7 +31,8 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
 
 1. **Escribir (un solo paso).** El orquestador deja un Markdown en `entrada/` con el título, `- Ejecutor:` (nombre o
    alias; sin esta línea, el primero libre), y si hace falta `- Modelo:`, `- Esfuerzo:`, `- Archivos:` (lo que toca;
-   sin esta línea corre sola), `- Depende de:` y `- Ronda:` (agrupa tareas: el harness mantiene un resumen conjunto en
+   **sin esta línea corre sola: no deja correr nada a la vez**. Para que dos ejecutores trabajen en paralelo, cada
+   tarea declara sus archivos o carpetas, y las de archivos distintos corren juntas), `- Depende de:` y `- Ronda:` (agrupa tareas: el harness mantiene un resumen conjunto en
    `Auditorias/ronda-<fecha>-<ronda>.md`), seguido del prompt en un bloque ```text. El harness lo encola para ese
    ejecutor y lo lanza cuando esté libre. Un nombre de ejecutor que no existe se rechaza con el motivo
    (`entrada/rechazadas/`). **Sin pedir visto bueno:** el orquestador elige y escribe las tareas

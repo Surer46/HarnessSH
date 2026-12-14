@@ -189,6 +189,24 @@ class Base:
                 return False
         return True
 
+    def motivo_espera(self, t):
+        """Por qué una tarea pendiente no ha arrancado (o "" si nada la frena en la cola): dependencias o archivos que
+        pisa con las que corren. Lo de cada ejecutor (ocupado, sin cuota) lo agrega quien conoce los ejecutores."""
+        if not self.dependencias_listas(t):
+            faltan = [d for d in t.get("depende") or [] if (self.tarea(d) or {}).get("estado") not in
+                      ("por_revisar", "aceptada", "fallida")]
+            return f"espera a sus dependencias ({', '.join(faltan)})"
+        for a in self.tareas(*ACTIVOS):
+            if conflicto(t["archivos"], a["archivos"]):
+                if not t["archivos"]:
+                    return (f"no declaró «- Archivos:», así que no corre junto a ninguna otra (espera a {a['id']}); "
+                            "declararlos la deja correr en paralelo")
+                if not a["archivos"]:
+                    return (f"{a['id']} (en curso) no declaró «- Archivos:» y no deja correr nada a la vez; espera "
+                            "a que termine")
+                return f"pisa archivos con {a['id']} (en curso); espera a que termine"
+        return ""
+
     def siguiente(self, ejecutor, cli=None, externos=()):
         """La tarea pendiente de mayor prioridad que puede tomar ese ejecutor sin pisar archivos de las que corren.
         Una tarea con «ejecutor» solo la toma ese ejecutor (por nombre o por CLI). El mecánico solo toma tareas de

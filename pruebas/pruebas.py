@@ -1246,6 +1246,45 @@ def prueba_revisar_avisa_modelo_que_la_cli_no_tiene():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_paralelo_y_motivo_de_espera():
+    """Dos ejecutores corren a la vez si sus tareas declaran archivos distintos. Una tarea sin «- Archivos:» no corre
+    junto a ninguna: se avisa al encolarla y «cola» y «pendientes» dicen por qué espera."""
+    base = copia()
+    p = None
+    try:
+        proyecto_con_limites(base, ["Falso A", "Falso B"], {"intentos_sin_avance": 0}, [])
+        tareas = [("1", "# Uno\n- Ejecutor: Falso A\n- Archivos: a/\n```text\nFALSO: lento 8\nFALSO: edita a/uno.md\nx\n```\n"),
+                  ("2", "# Dos\n- Ejecutor: Falso B\n- Archivos: b/\n```text\nFALSO: lento 8\nFALSO: edita b/dos.md\ny\n```\n"),
+                  ("3", "# Tres\n- Ejecutor: Falso B\n```text\nz\n```\n")]
+        for i, (n, texto) in enumerate(tareas):
+            path = os.path.join(base, "entrada", f"{n}.md")
+            open(path, "w", encoding="utf-8").write(texto)
+            os.utime(path, (time.time() + i, time.time() + i))
+        p = subprocess.Popen(py("supervisor.py", "correr"), cwd=base, env=ENV, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            corriendo = [x["id"] for x in leer_base(base, "SELECT id FROM tareas WHERE estado='corriendo'")] \
+                if os.path.exists(os.path.join(base, "flujo.db")) else []
+            if len(corriendo) == 2:
+                break
+            time.sleep(0.3)
+        assert sorted(corriendo) == ["T001", "T002"], corriendo  # los dos ejecutores a la vez
+        cod, out = correr(base, "flujo.py", "cola")
+        assert "T003" in out and "no declaró «- Archivos:»" in out, out
+        cod, out = correr(base, "flujo.py", "pendientes")
+        assert "EN ESPERA POR ARCHIVOS (1)" in out, out
+        assert esperar_evento(base, "T003 no declaró «- Archivos:»", 10)
+        p.wait(timeout=180)
+        t = {x["id"]: x["estado"] for x in leer_base(base, "SELECT id, estado FROM tareas")}
+        assert t == {"T001": "por_revisar", "T002": "por_revisar", "T003": "por_revisar"}, t
+    finally:
+        if p and p.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def leer_base(base, sql):
     import sqlite3
     cx = sqlite3.connect(os.path.join(base, "flujo.db"))

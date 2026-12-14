@@ -59,6 +59,11 @@ def pendientes(base, cfg, datos):
         if abiertas:
             out.append(f"RONDA {r}: {len(ts) - len(abiertas)}/{len(ts)} cerradas · "
                        f"{os.path.relpath(auditoria.ruta_ronda(repo, r), repo)}")
+    motivos = {k: v for k, v in motivos_de_espera(base, cfg).items() if "Archivos" in v or "pisa archivos" in v}
+    if motivos:
+        out.append(f"EN ESPERA POR ARCHIVOS ({len(motivos)}): no corren en paralelo aunque haya ejecutores libres")
+        for tid, m in motivos.items():
+            out.append(f"  {tid}  ·  {m}")
     esperan = [t for t in base.tareas("pendiente", "corriendo") if (t.get("nota") or "").startswith("espera cuota")]
     if esperan:
         out.append(f"ESPERAN CUOTA ({len(esperan)}): siguen solas cuando vuelva (flujo.cmd cuota; «reactivar» lo adelanta)")
@@ -245,6 +250,24 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
     path = auditoria.escribir(base, base.tarea(tid), repo, rama_base)
     base.poner_meta(f"auditada:{tid}", repr(base.tarea(tid)["actualizada"]))
     return f"{tid}: {auditoria.DECISIONES[decision].lower()} · {os.path.relpath(path, repo)}{extra}"
+
+
+def motivos_de_espera(base, cfg):
+    """{tarea: por qué no arranca} para las pendientes: lo de la cola (dependencias, archivos) y lo de su ejecutor
+    (ocupado o sin cuota). Así se ve por qué dos ejecutores libres no corren a la vez."""
+    activas = base.tareas("corriendo", "verificando")
+    ocupados = {t.get("asignada"): t["id"] for t in activas if t.get("asignada")}
+    out = {}
+    for t in base.tareas("pendiente"):
+        motivo = base.motivo_espera(t)
+        e = t.get("ejecutor")
+        if not motivo and e and base.sin_cuota(e):
+            motivo = f"espera la cuota de {e} ({time.strftime('%H:%M', time.localtime(base.sin_cuota(e)))})"
+        elif not motivo and e and e in ocupados:
+            motivo = f"asignada a {e}, que está con {ocupados[e]}"
+        if motivo:
+            out[t["id"]] = motivo
+    return out
 
 
 def aviso_si_no_corre(base):
@@ -574,8 +597,10 @@ def main(argv=None):
                  "receta", "publicar", "satelite", "cuota", "ronda", "reintentar"):
         return 0
     elif a.cmd == "cola":
+        motivos = motivos_de_espera(base, cfg)
         for x in base.tareas():
-            print(f"{x['id']}  {x['estado']:<12} {x['intentos']}/{x['max_intentos']}  {x['titulo']}")
+            print(f"{x['id']}  {x['estado']:<12} {x['intentos']}/{x['max_intentos']}  {x['titulo']}"
+                  + (f"  ·  {motivos[x['id']]}" if x["id"] in motivos else ""))
     elif a.cmd == "respaldar":
         print(base.respaldar(a.destino))
     return 0

@@ -1150,6 +1150,10 @@ class Supervisor:
                 t["ejecutor"] = resolver_ejecutor(self.cfg, t.get("ejecutor"))
                 tid = encolar(self.db, self.cfg, t, self.max_intentos)
                 destino = os.path.join(self.entrada, "procesadas", f"{tid}-{nombre}")
+                if not t.get("archivos") and t.get("tipo", "ia") == "ia" \
+                        and sum(1 for x in self.slots if x.cli not in ("mecanico", "satelite")) > 1:
+                    self._ev("aviso", f"{tid} no declaró «- Archivos:»: no correrá junto a ninguna otra tarea (para "
+                                      "trabajar en paralelo, cada tarea declara lo que toca)", tid)
             except (OSError, ValueError) as e:
                 destino = os.path.join(self.entrada, "rechazadas", nombre)
                 os.makedirs(os.path.dirname(destino), exist_ok=True)
