@@ -95,13 +95,17 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 | Agrupar tareas en una ronda | `- Ronda: R3` en cada tarea. El harness mantiene `Auditorias/ronda-<fecha>-R3.md`: una fila por tarea (estado, ejecutor, intentos, tokens, cambios y su auditoría) y cuántas faltan. `pendientes` muestra el avance; `flujo.cmd ronda R3` lo pone al día. El veredicto sigue yendo en la auditoría de cada tarea |
 | Lo mismo desde la terminal | `flujo.cmd entrada <archivo.md>` o `flujo.cmd tarea "título" --desc "..." --ejecutor Gemini --archivos src/a.py` |
 | Emergencia: pasar una tarea a otro ejecutor | `flujo.cmd asignar T003 Claude "motivo"`. Si corre, se detiene limpio y su avance (commit provisional en `tarea/T003`) pasa al otro; no gasta intento. `cualquiera` en lugar del nombre: el que convenga |
-| Ejecutor sin cuota | automático: su avance pasa a otro (`respaldo` en config.json). Queda fuera hasta la hora que dijo la CLI («try again in 2h», «resets at 3pm», «retry-after»); si no la dijo, `espera_cuota_min`. Los ejecutores con el mismo `proveedor` (la misma cuenta) quedan fuera juntos. Si nadie más tiene cuota, la tarea no se bloquea: espera y sigue sola cuando vuelva, desde su rama con el avance (sin prompt de reanudación). `flujo.cmd cuota` muestra cada ejecutor (con cuota o hasta cuándo no, si lo dijo la CLI o es estimado, último corte, consumo de hoy contra su tope); `flujo.cmd reactivar <ejecutor>` lo regresa antes. Antes de lanzar, avisa si la tarea se ve cara para lo que le queda al ejecutor (imágenes de más, o un turno típico suyo que no cabe en su tope del día) |
+| Ejecutor sin cuota | automático: su avance pasa a otro (`respaldo` en config.json). Queda fuera hasta la hora que dijo la CLI («try again in 2h», «resets at 3pm», «retry-after»); si no la dijo, `espera_cuota_min`. Los ejecutores con el mismo `proveedor` (la misma cuenta) quedan fuera juntos. Si nadie más tiene cuota, la tarea no se bloquea: espera y sigue sola cuando vuelva, desde su rama con el avance (sin prompt de reanudación). `flujo.cmd cuota` muestra cada ejecutor (con cuota o hasta cuándo no, si lo dijo la CLI o es estimado, último corte, consumo de hoy contra su tope); `flujo.cmd reactivar <ejecutor>` lo regresa antes. Una **sesión vencida** se trata igual, pero sin hora de vuelta: inicia sesión en la CLI (el aviso dice el comando) y corre `reactivar`. Antes de lanzar, avisa si la tarea se ve cara para lo que le queda al ejecutor (imágenes de más, o un turno típico suyo que no cabe en su tope del día) |
 | Qué necesita de mí (lo primero en cada sesión) | `flujo.cmd pendientes`: qué revisar (con su auditoría y el tamaño del diff), qué está bloqueado, si hay lecciones esperando y si la cola quedó vacía (hay que planear). Unas líneas: no hace falta leer el tablero ni los registros |
 | Ver la cola | `flujo.cmd cola`: cada tarea en espera dice por qué no arranca (sus dependencias, archivos que pisa con una en curso, una tarea sin `- Archivos:`, su ejecutor ocupado o sin cuota) |
 | Trabajar en paralelo | Cada tarea declara `- Archivos:` (archivos o carpetas). Las de archivos distintos corren a la vez, una por ejecutor. **Una tarea sin esa línea no corre junto a ninguna otra:** el harness lo avisa al encolarla y `pendientes` la muestra en «EN ESPERA POR ARCHIVOS» |
 | Auditoría de una tarea | automática al quedar «por revisar», «bloqueada» o «aceptada»: `Auditorias/auditoria-<fecha>-<tarea>.md` en el repo del proyecto, con estado y motivo, rama y commit, cada intento (ejecutor, modelo, resultado, duración, tokens o «no reportado», verificación), `git diff --stat`, permisos negados, DECISIÓN/DUDA/PENDIENTE del ejecutor y los prompts enviados. **El orquestador no crea otra auditoría ni la reescribe a mano:** lee la existente y deja su veredicto con el comando de abajo. `flujo.cmd auditoria T003` la regenera y dice dónde está |
 | Reintentar una bloqueada cuyo error fue del orquestador | `flujo.cmd reintentar T003 "motivo" [--prompt <archivo.md>] [--intentos N] [--desde-cero]`: vuelve a la cola con intentos nuevos (por omisión, `max_intentos`). Con `--prompt`, el corregido reemplaza al anterior; con `--desde-cero`, se descarta lo que dejaron los intentos anteriores. Queda en la auditoría. Si el harness estaba pausado por intentos sin avance, la pausa se levanta. Tope: `limites.reintentos_orquestador` (2 por tarea); pasado, decide el usuario con la tecla `r`. El tope de tokens por tarea sigue valiendo |
-| Veredicto del orquestador | `flujo.cmd veredicto T003 acepta "motivo"` (o `corrige`: vuelve a la cola con el motivo como traspaso; o `descarta`). Se escribe en la última sección de la auditoría existente; nunca en un archivo nuevo. Desde la interfaz o la terminal: un `corrige` o un `reintentar` despierta al supervisor de la interfaz si se había detenido con la cola vacía; si no hay interfaz ni `correr`, el comando lo avisa |
+| Contestar la DUDA de un ejecutor | Si las pruebas fallan (o no cambió nada) y dejó una DUDA, la tarea se para sin gastar otro intento. `flujo.cmd reintentar T003 "respuesta"`: no cuenta para `reintentos_orquestador`. Para reintentar siempre sin preguntar, `supervisor.duda_detiene: false` |
+| Agregar una nota a una tarea | `flujo.cmd nota T003 "texto"`: va en su próximo intento, solo en esa tarea |
+| Corregir los archivos declarados | `flujo.cmd archivos T003 src/a.py docs/`: en una tarea que no esté corriendo |
+| Poner al día tu rama local | `flujo.cmd al-dia`: la avanza hasta lo publicado (`--ff-only`), sin tocar lo que tengas a medias |
+| Veredicto del orquestador | `flujo.cmd veredicto T003 acepta "motivo"` (o `corrige`: vuelve a la cola con el motivo como traspaso y al menos dos intentos; o `descarta`). Se escribe en la última sección de la auditoría existente; nunca en un archivo nuevo. Desde la interfaz o la terminal: un `corrige` o un `reintentar` despierta al supervisor de la interfaz si se había detenido con la cola vacía; si no hay interfaz ni `correr`, el comando lo avisa |
 
 El usuario hace lo mismo en la interfaz: `a` agrega, `e` reasigna (en la pestaña del ejecutor o sobre la tarea en
 Cola), `d` detiene, `p` pausa, `q` sale (las tareas en curso vuelven a la cola).
@@ -179,6 +183,15 @@ la dirección del repositorio si el proyecto todavía no la tiene.
 **Cuándo sube algo:** solo si está activo, el proyecto tiene ese remoto en git y la tarea pasó todo: pruebas,
 auditoría y el veredicto `acepta` del orquestador (o tuyo con `v`).
 
+**Repositorio recién creado:** la primera subida la haces tú una vez (`git push -u origin main`). Con Git LFS, no pruebes
+el acceso con `git push --dry-run`, que sube los archivos de verdad: usa `git ls-remote origin`.
+
+**Tu rama local** queda detrás de lo publicado y `pendientes` lo dice. `flujo.cmd al-dia` la avanza; con
+`"avanzar_local": true` en `publicar`, se hace solo después de cada publicación (cambia archivos en tu carpeta).
+
+**Registros comunes:** un archivo que cubre `union` (un `DECISIONES.md`) no impide que dos tareas corran a la vez, porque
+la publicación une lo que cada una agregó. Si las dos cambian el mismo renglón, la segunda queda «sin publicar».
+
 **Qué hace, en un worktree propio** (tu carpeta de trabajo no se toca):
 1. trae lo último del remoto;
 2. une la rama de la tarea (`merge --no-ff`). **Conflictos triviales:** en los archivos de `union` (`*.md` y `*.txt`
@@ -253,8 +266,9 @@ Dónde no se puede imponer en código:
 - **CLIs que no informan consumo:** el intento queda como «no reportado» y cuenta 0 para los topes. La interfaz y las
   auditorías lo muestran, para que no pase desapercibido.
 
-Las salidas largas se recortan antes de dárselas a un modelo: el traspaso a otro intento (700 caracteres), la nota de
-una corrección (300), el resumen de la verificación (1200) y el diff en la auditoría (60 renglones).
+El traspaso a otro intento va completo: es poco texto, y lo que falte el ejecutor lo redescubre con un turno entero. Solo
+tienen tope las pruebas que fallaron (20, con 300 caracteres cada una), cada renglón de la entrega (1500) y el diff en la
+auditoría (60 renglones).
 
 ### Actualización en caliente
 

@@ -11,6 +11,9 @@ Instrucciones dentro del prompt (un renglón cada una, opcionales):
   FALSO: sin-cuota [nombre]   a mitad del turno se queda «sin cuota» (429), solo si es ese ejecutor
                           (FLUJO_EJECUTOR, lo pone el supervisor); sin nombre, cualquiera
   FALSO: cuota-vuelve <min>   con sin-cuota, el mensaje dice cuándo vuelve («try again in <min> minutes»)
+  FALSO: sesion-vencida [nombre]   falla al instante como una CLI sin sesión, solo si es ese ejecutor
+  FALSO: duda <texto>     deja esa DUDA en su entrega
+  FALSO: no-edita [nombre]   termina bien sin cambiar nada, solo si es ese ejecutor
   FALSO: segundos <n>     duración aproximada del turno (por omisión 6)
   FALSO: no-arranca       falla al instante, sin consumo ni cambios (como un modelo que ya no existe)
   FALSO: imagenes <n>     lee n imágenes (para probar la muestra máxima)
@@ -51,6 +54,12 @@ def main():
         e(tipo="fin", status="ERROR", respuesta="Error: model not found", uso={}, duracion=0.1, conv=conv)
         sys.exit(3)
 
+    vencida = ins.get("sesion-vencida")
+    if "sesion-vencida" in ins and (not vencida or vencida.lower() == os.environ.get("FLUJO_EJECUTOR", "").lower()):
+        e(tipo="fin", status="ERROR", respuesta="Failed to authenticate: this login reached its time limit", uso={},
+          duracion=0.1, conv=conv)
+        sys.exit(1)
+
     archivos = sorted(f for f in os.listdir(".") if os.path.isfile(f) and not f.startswith("."))[:3]
     for i, f in enumerate(archivos):
         e(tipo="tool", id=f"r{i}", nombre="Read", params={"file_path": os.path.abspath(f)})
@@ -60,7 +69,8 @@ def main():
         e(tipo="tool", id=f"img{i}", nombre="Read", params={"file_path": os.path.abspath(f"capturas/c{i}.png")})
         e(tipo="tool_fin", id=f"img{i}")
         pausa(0.01)
-    e(tipo="uso", uso={"input": 600, "output": 100})  # consumo parcial, como Claude y OpenCode
+    if "sin-uso" not in ins:
+        e(tipo="uso", uso={"input": 600, "output": 100})  # consumo parcial, como Claude y OpenCode
     e(tipo="texto", texto=f"Reviso la tarea {tarea} y preparo el cambio.")
     pausa(0.08)
 
@@ -76,7 +86,9 @@ def main():
 
     destino = ins.get("edita") or os.path.join("falso", f"{tarea}.md")
     roto = ins.get("rompe")
-    for i, ruta in enumerate([destino] + ([roto] if roto else [])):
+    quieto = "no-edita" in ins and (ins["no-edita"] or os.environ.get("FLUJO_EJECUTOR", "")).lower() \
+        == os.environ.get("FLUJO_EJECUTOR", "").lower()
+    for i, ruta in enumerate([] if quieto else [destino] + ([roto] if roto else [])):
         e(tipo="tool", id=f"w{i}", nombre="Edit", params={"file_path": os.path.abspath(ruta)})
         os.makedirs(os.path.dirname(os.path.abspath(ruta)), exist_ok=True)
         with open(ruta, "a" if ruta == destino else "w", encoding="utf-8") as f:
@@ -101,7 +113,7 @@ def main():
     pausa(0.2)
     e(tipo="tool_fin", id="c1")
     leccion = ins.get("leccion") or "ninguna"
-    e(tipo="texto", texto=f"Listo.\nDECISIÓN: cambio mínimo en un archivo.\nDUDA: ninguna.\nPENDIENTE: nada.\n"
+    e(tipo="texto", texto=f"Listo.\nDECISIÓN: cambio mínimo en un archivo.\nDUDA: {ins.get('duda') or 'ninguna.'}\nPENDIENTE: nada.\n"
                           f"LECCIÓN: {leccion}")
     pausa(0.1)
 

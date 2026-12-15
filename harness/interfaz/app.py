@@ -294,8 +294,8 @@ class PanelEjecutor(Vertical):
             filas.append(f"  {estilo.rombo(t)} {estilo.brillo(s.detalle or 'en un satélite', t)}"
                          f"{estilo.pinta('tenue', '  por GitHub · ' + estilo.duracion(t - s.inicio))}")
         elif self.app.sup.db.sin_cuota(s.nombre):
-            hasta = time.strftime("%H:%M", time.localtime(self.app.sup.db.sin_cuota(s.nombre)))
-            filas.append("  " + estilo.pinta("aviso", f"⊘  sin cuota hasta {hasta} · sus tareas pasan a otro ejecutor"))
+            hasta = self.app.sup.db.fuera_hasta(s.nombre)
+            filas.append("  " + estilo.pinta("aviso", f"⊘  fuera hasta {hasta} · sus tareas pasan a otro ejecutor"))
         else:
             filas.append("  " + estilo.pinta("tenue", "○ libre · esperando una tarea de la cola"))
         # El panel ya tiene su relleno: el estado va pegado a su borde, sin sangría propia.
@@ -1119,8 +1119,8 @@ class FlujoApp(App):
                 der = estilo.duracion(t - s.inicio)
                 izq = f"{estilo.rombo(t)} {nombre}{tarea}  {estilo.brillo('satélite · por GitHub', t)}"
             elif self.sup.db.sin_cuota(s.nombre):
-                hasta = time.strftime("%H:%M", time.localtime(self.sup.db.sin_cuota(s.nombre)))
-                izq = f"{estilo.pinta('aviso', '⊘')} {nombre}  {estilo.pinta('aviso', 'sin cuota hasta ' + hasta)}"
+                hasta = self.sup.db.fuera_hasta(s.nombre)
+                izq = f"{estilo.pinta('aviso', '⊘')} {nombre}  {estilo.pinta('aviso', 'fuera hasta ' + hasta)}"
             else:
                 izq = f"{estilo.pinta('tenue', '○')} {nombre}  {estilo.pinta('tenue', 'libre')}"
             filas.append(self._a_los_lados(izq, estilo.pinta("tenue", der), w))

@@ -16,7 +16,7 @@ from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
 from harness.nucleo.lecciones import decidir_leccion, listar_lecciones
-from harness.nucleo.supervisor import Supervisor
+from harness.nucleo.supervisor import DUDA, Supervisor
 from harness.nucleo.tareas import encolar, leer_tarea_md, nombres_ejecutores, resolver_ejecutor
 
 
@@ -42,9 +42,10 @@ def pendientes(base, cfg, datos):
     if bloqueadas:
         out.append(f"BLOQUEADAS ({len(bloqueadas)}): decide. Si el error fue tuyo (prompt, dependencia, configuración): "
                    "«flujo.cmd reintentar <tarea> \"motivo\" [--prompt <archivo>] [--desde-cero]»; si no, reasigna "
-                   "(asignar) o descarta (veredicto ... descarta)")
+                   "(asignar) o descarta (veredicto ... descarta). Si paró por una DUDA, contéstala: «reintentar "
+                   "<tarea> \"respuesta\"»")
         for t in bloqueadas:
-            out.append(f"  {t['id']}  {t['titulo']}  ·  {(t.get('nota') or '').splitlines()[0][:120] if t.get('nota') else ''}")
+            out.append(f"  {t['id']}  {t['titulo']}  ·  {(t.get('nota') or '').splitlines()[0][:400] if t.get('nota') else ''}")
     sin_publicar = base.metas("publicar_pendiente:")
     if sin_publicar:
         out.append(f"SIN PUBLICAR ({len(sin_publicar)}): aceptadas que no subieron; «flujo.cmd publicar <tarea>»")
@@ -72,6 +73,15 @@ def pendientes(base, cfg, datos):
     lecciones = listar_lecciones(datos)
     if lecciones:
         out.append(f"LECCIONES PROPUESTAS ({len(lecciones)}): las decide el usuario (flujo.cmd lecciones)")
+    sin_sesion = [n for n, _ in nombres_ejecutores(cfg) if "sesión" in base.fuera_hasta(n)]
+    if sin_sesion:
+        out.append(f"SIN SESIÓN ({len(sin_sesion)}): {', '.join(sin_sesion)}: el usuario inicia sesión en su CLI y "
+                   "corre «flujo.cmd reactivar <ejecutor>»")
+    dif = publicar.diferencia_local(cfg, repo) if publicar.lista_para_publicar(cfg, repo)[0] else None
+    if dif and dif[1]:
+        out.append(f"RAMA LOCAL: {dif[1]} commit(s) sin subir; las tareas nacen de lo publicado y no los ven")
+    elif dif and dif[0]:
+        out.append(f"RAMA LOCAL: {dif[0]} commit(s) detrás de lo publicado; «flujo.cmd al-dia» la avanza")
     activas = base.tareas("pendiente", "corriendo", "verificando")
     if not activas and not revisar and not bloqueadas:
         out.append("COLA VACÍA: planea las siguientes tareas (entrada/*.md)")
@@ -96,6 +106,8 @@ def estado_cuota(base, cfg):
         if hasta:
             fuente = "lo dijo la CLI" if corte.get("informado") else "estimado"
             linea = f"⊘ {n}: sin cuota hasta {hora(hasta)} ({fuente})"
+            if corte.get("sesion"):
+                linea = f"⊘ {n}: sesión vencida; inicia sesión en su CLI y «flujo.cmd reactivar {n}»"
         else:
             linea = f"✔ {n}: con cuota"
         if c.get("proveedor"):
@@ -236,18 +248,22 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
     auditoria.poner_veredicto(path, decision, motivo or "sin motivo", quien)
     cambio = {"acepta": {"estado": "aceptada"}, "descarta": {"estado": "cancelada"},
               "corrige": {"estado": "pendiente", "nota": f"corrección pedida por el {quien}: {motivo}",
-                          "max_intentos": (t.get("intentos") or 0) + 1}}[decision]
+                          # al menos dos: con uno solo, un tropiezo de la suite la bloqueaba
+                          "max_intentos": max(t.get("max_intentos") or 0, (t.get("intentos") or 0) + 2)}}[decision]
+    if decision == "acepta" and publicar.lista_para_publicar(cfg, repo)[0]:
+        base.poner_meta(f"publicando:{tid}", time.time())  # antes de aceptarla: nadie toma sus archivos mientras sube
     base.actualizar(tid, **cambio)
     t = base.tarea(tid)  # la auditoría refleja el estado nuevo; la sección del veredicto se conserva
     base.evento("veredicto", f"{tid}: {auditoria.DECISIONES[decision].lower()} ({quien}) · {motivo}", tid)
     extra = ""
     if decision == "acepta":
-        extra = " · " + publicar_tarea(base, cfg, tid, auditar=False)
+        extra = " · " + publicar_tarea(base, cfg, tid)
     elif decision == "descarta":
         limpiar_remota(base, cfg, tid)
     else:
         extra = aviso_si_no_corre(base)
-    path = auditoria.escribir(base, base.tarea(tid), repo, rama_base)
+    if decision != "acepta" or not base.meta(f"publicada:{tid}"):  # publicada: la que se subió ya es la definitiva
+        path = auditoria.escribir(base, base.tarea(tid), repo, rama_base)
     base.poner_meta(f"auditada:{tid}", repr(base.tarea(tid)["actualizada"]))
     return f"{tid}: {auditoria.DECISIONES[decision].lower()} · {os.path.relpath(path, repo)}{extra}"
 
@@ -262,7 +278,7 @@ def motivos_de_espera(base, cfg):
         motivo = base.motivo_espera(t)
         e = t.get("ejecutor")
         if not motivo and e and base.sin_cuota(e):
-            motivo = f"espera la cuota de {e} ({time.strftime('%H:%M', time.localtime(base.sin_cuota(e)))})"
+            motivo = f"espera a {e}: fuera hasta {base.fuera_hasta(e)}"
         elif not motivo and e and e in ocupados:
             motivo = f"asignada a {e}, que está con {ocupados[e]}"
         if motivo:
@@ -295,7 +311,8 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
     limites = cfg.get("limites") or {}
     hechos = int(base.meta(f"reintentos:{tid}") or 0)
     tope = int(limites.get("reintentos_orquestador", 2) or 0)
-    if quien == "orquestador" and tope and hechos >= tope:
+    respuesta = (t.get("nota") or "").startswith(DUDA)  # contestar una duda no es corregir un error propio: no cuenta
+    if quien == "orquestador" and tope and hechos >= tope and not respuesta:
         raise ValueError(f"{tid} ya se reintentó {hechos} veces por el orquestador (tope "
                          "limites.reintentos_orquestador): ahora decide el usuario (tecla r en la interfaz)")
     sup_cfg = cfg.get("supervisor") or {}
@@ -315,7 +332,7 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
         subprocess.run(["git", "-C", repo, "branch", "-D", rama], capture_output=True)
         cambio["rama"] = None
     base.actualizar(tid, **cambio)
-    if quien == "orquestador":
+    if quien == "orquestador" and not respuesta:
         base.poner_meta(f"reintentos:{tid}", hechos + 1)
     levantada = ""
     if base.meta("pausa") == "1" and "sin avance" in (base.meta("pausa_motivo") or ""):
@@ -332,6 +349,37 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
     auditoria.escribir(base, base.tarea(tid), repo, rama_base)
     base.evento("tarea", f"{tid}: vuelve a la cola ({quien}): {detalle}{levantada}", tid)
     return f"{tid} vuelve a la cola con {nuevos} intento(s) nuevo(s){levantada}" + aviso_si_no_corre(base)
+
+
+def agregar_nota(base, tid, texto):
+    """Una nota del orquestador para una tarea que sigue abierta: va en el prompt de su próximo intento, solo en esa
+    tarea (instrucciones.md va a todas)."""
+    t = base.tarea(tid)
+    if not t:
+        raise ValueError(f"no existe la tarea {tid}")
+    if t["estado"] in ("por_revisar", "aceptada", "cancelada"):
+        raise ValueError(f"{tid} está {t['estado'].replace('_', ' ')}: ya no tiene otro intento al que darle la nota")
+    if not texto.strip():
+        raise ValueError("la nota está vacía")
+    notas = json.loads(base.meta(f"notas:{tid}") or "[]") + [texto.strip()]
+    base.poner_meta(f"notas:{tid}", json.dumps(notas, ensure_ascii=False))
+    base.evento("tarea", f"{tid}: nota del orquestador: {texto.strip()}", tid)
+    if t["estado"] in dbmod.ACTIVOS:
+        return f"{tid}: nota guardada; está en curso, así que solo le llega si hace falta otro intento"
+    return f"{tid}: nota guardada; le llega en su próximo intento" + (
+        " (está bloqueada: «flujo.cmd reintentar» la devuelve a la cola)" if t["estado"] in ("bloqueada", "fallida") else "")
+
+
+def cambiar_archivos(base, tid, archivos):
+    """Corrige los archivos que declaró una tarea que no está corriendo."""
+    t = base.tarea(tid)
+    if not t:
+        raise ValueError(f"no existe la tarea {tid}")
+    if t["estado"] not in ("pendiente", "bloqueada", "fallida"):
+        raise ValueError(f"{tid} está {t['estado'].replace('_', ' ')}: los archivos se corrigen antes de que corra")
+    base.actualizar(tid, archivos=archivos)
+    base.evento("tarea", f"{tid}: archivos declarados: {', '.join(archivos)}", tid)
+    return f"{tid}: {', '.join(archivos)}"
 
 
 def limpiar_remota(base, cfg, tid):
@@ -356,7 +404,7 @@ def limpiar_remota(base, cfg, tid):
                 tid)
 
 
-def publicar_tarea(base, cfg, tid, auditar=True):
+def publicar_tarea(base, cfg, tid):
     """Sube una tarea aceptada al remoto si el proyecto lo activó (pruebas, auditoría y visto bueno ya pasaron).
     Un fallo no se fuerza: queda «sin publicar» con el motivo (pendientes y Para ti) y se reintenta con
     «flujo.cmd publicar <tarea>». Devuelve una línea."""
@@ -367,18 +415,27 @@ def publicar_tarea(base, cfg, tid, auditar=True):
     listo, motivo = publicar.lista_para_publicar(cfg, repo)
     if not listo:
         return f"sin publicar ({motivo})"
-    ok, texto = publicar.publicar(cfg, repo, publicar.carpeta_worktrees(cfg, repo), t, publicar.identidad(repo))
+    rama_base = (cfg.get("supervisor") or {}).get("rama_base") or cfg.get("rama_principal") or "main"
+    p = publicar.config_publicar(cfg)
+    base.poner_meta(f"publicando:{tid}", time.time())
+    try:
+        # La auditoría que viaja ya dice «Publicada»: así la del remoto y la de la carpeta del usuario son la misma.
+        base.poner_meta(f"auditada:{tid}", repr(t["actualizada"]))
+        auditoria.escribir(base, t, repo, rama_base, publicada=f"publicada en {p['remoto']}/{p['rama']}")
+        ok, texto = publicar.publicar(cfg, repo, publicar.carpeta_worktrees(cfg, repo), t, publicar.identidad(repo))
+    finally:
+        base.borrar_meta(f"publicando:{tid}")
     if ok:
         base.poner_meta(f"publicada:{tid}", texto)
         base.borrar_meta(f"publicar_pendiente:{tid}")
         base.evento("publicado", f"{tid}: {texto}", tid)
         limpiar_remota(base, cfg, tid)
+        if p.get("avanzar_local"):
+            texto += " · " + publicar.avanzar_local(cfg, repo)[1]
     else:
         base.poner_meta(f"publicar_pendiente:{tid}", texto)
         base.evento("bloqueo", f"{tid}: aceptada pero sin publicar ({texto}); «flujo.cmd publicar {tid}» la reintenta",
                     tid)
-    if auditar:
-        rama_base = (cfg.get("supervisor") or {}).get("rama_base") or cfg.get("rama_principal") or "main"
         auditoria.escribir(base, base.tarea(tid), repo, rama_base)
     return texto if ok else f"sin publicar: {texto}"
 
@@ -476,6 +533,13 @@ def main(argv=None):
     ri.add_argument("--prompt", help="archivo con el prompt corregido (un .md de entrada con su bloque text, o texto)")
     ri.add_argument("--intentos", type=int, default=0, help="intentos nuevos (por omisión, supervisor.max_intentos)")
     ri.add_argument("--desde-cero", action="store_true", help="descarta lo que dejaron los intentos anteriores")
+    nt = sub.add_parser("nota", help="agrega una nota del orquestador a una tarea abierta: va en su próximo intento")
+    nt.add_argument("tarea")
+    nt.add_argument("texto")
+    ar = sub.add_parser("archivos", help="corrige los archivos que declaró una tarea que no está corriendo")
+    ar.add_argument("tarea")
+    ar.add_argument("archivos", nargs="+")
+    sub.add_parser("al-dia", help="avanza la rama de tu carpeta hasta lo publicado (solo si no pisa nada: --ff-only)")
     ea = sub.add_parser("ejecutor-agregar", help="suma un ejecutor al proyecto (rige en segundos, sin detener a nadie)")
     ea.add_argument("nombre")
     ea.add_argument("--cli", required=True)
@@ -502,6 +566,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = ui.load_config()
     base = dbmod.abrir(ui.DATOS)
+    base.compartidos = publicar.compartidos(cfg)
     if (cfg.get("rol") or "").lower() == "satelite":  # sus tareas propias no chocan con los números del principal
         base.poner_meta("prefijo_id", f"S-{sat.slug((cfg.get('satelite') or {}).get('nombre', ''))}-")
     try:
@@ -565,6 +630,15 @@ def main(argv=None):
                 prompt = leer_tarea_md(texto).get("descripcion") or texto.strip()
             print(reintentar(base, cfg, a.tarea, a.motivo, prompt=prompt, intentos=a.intentos,
                              desde_cero=a.desde_cero))
+        elif a.cmd == "nota":
+            print(agregar_nota(base, a.tarea, a.texto))
+        elif a.cmd == "archivos":
+            print(cambiar_archivos(base, a.tarea, a.archivos))
+        elif a.cmd == "al-dia":
+            ok, texto = publicar.avanzar_local(cfg, os.path.abspath(cfg.get("repo") or "."))
+            if not ok:
+                raise ValueError(texto)
+            print(texto)
         elif a.cmd == "ejecutor-agregar":
             print(agregar_ejecutor(ui.DATOS, a.nombre, a.cli, a.modelo, a.esfuerzo))
         elif a.cmd == "ejecutor-quitar":
@@ -594,7 +668,7 @@ def main(argv=None):
         sys.exit(str(e))
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
                  "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
-                 "receta", "publicar", "satelite", "cuota", "ronda", "reintentar"):
+                 "receta", "publicar", "satelite", "cuota", "ronda", "reintentar", "nota", "archivos", "al-dia"):
         return 0
     elif a.cmd == "cola":
         motivos = motivos_de_espera(base, cfg)

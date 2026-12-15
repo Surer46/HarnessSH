@@ -1,5 +1,7 @@
 """Falta de cuota: reconocerla en lo que dice una CLI y leer cuándo vuelve («try again in 2h», «resets at 3pm»).
 
+También reconoce una sesión vencida, que se trata igual (ese ejecutor queda fuera) pero sin hora de vuelta.
+
 Lo usa el supervisor para la emergencia por cuota (supervisor.py) y «flujo.cmd cuota» (comandos.py).
 """
 import datetime
@@ -10,6 +12,18 @@ import time
 # Señales de falta de cuota en el estado o la respuesta de una CLI (Gemini/agy, Claude Code, OpenCode...).
 RE_CUOTA = re.compile(r"quota|cuota|rate.?limit|\b429\b|usage limit|resource.?exhausted|credit balance|"
                       r"limit reached|límite de uso", re.I)
+
+
+# Sesión vencida o sin iniciar: reintentar no lo arregla, solo el usuario iniciando sesión.
+RE_SESION = re.compile(r"authentication[_ ]failed|failed to authenticate|not logged in|not authenticated|"
+                       r"please (?:run )?/login|login (?:has )?expired|session (?:has )?expired|"
+                       r"token (?:has )?expired|invalid (?:api key|authentication)|sesi[oó]n vencida", re.I)
+
+SIN_SESION_S = 10 * 365 * 86400  # «hasta que el usuario inicie sesión»: sin hora de vuelta
+
+
+def es_sin_sesion(status, texto=""):
+    return (status or "").upper() != "SUCCESS" and bool(RE_SESION.search(texto or ""))
 
 
 def es_sin_cuota(status, texto=""):

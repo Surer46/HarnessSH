@@ -24,6 +24,9 @@ cuota.py) junto con los de su mismo «proveedor», y la tarea pasa a otro ejecut
 cualquier otro), sin contar como intento fallido. Si nadie más tiene cuota, la tarea espera y sigue sola cuando vuelva.
 Es la única reasignación que hace el harness solo.
 
+Una sesión vencida («Failed to authenticate») se trata igual, pero sin hora de vuelta: el ejecutor queda fuera hasta
+que el usuario inicie sesión y corra «flujo.cmd reactivar <ejecutor>».
+
 Emergencia a mano (mismo mecanismo, el ejecutor anterior sigue disponible):
   flujo.cmd asignar T003 Claude ["motivo"]    el orquestador: un comando, una línea de respuesta
   tecla e en la interfaz                      el usuario: sobre la pestaña del ejecutor o la tarea en Cola
@@ -39,6 +42,8 @@ config.json -> "supervisor" (todo opcional):
   "worktrees": "<carpeta>"   dónde van los worktrees (por omisión, <repo>-wt junto al repo)
   "detener_si_vacio": true   sin tareas pendientes ni en curso, el supervisor termina
   "espera_cuota_min": 60     cuánto queda fuera un ejecutor sin cuota (flujo.cmd reactivar <ejecutor> lo adelanta)
+  "duda_detiene": true       si las pruebas fallan (o no cambió nada) y el ejecutor dejó una DUDA, la tarea pasa al
+                             orquestador en vez de reintentar a ciegas
   "respaldo": {"Gemini": ["Claude"], ...}   a quién pasa la tarea en una emergencia (por omisión, a cualquier otro)
 
 config.json -> "limites" (topes en código; los agentes no los pueden cambiar: config.json está fuera de sus worktrees):
@@ -70,17 +75,19 @@ import threading
 import time
 
 from harness.comun import rutas, ui
+from harness.ejecutores.adaptadores import adaptador
 from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
-from harness.nucleo.cuota import RE_IMAGEN, es_sin_cuota, hasta_de_cuota
+from harness.nucleo.cuota import RE_IMAGEN, SIN_SESION_S, es_sin_cuota, es_sin_sesion, hasta_de_cuota
 from harness.nucleo.lecciones import anotar_leccion
-from harness.nucleo.tareas import (INSTRUCCION_ENTREGA, NADA, encolar, entrega_de, entrega_del_registro,
+from harness.nucleo.tareas import (INSTRUCCION_ENTREGA, NADA, duda_de, encolar, entrega_de, entrega_del_registro,
                                    leer_tarea_md, recortar_texto, resolver_ejecutor, satelites_de, slug)
 
 PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "falso": "falso"}
 
 
+DUDA = "DUDA del ejecutor: "  # así empieza la nota de una tarea que se paró por una duda
 ARRANQUE_FALLIDO_S = 20  # un fallo sin consumo ni cambios en menos de esto es de configuración
 
 
@@ -162,6 +169,8 @@ class Supervisor:
         self.detener_si_vacio = sup.get("detener_si_vacio", True)
         self.espera_cuota = float(sup.get("espera_cuota_min", 60)) * 60
         self.respaldo = sup.get("respaldo") or {}
+        self.duda_detiene = sup.get("duda_detiene", True)
+        self.db.compartidos = publicar.compartidos(self.cfg)
         self._ult_latido = 0.0
         self.entrada = os.path.join(self.datos, "entrada")
         lim = self.cfg.get("limites") or {}
@@ -500,6 +509,7 @@ class Supervisor:
         if reintento and actual == rama:
             return wt, rama  # reintento en el mismo worktree: se conserva lo que dejó el intento anterior
         # tarea nueva, o una que llega de otro ejecutor (emergencia): worktree limpio y la rama de la tarea
+        self._guardar_lo_de_otra(wt, actual)
         self._git(wt, "reset", "-q", "--hard")
         self._git(wt, "clean", "-qfd")
         existe = self._git(wt, "rev-parse", "--verify", "-q", f"refs/heads/{rama}", check=False).returncode == 0
@@ -523,6 +533,40 @@ class Supervisor:
             self._git(wt, "checkout", "-q", "-B", rama, desde)
         return wt, rama
 
+    def _guardar_lo_de_otra(self, wt, rama):
+        """Antes de limpiar el worktree para otra tarea: si la anterior sigue abierta (falló y espera su reintento) y
+        dejó cambios sin commit, van a un commit provisional en su rama. Sin esto, el reintento empezaba de cero."""
+        if not rama.startswith("tarea/"):
+            return
+        t = self.db.tarea(rama.split("/", 1)[1])
+        if not t or t["estado"] not in ("pendiente", "bloqueada", "fallida") or not self._estado_arbol(wt)[0]:
+            return
+        self._git(wt, "add", "-A", check=False)
+        r = self._git(wt, *self._identidad(wt), "commit", "-q", "--no-verify", "-m",
+                      f"WIP {t['id']}: avance sin terminar, guardado antes de cambiar de tarea", check=False)
+        if r.returncode:
+            raise RuntimeError(f"no se pudo guardar el avance de {t['id']}: {(r.stderr or r.stdout).strip()[:200]}")
+        self._ev("avance", f"{t['id']}: su avance sin terminar queda en {rama} (commit provisional)", t["id"])
+
+    def _avance(self, wt, tid):
+        """(archivos sin commit, commits de la tarea) que dejaron los intentos anteriores en ese worktree."""
+        sucios = sorted(self._estado_arbol(wt)[0])
+        pub = publicar.config_publicar(self.cfg)
+        bases = [x for x in (self.rama_base, f"{pub['remoto']}/{pub['rama']}", f"{self.remoto}/{self.rama_base}")
+                 if self._git(wt, "rev-parse", "--verify", "-q", x, check=False).returncode == 0]
+        log = self._git(wt, "log", "--format=%h %s", "-20", "HEAD", "--not", *bases, check=False).stdout
+        return sucios, [x for x in log.splitlines() if re.match(rf"\S+ (?:WIP )?{re.escape(tid)}:", x)]
+
+    def _avance_sin_verificar(self, s):
+        """El turno no cambió nada, pero ¿queda trabajo de un intento anterior que nunca se probó (se cortó por cuota,
+        por tiempo)? Entonces lo que falta es verificarlo, no otro turno de IA."""
+        for i in reversed(self.db.intentos(s.tarea["id"])[:-1]):
+            if (i.get("verificacion") or "").startswith(("OK", "FALLÓ")):
+                return False
+            if i.get("cambios"):
+                return any(self._avance(s.worktree, s.tarea["id"]))
+        return False
+
     def _soltar_rama(self, rama, wt_nuevo):
         """Si la rama de la tarea sigue abierta en otro worktree (la tuvo otro ejecutor), lo que quedó sin guardar va a
         un commit provisional y ese worktree la suelta, para que el nuevo la abra con todo el avance."""
@@ -539,7 +583,7 @@ class Supervisor:
                           f"WIP {rama.split('/')[-1]}: avance que quedó en {os.path.basename(actual)}", check=False)
                 self._git(actual, "checkout", "-q", "--detach", check=False)
 
-    def _componer_prompt(self, s, tarea, n):
+    def _componer_prompt(self, s, tarea, n, wt=""):
         if tarea["tipo"] == "comando":  # el mecánico no lee instrucciones: recibe los pasos
             return json.dumps({"tarea": tarea["id"], "pasos": tarea["pasos"], "timeout_s": self.max_seg},
                               ensure_ascii=False)
@@ -554,22 +598,47 @@ class Supervisor:
             partes.append(tarea["descripcion"].strip())
         if tarea.get("archivos"):
             partes.append("Archivos de esta tarea (no toques otros): " + ", ".join(tarea["archivos"]))
+        partes += self._notas(tarea["id"])
         if n > 1:
-            previos = self.db.intentos(tarea["id"])
-            ult = previos[-1] if previos else {}
-            traspaso = [f"Traspaso del intento {n - 1} (contexto nuevo; esto es lo único que se conserva):",
-                        f"- Resultado: {ult.get('estado', '?')}"]
-            if ult.get("verificacion"):
-                traspaso.append("- Verificación:\n" + recortar_texto(ult["verificacion"]))
-            if tarea.get("nota"):
-                traspaso.append("- Nota: " + recortar_texto(tarea["nota"], 300))
-            traspaso.append("- Los cambios de los intentos anteriores están en tu worktree (en archivos o en commits "
-                            "provisionales de la rama): revísalos antes de seguir.")
-            partes.append("\n".join(traspaso))
+            partes.append(self._traspaso(tarea, n, wt))
         texto = "\n\n".join(self._instrucciones() + partes)
         conf = (self.cfg.get("ejecutores") or {}).get(s.cli, {})
         estilo = ui.texto_estilo(self.cfg, conf) if s.cli != "falso" else ""
         return f"{estilo}\n\n{texto}".strip() if estilo else texto
+
+    def _notas(self, tid):
+        """Lo que el orquestador agregó a esta tarea con «flujo.cmd nota» (va en cada intento que falte)."""
+        notas = json.loads(self.db.meta(f"notas:{tid}") or "[]")
+        return ["Notas del orquestador para esta tarea (mandan sobre lo anterior):\n"
+                + "\n".join(f"- {x}" for x in notas)] if notas else []
+
+    def _traspaso(self, tarea, n, wt=""):
+        """Lo que recibe un reintento del anterior: qué falló (las pruebas en rojo, con su mensaje), lo que dejó dicho
+        el ejecutor, el motivo del orquestador completo y dónde quedó el avance. Va entero: es poco texto, y volver a
+        descubrirlo cuesta un turno."""
+        previos = self.db.intentos(tarea["id"])
+        ult = previos[-1] if previos else {}
+        out = [f"Traspaso del intento {n - 1} (contexto nuevo; esto es lo único que se conserva):",
+               f"- Resultado del turno: {ult.get('estado', '?')}"]
+        verif = next((i for i in reversed(previos) if i.get("verificacion")), None)
+        if verif:
+            out.append(f"- Verificación del intento {verif['n']}:\n{verif['verificacion'].strip()}")
+        entrega = next((i["entrega"] for i in reversed(previos) if i.get("entrega")), {})
+        for clave, nombre in (("decision", "DECISIÓN"), ("duda", "DUDA"), ("pendiente", "PENDIENTE")):
+            if (entrega.get(clave) or "").lower().strip(" .«»\"") not in NADA | {""}:
+                out.append(f"- {nombre} del ejecutor anterior: {entrega[clave]}")
+        if tarea.get("nota"):
+            out.append(f"- Nota: {tarea['nota']}")
+        if wt:
+            sucios, commits = self._avance(wt, tarea["id"])
+            if commits:
+                out.append("- Avance anterior en commits de tu rama: " + "; ".join(commits[:5]))
+            if sucios:
+                out.append("- Avance anterior sin commit en tu worktree: " + ", ".join(sucios[:20])
+                           + (f" y {len(sucios) - 20} más" if len(sucios) > 20 else ""))
+            out.append("- Revísalo antes de seguir; no rehagas lo que ya sirve." if commits or sucios else
+                       "- No quedó ningún cambio de los intentos anteriores: partes de la rama base.")
+        return "\n".join(out)
 
     def _instrucciones(self):
         """Lo que va antes de cada tarea: la base del harness (config/instrucciones/base.md, igual para todos los
@@ -661,8 +730,9 @@ class Supervisor:
             r = self.db.resultado(dep)
             if r:
                 partes.append(f"Resultado de {dep}, ya ejecutado por el harness; no lo repitas:\n{r}")
-        if n > 1 and tarea.get("nota"):
-            partes.append("Traspaso del intento anterior: " + recortar_texto(tarea["nota"], 600))
+        partes += self._notas(tarea["id"])
+        if n > 1:
+            partes.append(self._traspaso(tarea, n))
         return "\n\n".join(x for x in partes if x)
 
     def _lanzar_remoto(self, s, tarea):
@@ -729,7 +799,7 @@ class Supervisor:
         if res.get("entrega"):
             self.db.poner_entrega(s.intento, res["entrega"])
         if res.get("estado") != "por_revisar":
-            self.db.actualizar(tid, estado="bloqueada", asignada=None, nota=f"de {s.nombre}: {res.get('nota', '')}"[:300])
+            self.db.actualizar(tid, estado="bloqueada", asignada=None, nota=f"de {s.nombre}: {res.get('nota', '')}"[:2000])
             self._ev("bloqueo", f"{tid}: {s.nombre} no pudo terminarla; pasa a «Para ti»", tid, s.nombre)
             self._liberar(s)
             return
@@ -904,7 +974,7 @@ class Supervisor:
             self.db.actualizar(tarea["id"], estado="bloqueada", nota=f"No se pudo preparar el worktree: {e}")
             self._ev("bloqueo", f"{tarea['id']}: no se pudo preparar el worktree ({e})", tarea["id"], s.nombre)
             return
-        texto = self._componer_prompt(s, tarea, n)
+        texto = self._componer_prompt(s, tarea, n, wt)
         self._aviso_costo(s, tarea, texto)
         prompt, h = self._archivar_prompt(s, tarea, n, texto)
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1006,10 +1076,13 @@ class Supervisor:
             self._liberar(s)
             return
         texto_fin = " ".join(str(x) for x in (est.get("error"), self._leer(est.get("respuesta"))) if x)
+        uso_total = (est.get("uso") or {}).get("total_tokens") or 0
+        if not uso_total and es_sin_sesion(status, texto_fin):
+            self._emergencia_cuota(s, status, texto_fin, sesion=True)
+            return
         if es_sin_cuota(status, texto_fin):
             self._emergencia_cuota(s, status, texto_fin)
             return
-        uso_total = (est.get("uso") or {}).get("total_tokens") or 0
         if status not in ("SUCCESS", "DETENIDO", "INTERRUMPIDO") and not uso_total and not est.get("cambios") \
                 and float(est.get("duracion_s") or 0) < ARRANQUE_FALLIDO_S:
             # Falló al arrancar, sin consumo ni cambios (un modelo que ya no existe, una CLI mal configurada): es
@@ -1041,7 +1114,10 @@ class Supervisor:
             return
         self.db.borrar_meta(f"arranque:{s.tarea['id']}")
         if not est.get("cambios"):
-            self._fallo(s, "el ejecutor no cambió ningún archivo")
+            if self._avance_sin_verificar(s):
+                self._verificar(s)
+                return
+            self._fallo(s, "el ejecutor no cambió ningún archivo", con_duda=True)
             return
         self._verificar(s)
 
@@ -1137,7 +1213,7 @@ class Supervisor:
                      tid, s.nombre)
             self._liberar(s)
         else:
-            self._fallo(s, "las pruebas del proyecto fallaron")
+            self._fallo(s, "las pruebas del proyecto fallaron", con_duda=True)
 
     # ------------------------------------------------------------------------------------------- entrada y cuota
     def _importar_entrada(self):
@@ -1178,18 +1254,23 @@ class Supervisor:
         candidatos.sort(key=lambda x: x.ocupado)
         return candidatos[0] if candidatos else None
 
-    def _emergencia_cuota(self, s, status, texto=""):
+    def _emergencia_cuota(self, s, status, texto="", sesion=False):
+        """Sin cuota, o con la sesión de la CLI vencida (`sesion`): ese ejecutor queda fuera y la tarea pasa a otro sin
+        gastar intento. Una sesión no vuelve sola: queda fuera hasta «flujo.cmd reactivar»."""
         t = self.db.tarea(s.tarea["id"])
-        informado = hasta_de_cuota(texto)
-        hasta = informado or time.time() + self.espera_cuota
+        informado = None if sesion else hasta_de_cuota(texto)
+        hasta = time.time() + SIN_SESION_S if sesion else informado or time.time() + self.espera_cuota
         afectados = [x for x in self.slots if x.proveedor == s.proveedor] or [s]
         for x in afectados:  # el mismo proveedor (la misma cuenta) se queda sin cuota para todos sus ejecutores
             self.db.poner_sin_cuota(x.nombre, hasta)
             self.db.poner_meta(f"corte:{x.nombre}", json.dumps(
                 {"cuando": time.time(), "hasta": hasta, "informado": bool(informado), "status": status,
-                 "tarea": t["id"], "por": s.nombre}, ensure_ascii=False))
-        self._guardar_avance(s, "antes de quedarse sin cuota")
+                 "tarea": t["id"], "por": s.nombre, "sesion": sesion}, ensure_ascii=False))
+        self._guardar_avance(s, "antes de quedarse sin " + ("sesión" if sesion else "cuota"))
         nuevo = self._elegir_respaldo(s)
+        if sesion:
+            self._sin_sesion(s, t, nuevo)
+            return
         aviso = (f"{s.nombre} se quedó sin cuota ({status}) a mitad de {t['id']}; queda fuera hasta "
                  f"{time.strftime('%H:%M', time.localtime(hasta))}"
                  f" ({'lo dijo la CLI' if informado else 'estimado: espera_cuota_min'})"
@@ -1210,6 +1291,20 @@ class Supervisor:
                                     f"con {s.nombre}; el avance está en la rama {t.get('rama')}")
             self._ev("emergencia", f"{aviso}. No hay otro ejecutor con cuota: la tarea espera y sigue sola a las "
                                    f"{time.strftime('%H:%M', time.localtime(hasta))}.", t["id"], s.nombre)
+        self._liberar(s)
+
+    def _sin_sesion(self, s, t, nuevo):
+        """Cierra la emergencia de una sesión vencida: qué tiene que hacer el usuario y a quién pasa la tarea."""
+        entrar = getattr(adaptador(s.cli, self.cfg), "entrar", "")
+        pasos = (f"inicia sesión ({'«' + entrar + '»' if entrar else 'en su CLI'}) y corre "
+                 f"«flujo.cmd reactivar {s.nombre}»")
+        self.db.actualizar(t["id"], estado="pendiente", ejecutor=nuevo.nombre if nuevo else s.nombre, asignada=None,
+                           max_intentos=(t.get("max_intentos") or self.max_intentos) + 1,  # no cuenta como fallo
+                           nota=f"{s.nombre} no tiene sesión iniciada; la tarea pasó a {nuevo.nombre}" if nuevo else
+                                f"espera sesión: {s.nombre} no puede seguir hasta que el usuario la inicie")
+        self._ev("bloqueo", f"{s.nombre}: la sesión de su CLI venció; {pasos}. "
+                 + (f"{t['id']} pasa a {nuevo.nombre}" if nuevo else f"{t['id']} lo espera") + ", sin gastar intento",
+                 t["id"], s.nombre)
         self._liberar(s)
 
     def _guardar_avance(self, s, por):
@@ -1303,8 +1398,18 @@ class Supervisor:
                 self._ev("emergencia", f"{t['id']}: {t['ejecutor']} está sin cuota; la tarea pasa a {nuevo.nombre}",
                          t["id"])
 
-    def _fallo(self, s, motivo):
+    def _fallo(self, s, motivo, con_duda=False):
+        """Un intento que no sirvió: otro, o «Para ti» si ya no quedan. Con `con_duda`, si el ejecutor dejó una DUDA
+        no se reintenta a ciegas: suele pedir un permiso o una decisión que otro turno igual no va a tener."""
         t = self.db.tarea(s.tarea["id"])
+        ultimo = (self.db.intentos(t["id"]) or [{}])[-1]
+        duda = duda_de(ultimo.get("entrega")) if con_duda and self.duda_detiene else ""
+        if duda:
+            self.db.actualizar(t["id"], estado="bloqueada", asignada=None, nota=f"{DUDA}{duda} · {motivo}")
+            self._ev("bloqueo", f"{t['id']}: {motivo} y {s.nombre} dejó una duda; la contesta el orquestador antes de "
+                                "gastar otro intento", t["id"], s.nombre)
+            self._liberar(s)
+            return
         self._sin_avance(False)
         if (t.get("intentos") or 0) < (t.get("max_intentos") or self.max_intentos):
             self.db.actualizar(t["id"], estado="pendiente", asignada=None)
@@ -1343,7 +1448,13 @@ class Supervisor:
         for p in est.get("pasos") or []:
             lineas.append(f"- {p.get('clave', p.get('paso', '?'))}: código {p.get('codigo', '?')} · "
                           f"{p.get('resumen', '')}".rstrip(" ·"))
-        return recortar_texto("\n".join(lineas), 1200)
+            if p.get("fallas"):
+                n, total = len(p["fallas"]), p.get("n_fallas") or 0
+                lineas.append(f"  Pruebas que fallaron ({total}):" if total else "  Final de la salida:")
+                lineas += [f"  · {x}" for x in p["fallas"]]
+                if total > n:
+                    lineas.append(f"  … y {total - n} más")
+        return recortar_texto("\n".join(lineas), 8000)
 
     def _leer_estado(self, s):
         return self._json(os.path.join(self.estado_dir, f"{s.prefijo}-{s.tarea['id']}.json"))

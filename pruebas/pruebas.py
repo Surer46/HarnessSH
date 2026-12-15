@@ -1240,6 +1240,218 @@ def prueba_arranque_fallido_compilados_y_reanudar():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_cierre_de_turno_claude_y_opencode():
+    """Lo que tiró turnos en SXGPC (2026-12-14): un error de la API de Claude llega con subtype «success»; OpenCode
+    cancela al final un turno ya entregado, y sus permisos no regían porque el turno iba al servicio de fondo."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.ejecutores.adaptadores import AdaptadorClaude, AdaptadorOpenCode
+        from harness.nucleo.cuota import es_sin_sesion, hasta_de_cuota
+        fin = AdaptadorClaude().traducir({"type": "result", "subtype": "success", "is_error": True, "usage": {},
+                                          "result": "Failed to authenticate: this login reached its time limit"})[0]
+        assert fin["status"] == "ERROR" and es_sin_sesion(fin["status"], fin["error"]), fin
+        assert not es_sin_sesion("SUCCESS", "agregué el error «not logged in»")
+        o = AdaptadorOpenCode()
+        paso = lambda r: {"type": "step_finish", "part": {"reason": r, "tokens": {"input": 5, "output": 2}}}  # noqa: E731
+        error = {"type": "error", "error": {"type": "unknown", "message": "Cancelled a request for input: Web Search"}}
+        o.traducir(paso("tool-calls"))
+        assert o.traducir(error)[0]["t"] == "fin" and o.fin_por_salida(1, {}) == "ERROR_1"  # a mitad: sí es un error
+        o.traducir(paso("stop"))
+        assert all(x["t"] != "fin" for x in o.traducir(error)) and o.fin_por_salida(1, {}) == "SUCCESS"
+        o.traducir({"type": "step_start", "sessionID": "s"})
+        fin = o.traducir({"type": "error", "error": {"type": "provider.free-limit", "message": "Free usage limit reached",
+                                                     "status": 429, "retryAfterMs": 4027000}})[0]
+        assert fin["status"] == "CUOTA" and hasta_de_cuota(fin["error"], 1000) == 5027, fin
+        # --standalone solo si esa versión lo tiene; lo que nadie puede contestar se niega.
+        for texto, hay in (("--standalone  Run with a private server", True), ("--model", False)):
+            cli = os.path.join(base, "oc.cmd")
+            open(cli, "w").write(f"@echo {texto}\r\n")
+            assert ("--standalone" in AdaptadorOpenCode().comando(cli, "", "m", "", "", {}, "")) is hay
+        o.entorno({"permitidos": ["git status*"]}, os.path.join(base, "p.json"))
+        p = json.load(open(os.path.join(base, "p.json"), encoding="utf-8"))["permission"]
+        assert p["websearch"] == p["question"] == p["webfetch"] == "deny" and p["bash"]["*"] == "deny", p
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_fallas_primero_en_el_resumen():
+    """El resumen dice las pruebas que fallaron, no seis al azar que pasaron; config.json puede dar sus expresiones."""
+    sys.path.insert(0, RAIZ)
+    from harness.verificacion.verificar import fallas_pruebas, resumen_pruebas
+    salida = ("ok engine/a.gd::test_uno\nERROR: capa: un error esperado por una prueba\n"
+              "FALLA  engine/b.gd::test_dos  -> esperaba 3\nok engine/c.gd::test_tres\n3 pruebas, 1 fallos\n"
+              "Ran 72 tests in 8.5s\nRESULTADO: FALLA\n")
+    assert fallas_pruebas(salida) == (["FALLA engine/b.gd::test_dos -> esperaba 3"], 1), fallas_pruebas(salida)
+    assert resumen_pruebas(salida) == "3 pruebas, 1 fallos · Ran 72 tests in 8.5s · RESULTADO: FALLA"
+    assert resumen_pruebas("ok  \tpkg/a\t0.003s\nFAIL\tpkg/b\t0.1s\n") == "ok pkg/a 0.003s · FAIL pkg/b 0.1s"
+    assert fallas_pruebas("Traceback\nKeyError: 'x'\n") == (["Traceback", "KeyError: 'x'"], 0)
+    conf = {"resumen": [r"^TOTAL .*"], "fallas": [r"^MAL .*", "("]}
+    assert resumen_pruebas("TOTAL 5\nMAL uno\n", conf) == "TOTAL 5"
+    assert fallas_pruebas("TOTAL 5\nMAL uno\n", conf) == (["MAL uno"], 1)
+
+
+def prueba_duda_detiene_y_traspaso_completo():
+    """Si las pruebas fallan y el ejecutor dejó una DUDA, no se reintenta a ciegas: pasa al orquestador, que la
+    contesta (sin gastar su tope de reintentos). El reintento recibe qué falló, la DUDA, la respuesta y sus notas."""
+    base = copia()
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {"reintentos_orquestador": 1}, [
+            ("Uno", "FALSO: rompe falso/roto.md\nFALSO: duda necesito permiso para tocar check.py\nuno", ["falso/"])])
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        t = leer_base(base, "SELECT * FROM tareas")[0]
+        assert t["estado"] == "bloqueada" and t["intentos"] == 1, (t, out[-800:])
+        assert t["nota"].startswith("DUDA del ejecutor: necesito permiso para tocar check.py"), t["nota"]
+        cod, out = correr(base, "flujo.py", "pendientes")
+        assert "necesito permiso para tocar check.py" in out, out
+        cod, out = correr(base, "flujo.py", "nota", "T001", "usa la ruta nueva")
+        assert cod == 0 and "próximo intento" in out, out
+        largo = "permiso concedido; " + "detalle " * 120 + "FIN-DEL-MOTIVO"
+        cod, out = correr(base, "flujo.py", "reintentar", "T001", largo)
+        assert cod == 0, out
+        assert not leer_base(base, "SELECT * FROM meta WHERE clave='reintentos:T001'")  # contestar no cuenta
+        correr(base, "supervisor.py", "correr", timeout=180)
+        p = next(x for x in os.listdir(os.path.join(repo, "Prompts")) if x.endswith("T001-2.md"))
+        texto = open(os.path.join(repo, "Prompts", p), encoding="utf-8").read()
+        for x in ("FAILED roto.md", "Pruebas que fallaron (1)", "DUDA del ejecutor anterior: necesito permiso", "permiso concedido",
+                  "FIN-DEL-MOTIVO", "- usa la ruta nueva", "sin commit en tu worktree: falso/T001.md, falso/roto.md"):
+            assert x in texto, (x, texto)
+        cod, out = correr(base, "flujo.py", "archivos", "T001", "falso/", "check.py")
+        assert cod == 0 and json.loads(leer_base(base, "SELECT archivos FROM tareas")[0]["archivos"]) == ["falso/", "check.py"]
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_cambiar_de_tarea_guarda_el_avance():
+    """Un intento falla y el mismo ejecutor toma otra tarea más urgente antes del reintento: el avance sin commit no se
+    pierde, queda en un commit provisional de su rama y el reintento sabe dónde está."""
+    base = copia()
+    p = None
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {"intentos_sin_avance": 0}, [
+            ("Uno", "FALSO: lento 5\nFALSO: rompe falso/roto.md\nuno", ["falso/"])], max_intentos=2)
+        p = subprocess.Popen(py("supervisor.py", "correr"), cwd=base, env=ENV, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        esperar_evento(base, "Falso A toma T001")
+        tmp = os.path.join(base, "dos.tmp")
+        open(tmp, "w", encoding="utf-8").write("# Dos\n- Prioridad: 5\n- Archivos: b/\n```text\nFALSO: edita b/dos.md\n```\n")
+        os.replace(tmp, os.path.join(base, "entrada", "dos.md"))
+        p.wait(timeout=180)
+        orden = [x["tarea"] for x in leer_base(base, "SELECT tarea FROM intentos ORDER BY id")]
+        assert orden == ["T001", "T002", "T001"], orden
+        archivo = next(x for x in os.listdir(os.path.join(repo, "Prompts")) if x.endswith("T001-2.md"))
+        texto = open(os.path.join(repo, "Prompts", archivo), encoding="utf-8").read()
+        assert "Avance anterior en commits de tu rama" in texto and "WIP T001" in texto, texto
+        g = lambda *a: subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True).stdout  # noqa: E731
+        assert "falso/roto.md" in g("ls-tree", "-r", "--name-only", "tarea/T001")
+        assert "falso/" not in g("ls-tree", "-r", "--name-only", "tarea/T002")  # no se mezcla con la otra
+    finally:
+        if p and p.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_sesion_vencida_y_consumo_de_un_turno_cortado():
+    """Una sesión vencida no gasta intentos: ese ejecutor queda fuera hasta «reactivar» y la tarea pasa a otro. Lo que
+    gastó un turno que acabó en error se cuenta. Si el corte dejó el trabajo hecho, solo falta verificarlo."""
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A", "Falso B"], {"intentos_sin_avance": 0}, [
+            ("Uno", "FALSO: sesion-vencida Falso A\nuno", ["falso/"])])
+        config(base, lambda c: c["supervisor"].update(respaldo={"Falso A": ["Falso B"]}))
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        t = leer_base(base, "SELECT * FROM tareas")[0]
+        assert t["estado"] == "por_revisar" and t["max_intentos"] - t["intentos"] == 2, (t, out[-900:])
+        assert "la sesión de su CLI venció" in out and "flujo.cmd reactivar Falso A" in out, out[-900:]
+        assert "Falso A: sesión vencida" in correr(base, "flujo.py", "cuota")[1]
+        assert "SIN SESIÓN (1): Falso A" in correr(base, "flujo.py", "pendientes")[1]
+        correr(base, "flujo.py", "reactivar", "Falso A")
+        assert "✔ Falso A: con cuota" in correr(base, "flujo.py", "cuota")[1]
+        # Dos: A edita y se queda sin cuota; B no tiene nada que agregar. El trabajo de A se verifica igual.
+        open(os.path.join(base, "entrada", "dos.md"), "w", encoding="utf-8").write(
+            "# Dos\n- Ejecutor: Falso A\n- Archivos: b/\n```text\nFALSO: edita b/dos.md\nFALSO: sin-cuota Falso A\n"
+            "FALSO: no-edita Falso B\n```\n")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        its = leer_base(base, "SELECT ejecutor, estado, total FROM intentos WHERE tarea='T002' ORDER BY id")
+        assert its[0]["estado"] == "CUOTA" and its[0]["total"] == 700, its
+        assert len(its) == 2 and leer_base(base, "SELECT estado FROM tareas WHERE id='T002'")[0]["estado"] == "por_revisar", \
+            (its, out[-900:])
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_registro_comun_y_publicandose():
+    """Un registro que la publicación une sola no impide el paralelo; los archivos de una tarea que se está publicando
+    siguen ocupados. Una corrección deja al menos dos intentos."""
+    sys.path.insert(0, RAIZ)
+    from harness.nucleo import db, publicar
+    from harness.nucleo.comandos import dar_veredicto
+    d = tempfile.mkdtemp(prefix="flujo-prueba-comun-")
+    b = None
+    try:
+        assert publicar.compartidos({}) == () and "*.md" in publicar.compartidos({"publicar": {"activo": True}})
+        b = db.abrir(d)
+        uno = b.agregar("uno", "", ["a.py", "docs/DECISIONES.md"])
+        dos = b.agregar("dos", "", ["b.py", "docs/DECISIONES.md"])
+        b.actualizar(uno, estado="corriendo")
+        assert b.siguiente("X") is None and "pisa archivos" in b.motivo_espera(b.tarea(dos))
+        b.compartidos = ("*.md",)
+        assert b.siguiente("X")["id"] == dos and b.motivo_espera(b.tarea(dos)) == ""
+        assert db.conflicto([], ["docs/x.md"], b.compartidos)  # sin declarar archivos sigue corriendo sola
+        b.actualizar(uno, estado="aceptada")
+        b.actualizar(dos, archivos=["a.py"])
+        b.poner_meta(f"publicando:{uno}", time.time())
+        assert b.siguiente("X") is None and "se está publicando" in b.motivo_espera(b.tarea(dos))
+        b.poner_meta(f"publicando:{uno}", time.time() - 4000)  # marca vieja, de un corte
+        assert b.siguiente("X")["id"] == dos
+        b.actualizar(dos, estado="por_revisar", intentos=3)
+        dar_veredicto(b, {"repo": d}, dos, "corrige", "falta algo")
+        assert b.tarea(dos)["max_intentos"] == 5, b.tarea(dos)
+    finally:
+        if b:
+            b.cerrar()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def prueba_al_dia_y_primera_subida():
+    """La auditoría que se sube es la misma que queda en la carpeta (ya dice «Publicada»), y «al-dia» avanza la rama
+    local sin estorbos ni perder lo que esté a medias. En un remoto vacío se dice cómo hacer la primera subida."""
+    base = copia()
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [("Uno", "uno", ["falso/T001.md"])])
+        remoto = os.path.join(base, "remoto.git")
+        g = lambda *a, cwd=repo: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True,  # noqa: E731
+                                                encoding="utf-8", errors="replace").stdout
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remoto], check=True, capture_output=True)
+        g("remote", "add", "origin", remoto)
+        config(base, lambda c: c.__setitem__("publicar", {"activo": True, "remoto": "origin", "rama": "main"}))
+        correr(base, "supervisor.py", "correr", timeout=180)
+        cod, out = correr(base, "flujo.py", "veredicto", "T001", "acepta", "bien")
+        assert "la primera subida la hace el usuario" in out, out
+        g("push", "-q", "origin", "main")
+        cod, out = correr(base, "flujo.py", "publicar", "T001")
+        assert "publicada en origin/main" in out, out
+        assert "detrás de lo publicado" in correr(base, "flujo.py", "pendientes")[1]
+        aud = next(x for x in os.listdir(os.path.join(repo, "Auditorias")) if x.endswith("T001.md"))
+        assert "**Publicada:** publicada en origin/main" in g("show", f"main:Auditorias/{aud}", cwd=remoto)
+        prompt = next(x for x in os.listdir(os.path.join(repo, "Prompts")))
+        open(os.path.join(repo, "Prompts", prompt), "a", encoding="utf-8").write("apunte mío\n")  # distinto del publicado
+        open(os.path.join(repo, "check.py"), "a").write("# a medias\n")
+        cod, out = correr(base, "flujo.py", "al-dia")
+        assert cod == 0 and "avanzó" in out, out
+        assert g("rev-parse", "main") == g("rev-parse", "main", cwd=remoto)
+        sucio = g("status", "--porcelain").split()
+        assert sorted(sucio[1::2]) == sorted([f"Prompts/{prompt}", "check.py"]), sucio  # la auditoría quedó limpia
+        assert "apunte mío" in open(os.path.join(repo, "Prompts", prompt), encoding="utf-8").read()
+        assert "# a medias" in open(os.path.join(repo, "check.py")).read()
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def prueba_revisar_avisa_modelo_que_la_cli_no_tiene():
     """Si la CLI lista sus modelos y el configurado no está, revisar avisa (no lo da por error ni lo cambia)."""
     base = copia()

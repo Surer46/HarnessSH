@@ -12,6 +12,7 @@ si hubo correcciones). Al regenerarse la auditoría, esa sección se conserva.
 import datetime
 import glob
 import os
+import re
 import subprocess
 
 VEREDICTO = "## Veredicto del orquestador"
@@ -60,8 +61,9 @@ def veredicto_previo(path):
     return texto[i + len(VEREDICTO):].strip() if i >= 0 else None
 
 
-def armar(db, tarea, repo, rama_base="main"):
-    """Texto de la auditoría de una tarea (dict de db.tarea)."""
+def armar(db, tarea, repo, rama_base="main", publicada=""):
+    """Texto de la auditoría de una tarea (dict de db.tarea). `publicada`: se está por subir y la copia que viaja al
+    remoto ya lo dice (si la subida falla, se reescribe)."""
     tid = tarea["id"]
     intentos = db.intentos(tid)
     estado = tarea["estado"]
@@ -77,7 +79,9 @@ def armar(db, tarea, repo, rama_base="main"):
               f"- **Estado:** {titulo_estado}"]
     if tarea.get("nota") and estado != "por_revisar":
         lineas.append(f"- **Motivo:** {tarea['nota']}")
-    publicada, sin_publicar = db.meta(f"publicada:{tid}"), db.meta(f"publicar_pendiente:{tid}")
+    # Sin el commit (queda en la base): así el texto que se sube es el mismo que queda en la carpeta del usuario.
+    publicada = re.sub(r" \([0-9a-f]+\)$", "", publicada or db.meta(f"publicada:{tid}") or "")
+    sin_publicar = db.meta(f"publicar_pendiente:{tid}")
     if publicada:
         lineas.append(f"- **Publicada:** {publicada}")
     elif sin_publicar:
@@ -168,12 +172,12 @@ def poner_veredicto(path, decision, texto, quien="orquestador"):
         f.write(f"{cuerpo}\n\n{VEREDICTO}\n\n{seccion}\n")
 
 
-def escribir(db, tarea, repo, rama_base="main"):
+def escribir(db, tarea, repo, rama_base="main", publicada=""):
     """Escribe (o reescribe) la auditoría conservando el veredicto del orquestador. Devuelve la ruta. Si la tarea es
     de una ronda, pone al día también el resumen de la ronda."""
     path = ruta(repo, tarea["id"])
     previo = veredicto_previo(path)
-    texto = armar(db, tarea, repo, rama_base) + f"\n{VEREDICTO}\n\n{previo or SIN_VEREDICTO}\n"
+    texto = armar(db, tarea, repo, rama_base, publicada) + f"\n{VEREDICTO}\n\n{previo or SIN_VEREDICTO}\n"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(texto)

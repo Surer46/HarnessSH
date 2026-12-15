@@ -43,10 +43,14 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
    - **Prepara el prompt.** Antepone las instrucciones base (`config/instrucciones/base.md`, con las lecciones
      aprobadas) y las del proyecto, y archiva el prompt tal cual se envía.
    - **Lanza al ejecutor** en su worktree, en una rama `tarea/<id>`.
-   - **Verifica** con las pruebas del proyecto. Si fallan, reintenta hasta 2 veces con un traspaso breve y contexto
-     nuevo; si pasan, hace commit **solo con lo que cambió el ejecutor** (y lo que los arreglos de formato tocaron).
+   - **Verifica** con las pruebas del proyecto. Si fallan, reintenta hasta 2 veces con contexto nuevo y un traspaso que
+     dice qué pruebas fallaron (con su mensaje), la DECISIÓN, la DUDA y el PENDIENTE del intento anterior, el motivo
+     completo del orquestador y dónde quedó el avance. Si fallan **y el ejecutor dejó una DUDA**, no reintenta a
+     ciegas: la tarea pasa al orquestador (`supervisor.duda_detiene`). Si pasan, hace commit **solo con lo que cambió el ejecutor** (y lo que los arreglos de formato tocaron).
      Lo que la verificación deja sin seguimiento, como un `dist/` compilado, se borra: no entra al commit ni pasa a la
      tarea siguiente del mismo worktree.
+   - **No pierde el avance.** Si el ejecutor toma otra tarea entre dos intentos, lo que quedó sin commit va a un commit
+     provisional en la rama de la suya.
    - **Un fallo al arrancar** (error de la CLI sin consumo ni cambios, como un modelo que ya no existe) no gasta
      intentos ni cuenta para la pausa sin avance: se prueba una vez más y, si se repite, queda bloqueada como error de
      configuración. Se corrige y se reintenta con `flujo.cmd reintentar`.
@@ -62,17 +66,25 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
 4. **Decidir.** El orquestador lee la auditoría y el diff y da su veredicto:
    `flujo.cmd veredicto <tarea> acepta|corrige|descarta "motivo"`. **No crea otra auditoría ni la reescribe:** el
    veredicto se escribe en la última sección de la existente. `corrige` devuelve la tarea a la cola con el motivo como
-   traspaso. Una **bloqueada** cuyo error fue suyo (un prompt equivocado, una dependencia, la configuración) la
+   traspaso y al menos dos intentos. Una **bloqueada** cuyo error fue suyo (un prompt equivocado, una dependencia, la configuración) la
    reintenta él mismo: `flujo.cmd reintentar <tarea> "motivo" [--prompt <archivo>] [--desde-cero]`, con intentos
-   nuevos. Si el error fue del ejecutor, reasigna (`asignar`) o descarta.
+   nuevos. Si el error fue del ejecutor, reasigna (`asignar`) o descarta. Si se paró por una **DUDA**, la contesta con
+   el mismo comando (`reintentar <tarea> "respuesta"`); contestar no gasta su tope de reintentos.
+   - Para decirle algo a **una** tarea abierta: `flujo.cmd nota <tarea> "texto"` (va en su próximo intento).
+     `instrucciones.md` va a todas las tareas: lo que es de una sola no se pone ahí, porque se paga en todos los turnos.
+   - Para corregir los archivos que declaró: `flujo.cmd archivos <tarea> <archivos...>`.
 5. **Publicar (si el proyecto lo activó).** Una tarea aceptada se integra en `main` y sube sola, con sus registros (ver
-   «Publicar en GitHub» en `INSTALAR.md`). Si no está activo, integrar y subir es decisión del usuario.
+   «Publicar en GitHub» en `INSTALAR.md`). Si no está activo, integrar y subir es decisión del usuario. Mientras sube,
+   sus archivos siguen ocupados: ninguna tarea nace sin esos cambios. `flujo.cmd al-dia` avanza la rama local del
+   usuario hasta lo publicado, sin pisar nada.
 
 **Emergencias** (la tarea sigue con su avance y no gasta un intento):
 - **Un ejecutor sin cuota a mitad:** su avance pasa a un commit provisional y la tarea pasa a otro ejecutor, sin
   intervención. Queda fuera hasta la hora que dijo la CLI (o `espera_cuota_min`), junto con los de su mismo
   `proveedor`. Si nadie más tiene cuota, la tarea espera y sigue sola cuando vuelva: no hace falta un prompt de
   reanudación. `flujo.cmd cuota` muestra cómo está cada uno.
+- **Sesión vencida en una CLI:** reintentar no lo arregla. El ejecutor queda fuera, la tarea pasa a otro sin gastar
+  intento, y se avisa con el comando para entrar. El usuario inicia sesión y corre `flujo.cmd reactivar <ejecutor>`.
 - **A mano:** `flujo.cmd asignar <tarea> <ejecutor> "motivo"`, o la tecla `e` en la interfaz.
 
 **A mano:** `flujo.cmd ejecutor --cli <cli> --bloque <B> --prompt <archivo>` corre un turno suelto y `flujo.cmd
@@ -131,6 +143,7 @@ Están en `config.json` → `limites`. Los ejecutores no los pueden cambiar:
 - **Aviso antes de lanzar:** si la tarea se ve cara para lo que le queda al ejecutor (imágenes de más, o un turno típico
   suyo que no cabe en su tope del día). Avisa, no frena.
 
+Lo que gastó un turno que acabó en error también cuenta, si la CLI lo informa por partes (Claude, OpenCode).
 Un consumo que la CLI no informa queda como «no reportado», nunca como 0 inventado. El detalle, y dónde no se puede
 imponer en código, está en `INSTALAR.md`.
 
@@ -270,6 +283,9 @@ El mapa está en `README.md` y el detalle en `ARQUITECTURA.md`. Estas son las pi
   `permitidos` y `prohibidos` de su entrada en `config.json` (reglas como `Bash(<comando de pruebas> *)`) se pasan en un
   archivo de ajustes; hoy están vacías. Cada negación se ve en ámbar, se cuenta al final y queda en `negados` del
   estado: si falta un permiso, va a «Para ti» y lo decide el usuario.
+- **Permisos en OpenCode:** `permitidos` y `prohibidos` son patrones de órdenes de shell, y lo demás se niega, igual que
+  la búsqueda web, la navegación y las preguntas al usuario (nadie las contesta y cancelaban el turno). El turno va con
+  `--standalone`: sin eso, OpenCode 2 lo manda a un servicio compartido que ignora estos permisos.
 - **Esfuerzo de Gemini:** AGY tiene un modelo por esfuerzo (`gemini-4-neon-low`, `-medium`, `-high`, `-xhigh`; lista
   con `agy models`) y rechaza `--effort` junto con uno de ellos; `--effort low` cambia el nombre del modelo solo.
 - **Estilo caveman:** antes del prompt va la instrucción de `estilo_ejecutores` de `config.json` (por omisión
@@ -289,7 +305,8 @@ El mapa está en `README.md` y el detalle en `ARQUITECTURA.md`. Estas son las pi
   `sin_tocar_s` segundos sin uso.
 - Guarda los logs en `logs/verificacion-<nombre>-<fecha>/` y el resultado en `estado/verificacion-<nombre>.json`; cada
   paso muestra una línea de resumen (reconoce la de CTest, cargo, dotnet, Maven, Jest/Vitest, pytest y go test; si no,
-  la última línea de la salida).
+  la última línea de la salida). Si falla, nombra primero las pruebas que fallaron, o el final de la salida si no las
+  reconoce.
 
 ### Mantenimiento (`harness/nucleo/mantenimiento.py`)
 
@@ -338,6 +355,8 @@ proyecto (Rust, C#, Java, Python, JavaScript, C++…) y lo escribe en `config.js
 - `path_extra`: carpetas que se agregan al `PATH` (un toolchain que no está instalado en el sistema).
 - `candado`: archivo de turno para que dos baterías no se pisen; vacío si no hace falta. `ocupado`: procesos que, si
   corren, indican que otra cosa está probando.
+- `resumen` y `fallas` (opcionales): listas de expresiones regulares, si el corredor de pruebas es propio y no se
+  reconoce. `resumen`, los renglones con los totales; `fallas`, los que nombran una prueba que falló.
 - `sin_tocar_s`: segundos sin uso de la PC que esperan las pruebas de `--sin-tocar`.
 - Los nombres anteriores (`dirs`, `ctest`, `gui`) se siguen aceptando.
 

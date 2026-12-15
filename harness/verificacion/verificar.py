@@ -150,6 +150,9 @@ class Bateria:
         extra = (resumen(texto) if resumen else "") if exe else f"no se encontró {cmd[0]}"
         p = {"paso": clave, "codigo": codigo, "inicio": ini, "fin": ahora(), "resumen": extra,
              "log": os.path.relpath(log, ui.DATOS)}
+        if codigo and exe:
+            p["fallas"], p["n_fallas"] = (final_de(texto), 0) if resumen is resumen_compilacion \
+                else fallas_pruebas(texto, self.conf)
         self.pasos.append(p)
         col = "ok" if codigo == 0 else "error"
         print(f"{ui.c(col)}{'✔' if codigo == 0 else '✖'}{R} {clave:<34} {ui.c('tenue')}código {codigo} · "
@@ -186,18 +189,55 @@ RESUMENES = (r"\d+% tests passed.*",                       # CTest
              r"^OK \(\d+ tests?.*\)",                        # PHPUnit
              r"^\s*\d+ passing\b.*",                         # Mocha
              r"=+ .*(?:passed|failed|error).* =+",          # pytest
-             r"^(?:ok|FAIL)\s+\S+.*")                       # go test
+             r"^(?:ok|FAIL)\s+\S+\s+(?:\d+\.\d+s|\(cached\)|\[).*",  # go test (con su tiempo: «ok <prueba>» no basta)
+             r"^Ran \d+ tests? in .*",                       # unittest
+             r"^\d+ pruebas?, \d+ fallos?.*",                # corredores propios en español
+             r"^RESULTADO: .*")
+
+# Renglones que nombran una prueba que falló. Son lo primero que necesita quien reintenta.
+FALLAS = (r"^\s*(?:FALLA|FALLÓ|FAIL|FAILED|not ok|--- FAIL|✗|✕|✖|×)[: \t]+\S.*",  # la mayoría (pytest, go, TAP...)
+          r"^ERROR: \w+ \([\w.]+\).*",                      # unittest
+          r"^ERROR \S+::\S+.*",                             # pytest, al preparar
+          r"^\s*● .*",                                      # Jest
+          r"^\s*Failed \S+ \[.*",                          # dotnet test
+          r"^test \S+ \.\.\. FAILED.*")                    # cargo test
+MAX_FALLAS, MAX_RENGLON, COLA = 20, 300, 15
 
 
-def resumen_pruebas(texto):
+def _patrones(conf, clave, omision):
+    """Los de config.json («verificacion.resumen» o «verificacion.fallas», expresiones regulares) o los de siempre. Una
+    expresión mal escrita se ignora con aviso: no tumba la batería."""
+    buenos = []
+    for p in (conf or {}).get(clave) or omision:
+        try:
+            buenos.append(re.compile(p, re.M))
+        except re.error as e:
+            print(f"{ui.c('aviso')}verificacion.{clave}: expresión no válida «{p}» ({e}); se ignora{R}", flush=True)
+    return buenos
+
+
+def final_de(texto):
+    return [x.rstrip()[:MAX_RENGLON] for x in texto.splitlines() if x.strip()][-COLA:]
+
+
+def fallas_pruebas(texto, conf=None):
+    """(renglones de las pruebas que fallaron, cuántas son). Si no se reconoce ninguna, los últimos renglones de la
+    salida y 0: casi siempre ahí está el error."""
     hallados = []
-    for patron in RESUMENES:
-        for m in re.finditer(patron, texto, re.M):
+    for patron in _patrones(conf, "fallas", FALLAS):
+        hallados += [(m.start(), " ".join(m.group(0).split())[:MAX_RENGLON]) for m in patron.finditer(texto)]
+    vistos = list(dict.fromkeys(x for _, x in sorted(hallados)))
+    return (vistos[:MAX_FALLAS], len(vistos)) if vistos else (final_de(texto), 0)
+
+
+def resumen_pruebas(texto, conf=None):
+    hallados = []
+    for patron in _patrones(conf, "resumen", RESUMENES):
+        for m in patron.finditer(texto):
             hallados.append((m.start(), " ".join(m.group(0).strip("= \t").split())[:90]))
     if hallados:
         vistos = list(dict.fromkeys(x for _, x in sorted(hallados)))
-        texto_res = " · ".join(vistos[-6:])
-        return (f"{len(vistos)} suites: " if len(vistos) > 1 else "") + texto_res[:400]
+        return " · ".join(vistos[-6:])[:400]
     lineas = [x.strip() for x in texto.splitlines() if x.strip()]
     return lineas[-1][:90] if lineas else "sin salida"
 
@@ -242,6 +282,7 @@ def main():
     repo = os.path.abspath(args.repo) if args.repo else cfg["repo"]
     variantes = args.variantes if args.variantes is not None else conf.get("variantes", [])
     todas = variantes or [""]  # sin variantes, una sola vez
+    res_pruebas = lambda texto: resumen_pruebas(texto, conf)  # noqa: E731
     compilar = [] if (args.sin_compilar or args.solo_interfaz or not conf.get("compilar")) else todas
     pruebas = [] if args.solo_interfaz else (todas if args.pruebas is None else args.pruebas)
     total = len(compilar) + len(pruebas) + len(args.interfaz) + len(args.sin_tocar)
@@ -287,11 +328,11 @@ def main():
             if not conf.get("pruebas"):
                 bat.falta(f"pruebas {d}".strip(), "config.json no define verificacion.pruebas")
                 continue
-            bat.paso(f"pruebas {d}".strip(), comando(conf, "pruebas", dir=d or "."), resumen_pruebas)
+            bat.paso(f"pruebas {d}".strip(), comando(conf, "pruebas", dir=d or "."), res_pruebas)
         for t in args.interfaz:
             if bat.detenida:
                 break
-            bat.paso(t, comando(conf, "interfaz", prueba=t), resumen_pruebas)
+            bat.paso(t, comando(conf, "interfaz", prueba=t), res_pruebas)
         espera = conf.get("sin_tocar_s", 210)
         for t in args.sin_tocar:
             def falta():
@@ -300,7 +341,7 @@ def main():
             bat.esperar(falta, f"{t} espera la PC sin tocar")
             if bat.detenida:
                 break
-            bat.paso(t, comando(conf, "interfaz", prueba=t), resumen_pruebas)
+            bat.paso(t, comando(conf, "interfaz", prueba=t), res_pruebas)
     except KeyboardInterrupt:
         error = "interrumpida por el usuario"
         print(f"{ui.c('aviso')}Interrumpida por el usuario.{R}")

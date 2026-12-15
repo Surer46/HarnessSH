@@ -601,7 +601,11 @@ def procesar(ad, ev, scr, acc):
             for f in acc["fondo"].values():
                 f["fin"] = f["fin"] or time.time()
             acc["status"], acc["response"] = n["status"], n["respuesta"]
-            acc["usage"], acc["duration"] = n["uso"], n["duracion"]
+            # Un turno que acaba en error puede no traer el total: queda lo que se fue sumando por partes, que ya se
+            # gastó (cuenta para los topes).
+            if (n["uso"] or {}).get("total_tokens") or not (acc.get("usage") or {}).get("total_tokens"):
+                acc["usage"] = n["uso"]
+            acc["duration"] = n["duracion"]
 
 
 def escribir_vivo(path, ad, bloque, model, effort, scr, acc):
@@ -841,6 +845,7 @@ def main():
             pass
 
     usage, duration, status, conv_id = acc["usage"], acc["duration"], acc["status"], acc["conv_id"]
+    duration = duration or time.time() - scr.start  # la CLI no la dio (OpenCode): el reloj del harness
     cambios = cambios_del_turno(acc)
     with open(resp_path, "w", encoding="utf-8") as f:
         f.write(acc["response"])

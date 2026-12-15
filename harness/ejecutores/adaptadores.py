@@ -51,6 +51,7 @@ class Adaptador:
     tools = {}        # herramienta -> (etiqueta, símbolo, color)
     edicion = set()   # herramientas que modifican archivos (se miden sus cambios)
     prompt_por_stdin = False
+    entrar = ""  # comando con el que el usuario inicia sesión en esa CLI (se le muestra si la sesión venció)
     listar_modelos = None  # argumentos con los que la CLI lista sus modelos («revisar» comprueba el configurado)
 
     def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
@@ -167,6 +168,7 @@ class AdaptadorClaude(Adaptador):
     """Claude Code (claude -p --output-format stream-json). El prompt va por la entrada estándar: en Windows la CLI
     es un .cmd y cmd.exe alteraría comillas, % o & de un prompt largo pasado como argumento."""
     clave, nombre, prefijo, banner = "claude", "Claude", "claude", "CLAUDE"
+    entrar = "claude auth login"
     tools = {
         "Read": ("Lee", "→", "aqua"), "LS": ("Lista", "→", "aqua"),
         "Glob": ("Busca", "⌕", "aqua"), "Grep": ("Busca", "⌕", "aqua"),
@@ -272,7 +274,9 @@ class AdaptadorClaude(Adaptador):
                    "cache_read_tokens": u.get("cache_read_input_tokens", 0)}
             uso["total_tokens"] = uso["input_tokens"] + uso["output_tokens"]
             ok = ev.get("subtype") == "success" and not ev.get("is_error")
-            return [{"t": "fin", "status": "SUCCESS" if ok else str(ev.get("subtype") or "ERROR").upper(),
+            # Un error de la API (sesión vencida, cuota) llega con subtype «success» e is_error: no es un SUCCESS.
+            tipo = str(ev.get("subtype") or "error")
+            return [{"t": "fin", "status": "SUCCESS" if ok else ("ERROR" if tipo == "success" else tipo.upper()),
                      "error": "" if ok else str(ev.get("result") or ev.get("subtype") or ""),
                      "respuesta": ev.get("result", "") or "", "uso": uso,
                      "duracion": (ev.get("duration_ms") or 0) / 1000, "conv": ev.get("session_id", "")}]
@@ -282,7 +286,13 @@ class AdaptadorClaude(Adaptador):
 class AdaptadorOpenCode(Adaptador):
     """DeepSeek (u otro modelo) por OpenCode (opencode run --format json). Sin evento de resultado: el estado sale
     del código de salida. Los permisos van en un opencode.json propio (OPENCODE_CONFIG): «permitidos» y
-    «prohibidos» de config.json son patrones de orden de shell; todo lo demás se niega."""
+    «prohibidos» de config.json son patrones de orden de shell; todo lo demás se niega.
+
+    OpenCode 2 manda cada turno a un servicio de fondo compartido, que se queda con la configuración de quien lo
+    arrancó primero: los permisos de este turno no se aplicaban. Con --standalone el turno usa su propio servidor."""
+    entrar = "opencode auth login"
+    _standalone = None   # ¿esta versión de OpenCode tiene --standalone? (se pregunta una vez por proceso)
+    _completo = False    # el modelo ya cerró su último mensaje (step_finish con reason «stop»)
     listar_modelos = ["models"]
     clave, nombre, prefijo, banner = "opencode", "OpenCode", "opencode", "OPENCODE"
     tools = {
@@ -296,9 +306,21 @@ class AdaptadorOpenCode(Adaptador):
 
     def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
         cmd = [exe, "run", "--format", "json", "-m", modelo]
+        if self._tiene_standalone(exe):
+            cmd.insert(2, "--standalone")
         if conv:
             cmd += ["--session", conv]
         return cmd
+
+    def _tiene_standalone(self, exe):
+        if self._standalone is None:
+            try:
+                r = subprocess.run([exe, "run", "--help"], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=30, stdin=subprocess.DEVNULL)
+                self._standalone = "--standalone" in (r.stdout + r.stderr)
+            except (OSError, subprocess.SubprocessError):
+                self._standalone = False
+        return self._standalone
 
     def entorno(self, conf, ajustes):
         bash = {"*": "deny"}
@@ -307,7 +329,11 @@ class AdaptadorOpenCode(Adaptador):
         for p in conf.get("prohibidos", []):
             bash[p] = "deny"
         datos = {"$schema": "https://opencode.ai/config.json",
-                 "permission": {"bash": bash, "webfetch": "deny", "edit": "allow"}}
+                 # Nadie contesta en un turno sin pantalla: lo que pregunta se niega (la herramienta devuelve un error y
+                 # el turno sigue); si se deja en «ask», OpenCode cancela el turno entero.
+                 "permission": {"bash": bash, "webfetch": "deny", "websearch": "deny", "question": "deny",
+                                "edit": "allow",
+                                "read": {"*": "allow", "*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"}}}
         with open(ajustes, "w", encoding="utf-8") as f:
             json.dump(datos, f, ensure_ascii=False, indent=2)
         env = dict(os.environ)
@@ -317,6 +343,8 @@ class AdaptadorOpenCode(Adaptador):
     def traducir(self, ev):
         t, part = ev.get("type"), ev.get("part") or {}
         out = []
+        if t == "step_start":
+            self._completo = False
         if t == "step_start" and ev.get("sessionID"):
             out.append({"t": "init", "conv": ev.get("sessionID"), "modelo": ""})
         if t == "tool_use":
@@ -330,17 +358,25 @@ class AdaptadorOpenCode(Adaptador):
         elif t == "step_finish":
             tk = part.get("tokens") or {}
             out.append({"t": "uso_parcial", "uso": tk})
+            self._completo = part.get("reason") == "stop"
+        elif t == "error" and self._completo:
+            # El modelo ya había entregado: un error que llega después (una búsqueda web que nadie contestó) no tira
+            # el turno. Lo que valga lo dicen las pruebas del proyecto.
+            motivo = (ev.get("error") or {}).get("message") or "error"
+            out.append({"t": "salida", "texto": f"aviso de OpenCode tras la entrega: {motivo}"})
         elif t == "error":
             # Error del proveedor (p. ej. provider.quota / 429): se muestra el motivo
             # en lugar de un ERROR_1 sin explicación.
             err = ev.get("error") or {}
             tipo = "CUOTA" if "quota" in str(err.get("type", "")) or err.get("status") == 429 else "ERROR"
             msg = str(err.get("message") or err.get("type") or "error del proveedor")
+            if tipo == "CUOTA" and err.get("retryAfterMs"):  # la hora de vuelta, en un formato que entiende cuota.py
+                msg += f" (retry after {int(err['retryAfterMs'] / 1000)} s)"
             out.append({"t": "fin", "status": tipo, "error": msg, "respuesta": msg, "uso": {}, "duracion": 0, "conv": ev.get("sessionID", "")})
         return out
 
     def fin_por_salida(self, codigo, acc):
-        return "SUCCESS" if codigo == 0 else f"ERROR_{codigo}"
+        return "SUCCESS" if codigo == 0 or self._completo else f"ERROR_{codigo}"
 
 
 class AdaptadorFalso(Adaptador):

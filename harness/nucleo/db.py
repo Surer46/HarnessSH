@@ -41,10 +41,19 @@ CREATE INDEX IF NOT EXISTS i_intentos_tarea ON intentos(tarea);
 RUTAS = ("log", "prompt")
 
 
-def conflicto(a, b):
-    """¿Dos listas de archivos (rutas o patrones) se pisan? Una lista vacía = no declaró archivos: se pisa con todo."""
+def es_compartido(ruta, patrones):
+    """¿Ese archivo lo cubre «publicar.union» (dos tareas pueden agregarle renglones y se unen solos)?"""
+    ruta = ruta.replace("\\", "/").lower()
+    return any(fnmatch.fnmatch(ruta.rsplit("/", 1)[-1], p.lower()) or fnmatch.fnmatch(ruta, p.lower())
+               for p in patrones)
+
+
+def conflicto(a, b, compartidos=()):
+    """¿Dos listas de archivos (rutas o patrones) se pisan? Una lista vacía = no declaró archivos: se pisa con todo.
+    Los que cubre `compartidos` (un registro común, como DECISIONES.md) no cuentan."""
     if not a or not b:
         return True
+    a, b = ([x for x in lista if not es_compartido(x, compartidos)] for lista in (a, b))
     norm = lambda p: p.replace("\\", "/").strip("/").lower()  # noqa: E731
     for x in map(norm, a):
         for y in map(norm, b):
@@ -56,6 +65,8 @@ def conflicto(a, b):
 
 
 class Base:
+    compartidos = ()  # patrones de «publicar.union» si la publicación está activa (los pone quien abre la base)
+
     def __init__(self, ruta):
         self.ruta = os.path.abspath(ruta)
         self.dir = os.path.dirname(self.ruta)
@@ -189,6 +200,13 @@ class Base:
                 return False
         return True
 
+    def publicandose(self):
+        """Tareas aceptadas que todavía están subiendo (la unión corre las pruebas: minutos). Sus archivos siguen
+        ocupados: una tarea nueva nacería sin esos cambios. Una marca de hace más de una hora quedó de un corte."""
+        ids = [m["clave"].split(":", 1)[1] for m in self.metas("publicando:")
+               if time.time() - float(m["valor"] or 0) < 3600]
+        return [t for t in map(self.tarea, ids) if t]
+
     def motivo_espera(self, t):
         """Por qué una tarea pendiente no ha arrancado (o "" si nada la frena en la cola): dependencias o archivos que
         pisa con las que corren. Lo de cada ejecutor (ocupado, sin cuota) lo agrega quien conoce los ejecutores."""
@@ -196,8 +214,11 @@ class Base:
             faltan = [d for d in t.get("depende") or [] if (self.tarea(d) or {}).get("estado") not in
                       ("por_revisar", "aceptada", "fallida")]
             return f"espera a sus dependencias ({', '.join(faltan)})"
+        for a in self.publicandose():
+            if conflicto(t["archivos"], a["archivos"], self.compartidos):
+                return f"pisa archivos con {a['id']}, que se está publicando; espera a que suba"
         for a in self.tareas(*ACTIVOS):
-            if conflicto(t["archivos"], a["archivos"]):
+            if conflicto(t["archivos"], a["archivos"], self.compartidos):
                 if not t["archivos"]:
                     return (f"no declaró «- Archivos:», así que no corre junto a ninguna otra (espera a {a['id']}); "
                             "declararlos la deja correr en paralelo")
@@ -212,7 +233,7 @@ class Base:
         Una tarea con «ejecutor» solo la toma ese ejecutor (por nombre o por CLI). El mecánico solo toma tareas de
         comando y los ejecutores de IA solo tareas de IA; ninguna sale antes que sus dependencias."""
         with self.lock:
-            activas = self.tareas(*ACTIVOS)
+            activas = self.tareas(*ACTIVOS) + self.publicandose()
             for t in self.tareas("pendiente"):
                 if (t["tipo"] == "comando") != (cli == "mecanico"):
                     continue
@@ -222,9 +243,9 @@ class Base:
                     continue
                 if not self.dependencias_listas(t):
                     continue
-                if any(conflicto(t["archivos"], a["archivos"]) for a in activas):
+                if any(conflicto(t["archivos"], a["archivos"], self.compartidos) for a in activas):
                     continue
-                if any(conflicto(t["archivos"], x) for x in externos):  # trabajo propio anunciado por un satélite
+                if any(conflicto(t["archivos"], x, self.compartidos) for x in externos):  # trabajo propio anunciado por un satélite
                     continue
                 return t
             return None
@@ -236,6 +257,15 @@ class Base:
         if v and float(v) > (ahora or time.time()):
             return float(v)
         return None
+
+    def fuera_hasta(self, ejecutor):
+        """Hasta cuándo está fuera, en palabras: «15:30», «que el usuario inicie sesión» o "" si está disponible."""
+        hasta = self.sin_cuota(ejecutor)
+        if not hasta:
+            return ""
+        if hasta - time.time() > 365 * 86400:  # sesión vencida: no tiene hora de vuelta (cuota.SIN_SESION_S)
+            return "que el usuario inicie sesión"
+        return time.strftime("%H:%M", time.localtime(hasta))
 
     def poner_sin_cuota(self, ejecutor, hasta):
         self.poner_meta(f"sin_cuota:{ejecutor}", hasta)

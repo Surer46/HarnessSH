@@ -25,7 +25,10 @@ RE_ENTREGA = re.compile(r"^\s*(DECISI[OÓ]N|DUDA|PENDIENTE|LECCI[OÓ]N)\s*:\s*(.
 NADA = {"ninguna", "ninguno", "nada", "-", "—", "no", "n/a"}
 
 
-MAX_TRASPASO = 700  # caracteres del resumen de un fallo que pasan al siguiente intento
+MAX_TRASPASO = 700  # recorte por omisión de recortar_texto
+
+
+MAX_ENTREGA = 1500  # caracteres de cada renglón de la entrega (una DUDA cortada no se puede contestar)
 
 
 CLAVES_MD = {"ejecutor": "ejecutor", "modelo": "modelo", "esfuerzo": "esfuerzo", "archivos": "archivos",
@@ -223,5 +226,14 @@ def entrega_de(respuesta):
     for m in RE_ENTREGA.finditer(respuesta or ""):
         clave = m.group(1).upper().replace("Ó", "O")
         out[{"DECISION": "decision", "DUDA": "duda", "PENDIENTE": "pendiente",
-             "LECCION": "leccion"}[clave]] = m.group(2).strip()[:300]
+             "LECCION": "leccion"}[clave]] = m.group(2).strip()[:MAX_ENTREGA]
     return out
+
+
+def duda_de(entrega):
+    """La DUDA de una entrega, o "" si no dejó ninguna («ninguna», «nada», «sin dudas»...)."""
+    duda = ((entrega or {}).get("duda") or "").strip()
+    simple = duda.lower().strip(" .«»\"*_")
+    if not simple or simple in NADA or re.match(r"(?:ningun[ao]|nada|sin dudas?)\b", simple):
+        return ""
+    return duda

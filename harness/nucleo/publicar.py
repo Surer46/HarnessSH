@@ -16,7 +16,10 @@ Un conflicto o un rechazo (credenciales, rama protegida) no se fuerza nunca: se 
 Las credenciales son las que el usuario ya tenga en git; el harness no las pide ni las guarda.
 
 config.json -> "publicar": {"activo": false, "remoto": "origin", "rama": "main", "incluir_registros": true,
-                             "verificar_integracion": true, "union": ["*.md", "*.txt"]}
+                             "verificar_integracion": true, "union": ["*.md", "*.txt"], "avanzar_local": false}
+
+La rama local del usuario queda atrás al publicar. «flujo.cmd al-dia» la avanza (solo si puede sin unir: --ff-only, sin
+tocar lo que tenga a medias); con «avanzar_local» en true, se hace solo después de cada publicación.
 """
 import glob
 import json
@@ -27,7 +30,7 @@ import subprocess
 from harness.comun import rutas, ui
 
 POR_OMISION = {"activo": False, "remoto": "origin", "rama": "main", "incluir_registros": True,
-               "verificar_integracion": True, "union": ["*.md", "*.txt"]}
+               "verificar_integracion": True, "union": ["*.md", "*.txt"], "avanzar_local": False}
 
 
 def unir_agregados(texto):
@@ -87,6 +90,13 @@ def config_publicar(cfg):
     return p
 
 
+def compartidos(cfg):
+    """Los patrones que dos tareas pueden tocar a la vez porque la publicación los une sola («union»). Sin publicación
+    activa, ninguno: nadie los uniría."""
+    p = config_publicar(cfg)
+    return tuple(p.get("union") or ()) if p["activo"] else ()
+
+
 def _git(cwd, *args, timeout=180):
     try:
         r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, encoding="utf-8",
@@ -130,6 +140,61 @@ def carpeta_worktrees(cfg, repo):
     return os.path.abspath((cfg.get("supervisor") or {}).get("worktrees") or (repo.rstrip("\\/") + "-wt"))
 
 
+def diferencia_local(cfg, repo):
+    """(commits que le faltan a la rama local, commits locales sin subir), según lo último traído; None si no se sabe."""
+    p = config_publicar(cfg)
+    cod, out = _git(repo, "rev-list", "--left-right", "--count", f"{p['remoto']}/{p['rama']}...{p['rama']}", timeout=20)
+    try:
+        return tuple(int(x) for x in out.split()) if cod == 0 else None
+    except ValueError:
+        return None
+
+
+def avanzar_local(cfg, repo):
+    """Avanza la rama del usuario hasta lo publicado, en su carpeta, solo con --ff-only: git se niega si pisaría algo a
+    medias. Los registros (Prompts/, Auditorias/) que el harness ya había dejado ahí no estorban: se apartan en
+    .git/flujo-registros y vuelven si su contenido era distinto del publicado. Devuelve (ok, texto)."""
+    p = config_publicar(cfg)
+    rama, remota = p["rama"], f"{p['remoto']}/{p['rama']}"
+    dif = diferencia_local(cfg, repo)
+    if dif is None:
+        return False, f"no se pudo comparar {rama} con {remota}"
+    atras, adelante = dif
+    if not atras:
+        return True, f"{rama} ya está al día con {remota}"
+    if adelante:
+        return False, f"{rama} tiene {adelante} commit(s) sin subir: hay que unirlos a mano"
+    if _git(repo, "rev-parse", "--abbrev-ref", "HEAD")[1] != rama:
+        return False, f"tu carpeta no está en {rama}"
+    if _git(repo, "diff", "--cached", "--quiet")[0]:
+        return False, "hay cambios preparados (git add) en tu carpeta"
+    aparte = os.path.join(_git(repo, "rev-parse", "--absolute-git-dir")[1], "flujo-registros")
+    if any(fs for _, _, fs in os.walk(aparte)):
+        return False, f"quedaron registros apartados en {aparte} de un intento anterior: revísalos"
+    _, out = _git(repo, "-c", "core.quotepath=off", "diff", "--name-only", "HEAD", remota, "--", "Prompts", "Auditorias")
+    movidos = []
+    try:
+        for rel in out.splitlines():
+            origen, guardado = os.path.join(repo, rel), os.path.join(aparte, rel)
+            if not os.path.isfile(origen):
+                continue
+            os.makedirs(os.path.dirname(guardado), exist_ok=True)
+            os.replace(origen, guardado)
+            movidos.append(rel)
+            _git(repo, "checkout", "-q", "--", rel)  # si git lo seguía, vuelve a su versión (si no, no hace nada)
+        cod, out = _git(repo, "merge", "-q", "--ff-only", remota)
+    finally:
+        for rel in movidos:
+            guardado = os.path.join(aparte, rel)
+            if _git(repo, "hash-object", "--path", rel, guardado)[1] != _git(repo, "rev-parse", f"HEAD:{rel}")[1]:
+                os.makedirs(os.path.dirname(os.path.join(repo, rel)), exist_ok=True)
+                os.replace(guardado, os.path.join(repo, rel))
+        shutil.rmtree(aparte, ignore_errors=True)
+    if cod:
+        return False, f"git no pudo avanzar {rama} sin pisar algo tuyo: {out[-300:]}"
+    return True, f"{rama} avanzó {atras} commit(s) hasta {remota}"
+
+
 def verificar_union(cfg, wt, tarea):
     """Corre la batería del proyecto sobre la unión en el worktree de publicación. Devuelve (ok, resumen)."""
     nombre = f"publicar-{tarea['id']}".lower()
@@ -164,6 +229,10 @@ def publicar(cfg, repo, wt_dir, tarea, identidad=()):
     for vuelta in (1, 2):  # si el remoto avanzó entre el fetch y el push, una vez más
         cod, out = _git(wt, "fetch", remoto, rama)
         if cod:
+            c2, hay = _git(wt, "ls-remote", "--heads", remoto, rama)
+            if c2 == 0 and not hay.strip():
+                return False, (f"{remoto} todavía no tiene la rama {rama} (repositorio recién creado): la primera subida "
+                               f"la hace el usuario una vez, con «git push -u {remoto} {rama}»")
             return False, f"no se pudo traer {remoto}/{rama}: {out[-200:]}"
         _git(wt, "merge", "--abort")
         _git(wt, "reset", "-q", "--hard")
