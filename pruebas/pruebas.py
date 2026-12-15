@@ -804,6 +804,25 @@ async def main():
         await pilot.press("g"); await pilot.pause(0.3)
         assert type(app.screen).__name__ == "Publicar"
         await pilot.press("escape"); await pilot.pause(0.2)
+        # Lecciones: preguntas con opciones, por tecla o con clics; la recomendada va primero y todo queda registrado.
+        from harness.nucleo import lecciones as lec
+        for i, x in enumerate(("Usa [corchetes] siempre", "La segunda", "La tercera", "La cuarta")):
+            lec.anotar_leccion(app.sup.datos, x, f"T00{i + 1}", "Falso A")
+        lec.recomendar_leccion(app.sup.datos, 1, "descartar", "solo sirve [aquí]")
+        await pilot.press("1"); await pilot.pause(1.0)
+        await pilot.click("#parati"); await pilot.pause(0.3)
+        assert type(app.screen).__name__ == "PreguntaLeccion"
+        op = app.screen.query_one("#opciones")
+        assert op.get_option_at_index(0).id == "descartar" and "recomendada" in str(op.get_option_at_index(0).prompt)
+        assert "solo sirve [aquí]" in str(app.screen.query_one("#recomendacion").render())
+        await pilot.click("#opciones", offset=(5, 0)); await pilot.pause(0.3)  # clic en la primera opción
+        await pilot.press("enter"); await pilot.pause(0.3)                     # segunda: aprobar
+        await pilot.press("tab", *"Con mis palabras", "enter"); await pilot.pause(0.3)
+        await pilot.press("escape"); await pilot.pause(0.3)                    # la cuarta, después
+        ls = lec.leer(app.sup.datos)
+        assert [x["estado"] for x in ls] == ["-", "x", "x", " "] and ls[2]["redaccion"] == "Con mis palabras", ls
+        assert all(x["decision"] for x in ls[:3]) and type(app.screen).__name__ != "PreguntaLeccion"
+        await pilot.press("2"); await pilot.pause(0.3)
         await pilot.press("question_mark"); await pilot.pause(0.3)
         assert type(app.screen).__name__ == "Ayuda"
         await pilot.press("escape"); await pilot.pause(0.2)
@@ -1755,7 +1774,7 @@ def prueba_cli_generica_y_ejecutores_dinamicos():
 
 def prueba_instrucciones_lecciones_y_pendientes():
     """Instrucciones base + del proyecto antes de cada tarea; una LECCIÓN propuesta va a LECCIONES.md y, aprobada,
-    entra en la base desde la próxima tarea; «pendientes» resume lo que necesita al orquestador."""
+    va en los prompts desde la próxima tarea, aunque se actualice el harness; «pendientes» resume lo que necesita al orquestador."""
     base = copia()
     try:
         repo = proyecto_con_limites(base, ["Falso A"], {}, [("Uno", "FALSO: leccion Corre check.py antes de editar",
@@ -1770,11 +1789,18 @@ def prueba_instrucciones_lecciones_y_pendientes():
         assert cod == 0 and "1. [T001 · Falso A] Corre check.py antes de editar" in out, out
         cod, out = correr(base, "supervisor.py", "pendientes")
         assert "POR REVISAR (1)" in out and "T001" in out and "LECCIONES PROPUESTAS (1)" in out, out
+        assert "Da tu recomendación de: 1" in out, out
+        cod, out = correr(base, "supervisor.py", "leccion-recomendar", "1", "aprobar", "sirve: en todas")
+        assert cod == 0, out
+        assert "recomendación de" not in correr(base, "supervisor.py", "pendientes")[1]
+        assert "aprobar — sirve: en todas" in correr(base, "supervisor.py", "lecciones")[1]
+        ruta_base = os.path.join(base, "config", "instrucciones", "base.md")
+        intacta = open(ruta_base, encoding="utf-8").read()
         cod, out = correr(base, "supervisor.py", "leccion-aprobar", "1")
         assert cod == 0 and "aprobada" in out, out
-        assert "- Corre check.py antes de editar _(de T001" in open(
-            os.path.join(base, "config", "instrucciones", "base.md"), encoding="utf-8").read()
-        assert "- [x]" in open(os.path.join(base, "LECCIONES.md"), encoding="utf-8").read()
+        assert open(ruta_base, encoding="utf-8").read() == intacta  # la base viene en el ZIP: ahí no se guarda nada
+        registro = open(os.path.join(base, "LECCIONES.md"), encoding="utf-8").read()
+        assert "- [x]" in registro and "  - Decisión (flujo.cmd, " in registro, registro
         cod, out = correr(base, "supervisor.py", "leccion-aprobar", "1")
         assert cod != 0 and "no hay una lección pendiente" in out, out
         # La lección aprobada llega a la próxima tarea.
@@ -1782,7 +1808,16 @@ def prueba_instrucciones_lecciones_y_pendientes():
             "# Dos\n- Archivos: falso/T002.md\n```text\nhaz dos\n```\n")
         cod, out = correr(base, "supervisor.py", "correr", timeout=180)
         p2 = next(x for x in os.listdir(os.path.join(repo, "Prompts")) if x.endswith("T002.md"))
-        assert "Corre check.py antes de editar" in open(os.path.join(repo, "Prompts", p2), encoding="utf-8").read()
+        texto = open(os.path.join(repo, "Prompts", p2), encoding="utf-8").read()
+        assert texto.count("- Corre check.py antes de editar _(de T001") == 1 and "## Lecciones aprobadas" in texto, texto
+        from harness.nucleo import lecciones as lec
+        assert lec.aprobadas(base, ya=f"{intacta}\n- Corre check.py antes de editar _(de T001, x)_") == []  # no se repite
+        lec.anotar_leccion(base, "Otra [con] corchetes", "T009", "Falso A")
+        lec.decidir_leccion(base, 2, True, "Mejor dicho")
+        assert [x["redaccion"] for x in lec.leer(base)] == ["", "Mejor dicho"]
+        assert lec.aprobadas(base)[1].startswith("- Mejor dicho _(de T009")
+        lec.decidir_leccion(base, 1, False)  # retirar una aprobada
+        assert len(lec.aprobadas(base)) == 1 and not lec.listar_lecciones(base)
         for t in ("T001", "T002"):
             correr(base, "supervisor.py", "veredicto", t, "acepta", "bien")
         cod, out = correr(base, "supervisor.py", "pendientes")

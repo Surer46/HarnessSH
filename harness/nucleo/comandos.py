@@ -15,7 +15,7 @@ from harness.comun import ui
 from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
-from harness.nucleo.lecciones import decidir_leccion, listar_lecciones
+from harness.nucleo.lecciones import decidir_leccion, describir, listar_lecciones, recomendar_leccion
 from harness.nucleo.supervisor import DUDA, SIN_TURNO, Supervisor
 from harness.nucleo.tareas import encolar, leer_tarea_md, nombres_ejecutores, resolver_ejecutor
 
@@ -72,7 +72,11 @@ def pendientes(base, cfg, datos):
             out.append(f"  {t['id']}  {t['titulo']}  ·  {t['nota'][:120]}")
     lecciones = listar_lecciones(datos)
     if lecciones:
-        out.append(f"LECCIONES PROPUESTAS ({len(lecciones)}): las decide el usuario (flujo.cmd lecciones)")
+        faltan = [str(x["n"]) for x in lecciones if not x["recomienda"]]
+        out.append(f"LECCIONES PROPUESTAS ({len(lecciones)}): las decide el usuario (tecla l o flujo.cmd lecciones)"
+                   + (f". Da tu recomendación de: {', '.join(faltan)} con «flujo.cmd leccion-recomendar <n> "
+                      "aprobar|descartar \"motivo\"». Aprobar solo lo que sirva en muchas tareas: va en todos los "
+                      "prompts" if faltan else ""))
     sin_sesion = [n for n, _ in nombres_ejecutores(cfg) if "sesión" in base.fuera_hasta(n)]
     if sin_sesion:
         out.append(f"SIN SESIÓN ({len(sin_sesion)}): {', '.join(sin_sesion)}: el usuario inicia sesión en su CLI y "
@@ -518,9 +522,14 @@ def main(argv=None):
     pb.add_argument("tarea")
     sub.add_parser("pendientes", help="lo que necesita al orquestador: por revisar, bloqueadas, cola vacía")
     sub.add_parser("lecciones", help="las lecciones que propusieron los ejecutores y esperan tu decisión")
-    la = sub.add_parser("leccion-aprobar", help="pasa una lección a las instrucciones base")
+    la = sub.add_parser("leccion-aprobar", help="aprueba una lección: va en las instrucciones de cada tarea")
     la.add_argument("n", type=int)
-    ld = sub.add_parser("leccion-descartar", help="descarta una lección propuesta")
+    la.add_argument("--texto", default="", help="la redacción con la que el usuario la aprueba, si la cambió")
+    lr = sub.add_parser("leccion-recomendar", help="lo que opina el orquestador de una lección (la decide el usuario)")
+    lr.add_argument("n", type=int)
+    lr.add_argument("opcion", choices=("aprobar", "descartar"))
+    lr.add_argument("motivo")
+    ld = sub.add_parser("leccion-descartar", help="descarta una lección propuesta, o retira una aprobada")
     ld.add_argument("n", type=int)
     au = sub.add_parser("auditoria", help="escribe (o reescribe) la auditoría de una tarea y muestra dónde quedó")
     au.add_argument("tarea")
@@ -617,10 +626,12 @@ def main(argv=None):
         elif a.cmd == "pendientes":
             print(pendientes(base, cfg, ui.DATOS))
         elif a.cmd == "lecciones":
-            ls = listar_lecciones(ui.DATOS)
-            print("\n".join(f"{n}. [{t} · {e}] {x}" for n, _, _, t, e, x in ls) if ls else "No hay lecciones pendientes.")
+            print(describir(ui.DATOS))
+        elif a.cmd == "leccion-recomendar":
+            print(recomendar_leccion(ui.DATOS, a.n, a.opcion, a.motivo))
         elif a.cmd in ("leccion-aprobar", "leccion-descartar"):
-            print(decidir_leccion(ui.DATOS, a.n, a.cmd == "leccion-aprobar"))
+            print(decidir_leccion(ui.DATOS, a.n, a.cmd == "leccion-aprobar", getattr(a, "texto", ""),
+                                  "flujo.cmd"))
         elif a.cmd == "veredicto":
             print(dar_veredicto(base, cfg, a.tarea, a.decision, a.motivo))
         elif a.cmd == "reintentar":
@@ -671,7 +682,7 @@ def main(argv=None):
         sys.exit(str(e))
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
                  "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
-                 "receta", "publicar", "satelite", "cuota", "ronda", "reintentar", "nota", "archivos", "al-dia"):
+                 "leccion-recomendar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar", "nota", "archivos", "al-dia"):
         return 0
     elif a.cmd == "cola":
         motivos = motivos_de_espera(base, cfg)

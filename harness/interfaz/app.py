@@ -38,7 +38,7 @@ from harness.comun import estilo, ui
 from harness.ejecutores import ejecutor
 from harness.nucleo import auditoria, publicar, recarga
 from harness.nucleo.comandos import _guardar_config, _leer_config, agregar_ejecutor, dar_veredicto, reintentar
-from harness.nucleo.lecciones import listar_lecciones
+from harness.nucleo.lecciones import decidir_leccion, listar_lecciones
 from harness.nucleo.supervisor import Supervisor
 from harness.nucleo.tareas import resolver_ejecutor
 
@@ -346,6 +346,14 @@ class Caja(Static):
         self.update(ansi("\n".join([encabezado, ""] + cuerpo)))
 
 
+class ParaTi(Caja):
+    """«Para ti»: con lecciones por decidir, un clic abre las preguntas (lo mismo que la tecla l)."""
+
+    def on_click(self, ev):
+        if self.app._cache.get("lecciones"):
+            self.app.action_lecciones()
+
+
 class ListaEjecutores(Static):
     """Columna con un renglón doble por ejecutor (estado animado, tarea y acción). Clic o rueda del ratón para elegir."""
 
@@ -415,7 +423,7 @@ class PanelTablero(Vertical):
         yield caja
         with Horizontal(id="fila-media"):
             yield Caja("Cola y consumo", id="resumen", classes="caja")
-            yield Caja("Para ti", acento="aviso", id="parati", classes="caja")
+            yield ParaTi("Para ti", acento="aviso", id="parati", classes="caja")
         yield Caja("Eventos", id="eventos", classes="caja")
 
     def on_resize(self, ev):
@@ -471,6 +479,45 @@ class Veredicto(ModalScreen):
 
     def on_option_list_option_selected(self, ev):
         self.dismiss({"decision": ev.option.id, "motivo": self.query_one("#motivo", Input).value.strip()})
+
+    def action_cancelar(self):
+        self.dismiss(None)
+
+
+class PreguntaLeccion(ModalScreen):
+    """Una lección propuesta, como pregunta con opciones (clic, o flechas y Enter). Primero la que recomienda el
+    orquestador. La respuesta queda en LECCIONES.md."""
+    BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
+
+    def __init__(self, leccion, i, total):
+        super().__init__()
+        self.leccion, self.i, self.total = leccion, i, total
+
+    def compose(self):
+        x = self.leccion
+        opciones = {"aprobar": "Aprobar: va en las instrucciones de todas las tareas",
+                    "descartar": "Descartar: queda en el registro, pero no se usa"}
+        orden = sorted(opciones, key=lambda k: k != x["recomienda"])
+        with Vertical(id="dialogo"):
+            yield Label(f"¿Aprobar esta lección?  ·  {self.i} de {self.total}", classes="titulo")
+            # Sin markup: el texto del ejecutor puede traer corchetes.
+            yield Label(x["texto"], classes="leccion", markup=False)
+            yield Label(f"La propone {x['ejecutor']} ({x['tarea']}, {x['fecha']}).", markup=False)
+            yield Label(f"El orquestador recomienda {x['recomienda']}: {x['porque']}" if x["recomienda"] else
+                        "El orquestador todavía no dio su recomendación.", id="recomendacion", markup=False)
+            yield OptionList(*[Option(opciones[k] + (" (recomendada)" if k == x["recomienda"] else ""), id=k)
+                               for k in orden], Option("Decidir después", id="despues"), id="opciones")
+            yield Input(placeholder="Otra redacción (opcional): Enter la aprueba con este texto", id="redaccion")
+
+    def on_mount(self):
+        self.query_one("#opciones", OptionList).focus()
+
+    def on_option_list_option_selected(self, ev):
+        self.dismiss({"opcion": ev.option.id, "redaccion": self.query_one("#redaccion", Input).value.strip()})
+
+    def on_input_submitted(self, ev):
+        if ev.value.strip():
+            self.dismiss({"opcion": "aprobar", "redaccion": ev.value.strip()})
 
     def action_cancelar(self):
         self.dismiss(None)
@@ -585,6 +632,7 @@ AYUDA = """\
 | `1` `2` `3` `4` · `tab` | Tablero · Ejecutores · Cola · Auditorías · pestaña siguiente |
 | `a` | agregar una tarea |
 | `n` | sumar un ejecutor (rige en segundos) |
+| `l` | responder las lecciones propuestas (o clic en «Para ti») |
 | `g` | publicar en GitHub: dirección del remoto, rama y si lo aceptado sube solo |
 | `p` | pausar o reanudar (lo que corre termina) |
 | `s` | detener todo |
@@ -719,7 +767,7 @@ class FlujoApp(App):
     #parati { width: 1fr; margin: 0 0 0 1; border-left: tall #F59E0B; }
     #eventos { height: 9; margin: 1 0 1 0; border-left: tall $apagado; }
     DataTable { height: 1fr; margin: 1; background: $panel; }
-    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, Ayuda, Publicar { align: center middle;
+    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, PreguntaLeccion, Ayuda, Publicar { align: center middle;
         background: #0B1220 70%; }
     Ayuda #dialogo { max-height: 90%; }
     Ayuda Markdown { background: $panel; }
@@ -745,6 +793,8 @@ class FlujoApp(App):
     .titulo { text-style: bold; color: #E2E8F0; margin: 0 0 1 0; }
     #dialogo Label { color: #94A3B8; }
     #dialogo .titulo { color: #E2E8F0; }
+    #dialogo .leccion { color: #E2E8F0; margin: 0 0 1 0; width: 100%; }
+    #dialogo #recomendacion { color: #FBBF24; width: 100%; }
     /* Campos de texto: un bloque de fondo con barra a la izquierda que se ilumina con el foco. */
     #dialogo Input { margin: 1 0 0 0; height: 3; padding: 1 1; background: $fondo; color: #E2E8F0;
                      border: none; border-left: tall $apagado; }
@@ -770,6 +820,7 @@ class FlujoApp(App):
         Binding("v", "veredicto", "veredicto"),
         Binding("a", "agregar", "tarea"),
         Binding("n", "nuevo_ejecutor", "ejecutor"),
+        Binding("l", "lecciones", "lecciones"),
         Binding("g", "publicar", "publicar"),
         Binding("p", "pausa", "pausa"),
         Binding("s", "detener_todo", "detener todo", show=False),
@@ -925,7 +976,10 @@ class FlujoApp(App):
             self.ultimo_evento = nuevos[-1]["id"]
             self.eventos = (self.eventos + nuevos)[-60:]
         self._cache["tareas"] = db.tareas()
-        self._cache["lecciones"] = len(listar_lecciones(self.sup.datos))
+        antes, ahora = self._cache.get("lecciones"), len(listar_lecciones(self.sup.datos))
+        self._cache["lecciones"] = ahora
+        if antes is not None and ahora > antes:
+            self.notify("Un ejecutor propone una lección: pulsa l o haz clic en «Para ti» para responder", timeout=8)
         from harness.nucleo.db import inicio_del_dia
         m = db.q("SELECT COUNT(*) AS n, COALESCE(SUM(duracion_s), 0) AS s FROM intentos WHERE cli='mecanico' "
                  "AND inicio >= ?", (inicio_del_dia(),))[0]
@@ -1191,8 +1245,8 @@ class FlujoApp(App):
             if len(bloq) > cabe:
                 pt.append(estilo.pinta("tenue", f"… y {len(bloq) - cabe} más (pestaña Cola)"))
         if n_lec:
-            pt.insert(0, f"{estilo.pinta('marca_clara', '✎')} {estilo.pinta('texto', f'{n_lec} lección(es) propuesta(s)')}"
-                         f"{estilo.pinta('tenue', ' · flujo.cmd lecciones')}")
+            pt.insert(0, f"{estilo.pinta('marca_clara', '✎')} {estilo.pinta('texto', f'{n_lec} lección(es) por decidir')}"
+                         f"{estilo.pinta('tenue', ' · tecla l o clic aquí')}")
         caja.poner(pt, f"Para ti · {len(bloq)}" if bloq else "Para ti")
         # Eventos: los últimos que caben, el más nuevo abajo.
         caja = panel.query_one("#eventos", Caja)
@@ -1426,6 +1480,37 @@ class FlujoApp(App):
                 self._db_cada = 0
             threading.Thread(target=trabajo, daemon=True).start()
         self.push_screen(Veredicto(tarea), listo)
+
+    def action_lecciones(self):
+        """Las lecciones pendientes, una pregunta tras otra. Esc deja el resto para después."""
+        if isinstance(self.screen, ModalScreen):
+            return
+        pendientes = listar_lecciones(self.sup.datos)
+        if not pendientes:
+            self.notify("No hay lecciones por decidir")
+            return
+
+        def preguntar(i):
+            if i >= len(pendientes):
+                return
+            # Se vuelve a leer: la recomendación pudo llegar con las preguntas abiertas, o decidirse desde la terminal.
+            x = next((y for y in listar_lecciones(self.sup.datos) if y["n"] == pendientes[i]["n"]), None)
+            if x is None:
+                preguntar(i + 1)
+                return
+
+            def listo(r):
+                if not r:
+                    return
+                if r["opcion"] != "despues":
+                    try:
+                        self.notify(decidir_leccion(self.sup.datos, x["n"], r["opcion"] == "aprobar", r["redaccion"]))
+                    except (OSError, ValueError) as e:
+                        self.notify(str(e), severity="error")
+                    self._db_cada = 0
+                preguntar(i + 1)
+            self.push_screen(PreguntaLeccion(x, i + 1, len(pendientes)), listo)
+        preguntar(0)
 
     def action_publicar(self):
         p = publicar.config_publicar(self.sup.cfg)

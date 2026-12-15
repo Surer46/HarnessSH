@@ -40,8 +40,8 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
    prompt antes. Nunca pregunta «¿quieres que revise las auditorías?» ni «¿lanzo la siguiente?»: lo hace. Solo le
    pregunta lo de «Cuándo se detiene y pasa a «Para ti»» y las dudas que los datos del proyecto no resuelven.
 2. **Lo que hace el harness solo:**
-   - **Prepara el prompt.** Antepone las instrucciones base (`config/instrucciones/base.md`, con las lecciones
-     aprobadas) y las del proyecto, y archiva el prompt tal cual se envía.
+   - **Prepara el prompt.** Antepone las instrucciones base (`config/instrucciones/base.md`), las lecciones
+     aprobadas (`LECCIONES.md`) y las del proyecto, y archiva el prompt tal cual se envía.
    - **Lanza al ejecutor** en su worktree, en una rama `tarea/<id>`.
    - **Verifica** con las pruebas del proyecto. Si fallan, reintenta hasta 2 veces con contexto nuevo y un traspaso que
      dice qué pruebas fallaron (con su mensaje), la DECISIÓN, la DUDA y el PENDIENTE del intento anterior, el motivo
@@ -123,6 +123,7 @@ La barra de abajo muestra las teclas de la pestaña abierta, y `?` las muestra t
 | `d` | detener la tarea |
 | `r` | reintentar |
 | `v` | veredicto |
+| `l` | responder las lecciones propuestas |
 | `g` | publicar en GitHub |
 | `p` | pausar |
 | `[` `]` | cambiar de ejecutor |
@@ -153,8 +154,14 @@ imponer en código, está en `INSTALAR.md`.
 - **Instrucciones base:** `config/instrucciones/base.md`, iguales para todos los proyectos, con el formato de la
   entrega (DECISIÓN, DUDA, PENDIENTE, LECCIÓN, un renglón cada una).
 - **Instrucciones del proyecto:** `<datos>/instrucciones.md`.
-- **Lecciones:** la línea LECCIÓN de una entrega va a `LECCIONES.md`. **Las decide el usuario**
-  (`flujo.cmd lecciones`, `leccion-aprobar <n>`, `leccion-descartar <n>`); el orquestador solo se las señala.
+- **Lecciones:** la línea LECCIÓN de una entrega va a `LECCIONES.md`. **Las decide el usuario**,
+  y cada decisión queda ahí con su fecha. Las aprobadas van en todos los prompts del proyecto.
+  - En la interfaz, la tecla `l` (o un clic en «Para ti») las muestra como preguntas con opciones.
+  - El orquestador no decide: da su recomendación con `flujo.cmd leccion-recomendar <n> aprobar|descartar "motivo"`, y
+    sale como la opción recomendada. Conviene aprobar solo lo que sirve en muchas tareas, porque se paga en todas.
+  - Si el usuario prefiere contestar en el chat del orquestador, este se las pregunta con su recomendación (con opciones
+    para elegir, si su aplicación las tiene) y registra la respuesta con `leccion-aprobar <n> [--texto "redacción"]` o
+    `leccion-descartar <n>`. Nunca la registra sin que el usuario haya respondido.
 - **Lo que no pueden cambiar:** los ejecutores no escriben en la base ni en el harness.
 
 ## Satélites: otras máquinas por GitHub (mini harness)

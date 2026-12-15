@@ -45,7 +45,7 @@ SCRIPTS = {"ejecutor": "ejecutor", "verificar": "verificar", "app": "app"}
 MANTENIMIENTO = ("revisar", "nuevo-proyecto", "uso", "pausa", "reanudar", "extension", "fin-extension", "tablero")
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
               "ejecutor-agregar", "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar",
-              "leccion-descartar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
+              "leccion-descartar", "leccion-recomendar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
               "nota", "archivos", "al-dia")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan): el punto de entrada y las
 # carpetas del código, la documentación, la configuración para las CLIs y las pruebas. Nunca datos de un proyecto.

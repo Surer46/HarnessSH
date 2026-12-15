@@ -9,5 +9,3 @@ Reglas del harness (valen para todos los proyectos y todos los ejecutores):
   DUDA: <lo que no pudiste resolver, o «ninguna»>
   PENDIENTE: <lo que queda por hacer, o «nada»>
   LECCIÓN: <algo que le serviría a otro ejecutor en otra tarea de este tipo, o «ninguna»>
-
-## Lecciones aprobadas

@@ -213,15 +213,20 @@ Con la publicación activa, las tareas nuevas parten de lo último publicado (`o
 ### Instrucciones y lecciones
 
 - **Base, igual para todos los proyectos:** `config/instrucciones/base.md`. Trae las reglas del harness, el formato de
-  la entrega (DECISIÓN, DUDA, PENDIENTE, LECCIÓN) y las lecciones aprobadas.
+  la entrega (DECISIÓN, DUDA, PENDIENTE, LECCIÓN). Viene en el ZIP: lo propio no va aquí, porque actualizar lo pisa.
 - **Del proyecto:** `<datos>/instrucciones.md`, opcional, por ejemplo con el estilo del código o los comandos propios.
-- **Orden en cada prompt:** las dos van antes de cada tarea, en ese orden. Se leen en cada lanzamiento, así que un
+- **Orden en cada prompt:** la base, las lecciones aprobadas y las del proyecto van antes de cada tarea. Se leen en cada lanzamiento, así que un
   cambio rige desde la próxima tarea.
 - **Lecciones:** si un ejecutor deja `LECCIÓN: ...` en su entrega, el harness la anota en `<datos>/LECCIONES.md`. Las
   decide el usuario:
-  - `flujo.cmd lecciones` las lista;
-  - `flujo.cmd leccion-aprobar <n>` la pasa a la base;
-  - `flujo.cmd leccion-descartar <n>` la descarta.
+  - en la interfaz, la tecla `l` o un clic en «Para ti» las muestra como preguntas con opciones;
+  - `flujo.cmd lecciones` las lista, con la recomendación del orquestador;
+  - `flujo.cmd leccion-aprobar <n> [--texto "otra redacción"]` la aprueba: va en cada prompt desde la próxima tarea;
+  - `flujo.cmd leccion-descartar <n>` la descarta, o retira una que ya estaba aprobada;
+  - `flujo.cmd leccion-recomendar <n> aprobar|descartar "motivo"` es la opinión del orquestador; no decide.
+
+  Todo queda en `LECCIONES.md`, que es del proyecto: actualizar el harness no lo toca. Hasta la 3.5.0 las aprobadas se
+  guardaban en `base.md` y el ZIP las borraba; desde la 3.6.0 se leen de `LECCIONES.md`, así que vuelven solas.
 
   Los ejecutores no escriben en la base ni en el harness.
 

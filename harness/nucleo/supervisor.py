@@ -81,7 +81,7 @@ from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
 from harness.nucleo.cuota import RE_IMAGEN, SIN_SESION_S, es_sin_cuota, es_sin_sesion, hasta_de_cuota
-from harness.nucleo.lecciones import anotar_leccion
+from harness.nucleo.lecciones import anotar_leccion, aprobadas
 from harness.nucleo.tareas import (INSTRUCCION_ENTREGA, NADA, duda_de, encolar, entrega_de, entrega_del_registro,
                                    leer_tarea_md, recortar_texto, resolver_ejecutor, satelites_de, slug)
 
@@ -644,24 +644,25 @@ class Supervisor:
 
     def _instrucciones(self):
         """Lo que va antes de cada tarea: la base del harness (config/instrucciones/base.md, igual para todos los
-        proyectos, con las lecciones que aprobaste) y lo propio del proyecto (<datos>/instrucciones.md, si existe).
+        proyectos), las lecciones que aprobaste (<datos>/LECCIONES.md) y lo propio del proyecto (<datos>/instrucciones.md, si existe).
         Se leen en cada lanzamiento: un cambio rige desde la próxima tarea."""
-        out = []
-        for ruta in (rutas.archivo("config", "instrucciones", "base.md"), os.path.join(self.datos, "instrucciones.md")):
-            texto = self._leer(ruta).strip()
-            if texto.endswith("## Lecciones aprobadas"):  # sin lecciones todavía: el título solo no aporta
-                texto = texto[: -len("## Lecciones aprobadas")].strip()
-            if texto:
-                out.append(texto)
+        titulo = "## Lecciones aprobadas"
+        base = self._leer(rutas.archivo("config", "instrucciones", "base.md")).strip()
+        lecciones = aprobadas(self.datos, ya=base)
+        if base.endswith(titulo):  # sin lecciones en ella: el título solo no aporta
+            base = base[: -len(titulo)].strip()
+        if lecciones:  # una base anterior a la 3.6.0 puede traer algunas: van seguidas, bajo el mismo título
+            base += ("\n" if titulo in base else f"\n\n{titulo}\n") + "\n".join(lecciones)
+        out = [x for x in (base.strip(), self._leer(os.path.join(self.datos, "instrucciones.md")).strip()) if x]
         return out or [INSTRUCCION_ENTREGA]
 
     def _anotar_leccion(self, s, entrega):
-        """La LECCIÓN que propuso el ejecutor va a <datos>/LECCIONES.md; el usuario decide si pasa a la base."""
+        """La LECCIÓN que propuso el ejecutor va a <datos>/LECCIONES.md; el usuario decide si va en los prompts."""
         texto = (entrega.get("leccion") or "").strip()
         if not texto or texto.lower().strip(" .«»\"") in NADA:
             return
         anotar_leccion(self.datos, texto, s.tarea["id"], s.nombre)
-        self._ev("leccion", f"{s.tarea['id']}: {s.nombre} propone una lección (flujo.cmd lecciones)", s.tarea["id"],
+        self._ev("leccion", f"{s.tarea['id']}: {s.nombre} propone una lección (tecla l o flujo.cmd lecciones)", s.tarea["id"],
                  s.nombre)
 
     def _archivar_prompt(self, s, tarea, n, texto):
