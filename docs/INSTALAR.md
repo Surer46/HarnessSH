@@ -246,6 +246,61 @@ herramientas) y se registra en `ADAPTADORES`. Mientras tanto, el genérico la de
 Los cambios de cada turno se miden con git al terminar (foto del árbol al empezar contra foto al terminar), así que
 cuentan también los que el ejecutor hizo con comandos de shell, y funciona con cualquier CLI.
 
+### MECAI: ejecutores por API, sin CLI (desde la 4.0.0)
+
+Un ejecutor puede trabajar directo con la API de un proveedor, con tu clave, o con un servidor local. El harness lleva la
+conversación y las herramientas; lo demás (worktree, verificación, topes, auditoría, reasignación) es igual que con una
+CLI. No hay que instalar nada.
+
+| Proveedor | Nombre | Clave |
+|---|---|---|
+| Anthropic, Gemini, OpenAI | `anthropic`, `gemini`, `openai` | Sí |
+| OpenRouter, DeepSeek, Groq, Mistral | `openrouter`, `deepseek`, `groq`, `mistral` | Sí |
+| LM Studio, Ollama | `lmstudio` (puerto 1234), `ollama` (puerto 11434) | No, salvo que la hayas activado |
+| Otro compatible con OpenAI | el nombre que quieras, con `--url` | Según el servidor |
+
+**Alta en la interfaz:** tecla `k`. Pega la clave (no se ve), elige el proveedor y después el modelo de su lista.
+
+**Alta en la terminal:**
+
+```powershell
+flujo.cmd clave poner gemini            # te la pide sin mostrarla; la comprueba y la guarda
+flujo.cmd clave probar gemini           # lista sus modelos (no gasta tokens)
+flujo.cmd api-agregar gemini --modelo <modelo> --nombre "Gemini API"
+```
+
+Con LM Studio: carga un modelo que sepa usar herramientas y con bastante contexto, enciende su servidor local y corre
+`flujo.cmd api-agregar lmstudio --modelo <modelo>`.
+
+**Dónde está la clave:** en `~/.flujo/claves.json`, cifrada con tu cuenta de Windows. No va en `config.json`, en el
+proyecto, en el ZIP ni en los registros.
+- Solo la escribes tú: el comando no la acepta por argumento ni por tubería.
+- Solo se manda al servidor con el que la guardaste, y siempre por https (salvo a esta misma PC). Si alguien cambia la
+  `url` en `config.json`, no se manda.
+- También sirve la variable de entorno del proveedor (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`...), con su servidor oficial.
+- El cifrado protege el archivo si se copia. No protege de un programa que corra con tu sesión.
+- En otra PC se guarda de nuevo. `flujo.cmd clave lista` y `clave quitar <nombre>` las administran.
+
+**Qué puede hacer el modelo:** leer, listar, buscar, escribir y editar dentro de su worktree (nunca `.git` ni `.env`), y
+los comandos de `permitidos` que no estén en `prohibidos`, uno por llamada, sin tuberías ni redirecciones. Esos patrones
+son los de OpenCode; al dar de alta se copian de ahí si el proyecto los tiene. No es un aislamiento: un comando permitido
+corre con tus permisos.
+
+**Costo:** a diferencia de una suscripción, se cobra por uso. Pon un tope en `limites.tokens_por_dia_ejecutor`; `revisar`
+avisa si falta. `limites.tokens_por_tarea` corta a mitad del turno, porque la API informa el consumo en cada respuesta.
+Los tokens leídos de la caché se informan aparte y no cuentan para los topes, aunque también se cobran (más baratos).
+
+En `config.json` queda así (opcionales: `url`, `protocolo`, `esfuerzo`, `max_salida`, `max_vueltas`, `imagenes`,
+`reglas_sistema` y `clave`, para usar otra guardada con ese nombre):
+
+```json
+"ejecutores": { "api-gemini": { "api": "gemini", "modelo": "...", "permitidos": ["git diff*"], "prohibidos": ["git push*"] } }
+```
+
+**Si algo falla:** un fallo pasajero se reintenta hasta 4 veces. Sin saldo o con el límite agotado, el ejecutor queda sin
+cuota y su tarea pasa a otro. Con la clave rechazada, queda fuera hasta que guardes una válida y corras
+`flujo.cmd reactivar <ejecutor>`.
+
 ### Límites de cuota (config.json → `limites`)
 
 Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.json` está fuera de sus worktrees.
@@ -273,6 +328,7 @@ omisión.
 | `supervisor.max_min_tarea` | 60 min (0 = sin límite) | Un intento completo de un ejecutor, también del mecánico |
 | `supervisor.espera_cuota_min` | 60 min | Cuánto queda fuera un ejecutor sin cuota, si la CLI no dijo hasta cuándo |
 | `limites.max_min_comando` | 10 min (0 = sin límite) | Un comando de shell del ejecutor |
+| `limites.max_min_respuesta_api` | 10 min (0 = sin límite) | El silencio de una API antes de repetir la petición (una sola vez) o darla por caída. Súbelo con un modelo local lento |
 | `mecanico.max_min_paso` | 0 (sin límite propio) | Un paso del mecánico; al pasar, la tarea falla con ese motivo |
 | `verificacion.max_min_paso` | 0 (sin límite) | Un paso de la verificación (compilar, pruebas o interfaz). Al pasar, se corta con todo lo que lanzó y cuenta como fallo, con el motivo en el resumen. No incluye la espera del turno ni `arreglos` |
 | `verificacion.max_min_espera` | 30 min (0 = sin límite) | Cuánto se espera el turno (el `candado` y los procesos de `ocupado`) antes de verificar. Al pasar, la tarea queda bloqueada, con el número, la hora y el comando de los procesos que ocupan el turno. No cuenta como fallo, y `flujo.cmd reintentar` la verifica sin otro turno de IA. Al publicar, la publicación falla con ese motivo |

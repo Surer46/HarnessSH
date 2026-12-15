@@ -500,16 +500,56 @@ class AdaptadorGenerico(Adaptador):
         return "SUCCESS" if codigo == 0 else f"ERROR_{codigo}"
 
 
+class AdaptadorApi(AdaptadorFalso):
+    """Un modelo por la API de su proveedor o de un servidor local (harness/api/), declarado con «api»:
+
+      "ejecutores": {"api-gemini": {"api": "gemini", "modelo": "...", "permitidos": ["git diff*", "pytest*"]}}
+
+    La conversación y las herramientas son del harness (api_cli.py), con el formato de eventos de la CLI falsa. La clave
+    no pasa por aquí ni por la línea de comando: la lee el turno de donde la guardó el usuario (claves.py)."""
+    tools = {"leer": ("Lee", "→", "aqua"), "listar": ("Lista", "→", "aqua"), "buscar": ("Busca", "⌕", "aqua"),
+             "comando": ("Comando", "$", "cielo"), "escribir": ("Escribe", "✎", "indigo"),
+             "editar": ("Edita", "✎", "indigo")}
+    edicion = {"escribir", "editar"}
+
+    def __init__(self, clave, conf):
+        self.clave = self.prefijo = clave
+        self.nombre = conf.get("nombre") or clave
+        self.banner = conf.get("banner") or str(conf.get("api") or clave).upper()
+        self.entrar = f"flujo.cmd clave poner {conf.get('clave') or conf.get('api')}"
+
+    def comando(self, exe, prompt, modelo, esfuerzo, conv, conf, ajustes):
+        bloque = re.sub(r"\.ajustes\.json$", "", os.path.basename(ajustes))
+        return [sys.executable, rutas.archivo("harness", "api", "api_cli.py"), self.clave, "--modelo", modelo or "",
+                "--esfuerzo", esfuerzo or "", "--bloque", bloque]
+
+    def ajustar(self, modelo, esfuerzo):
+        return modelo, esfuerzo
+
+    def esfuerzo_por_omision(self, modelo, conf):
+        return conf.get("esfuerzo") or "por omisión"
+
+    def traducir(self, ev):
+        if ev.get("tipo") == "negado":
+            return [{"t": "negado", "id": ev.get("id"), "motivo": ev.get("motivo", "")}]
+        if ev.get("tipo") == "aviso":
+            return [{"t": "salida", "texto": ev.get("texto", "")}]
+        return super().traducir(ev)
+
+
 def adaptador(clave, cfg=None):
-    """El adaptador de una CLI: uno propio (ADAPTADORES) o el genérico si config.json la declara con «comando»."""
+    """El adaptador de una entrada: uno propio (ADAPTADORES), el de las API si config.json la declara con «api», o el
+    genérico si la declara con «comando»."""
     if clave in ADAPTADORES:
         return ADAPTADORES[clave]
     conf = ((cfg if cfg is not None else ui.load_config()).get("ejecutores") or {}).get(clave) or {}
+    if conf.get("api"):
+        return AdaptadorApi(clave, conf)
     return AdaptadorGenerico(clave, conf) if conf.get("comando") else None
 
 
 def clis_disponibles(cfg):
     """Las CLIs que se pueden usar: las de adaptador propio y las genéricas de config.json."""
     propias = [k for k in ADAPTADORES if k not in ("falso", "mecanico")]
-    genericas = [k for k, c in (cfg.get("ejecutores") or {}).items() if c.get("comando") and k not in ADAPTADORES]
+    genericas = [k for k, c in (cfg.get("ejecutores") or {}).items() if (c.get("comando") or c.get("api")) and k not in ADAPTADORES]
     return propias + genericas + ["falso"]

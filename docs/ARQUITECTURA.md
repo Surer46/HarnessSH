@@ -25,6 +25,10 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   ├── harness/ejecutores/ejecutor.py       un turno de un ejecutor (otro proceso por turno)
   │     └── adaptadores.py                 lo que cambia de una CLI a otra
   │
+  ├── harness/api/                         MECAI, un turno por API: api_cli.py (el turno), clientes.py (los dos
+  │                                        protocolos), herramientas.py (archivos, comandos y permisos), claves.py
+  │                                        (cifradas, fuera del proyecto), proveedores.py y alta.py
+  │
   ├── harness/mecanico/                    comandos sin IA (mecanico_cli.py, lanzado como una CLI más), extracto.py y
   │                                        tira.py (tiras comparativas de capturas)
   │
@@ -55,6 +59,8 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
 |---|---|
 | Otra CLI de IA, sin escribir código | `flujo.cmd cli-agregar` (adaptador genérico de `adaptadores.py`) |
 | Otra CLI con herramientas y consumo a la vista | Un adaptador propio en `harness/ejecutores/adaptadores.py`, registrado en `ADAPTADORES` |
+| Otro proveedor de API compatible | Nada: `api-agregar <nombre> --url ...`. Para que sea de los conocidos, `harness/api/proveedores.py` |
+| Otro protocolo de API | Un cliente en `harness/api/clientes.py` |
 | Otro tiempo límite | `harness/comun/tiempos.py` (tabla `TIEMPOS`); `revisar` lo muestra solo |
 | Otro tope o límite | `limites` en `config.json`; se aplica en `supervisor.py` (`_revisar_topes_del_dia`, `_vigilar_turno`) |
 | Otra pestaña o panel | `harness/interfaz/app.py` (lee la base y los registros; no decide nada) |

@@ -1330,13 +1330,15 @@ class Supervisor:
     def _sin_sesion(self, s, t, nuevo):
         """Cierra la emergencia de una sesión vencida: qué tiene que hacer el usuario y a quién pasa la tarea."""
         entrar = getattr(adaptador(s.cli, self.cfg), "entrar", "")
-        pasos = (f"inicia sesión ({'«' + entrar + '»' if entrar else 'en su CLI'}) y corre "
+        por_api = ((self.cfg.get("ejecutores") or {}).get(s.cli) or {}).get("api")
+        que = "guarda una clave válida" if por_api else "inicia sesión"
+        pasos = (f"{que} ({'«' + entrar + '»' if entrar else 'en su CLI'}) y corre "
                  f"«flujo.cmd reactivar {s.nombre}»")
         self.db.actualizar(t["id"], estado="pendiente", ejecutor=nuevo.nombre if nuevo else s.nombre, asignada=None,
                            max_intentos=(t.get("max_intentos") or self.max_intentos) + 1,  # no cuenta como fallo
                            nota=f"{s.nombre} no tiene sesión iniciada; la tarea pasó a {nuevo.nombre}" if nuevo else
                                 f"espera sesión: {s.nombre} no puede seguir hasta que el usuario la inicie")
-        self._ev("bloqueo", f"{s.nombre}: la sesión de su CLI venció; {pasos}. "
+        self._ev("bloqueo", f"{s.nombre}: {'su clave falta o fue rechazada' if por_api else 'la sesión de su CLI venció'}; {pasos}. "
                  + (f"{t['id']} pasa a {nuevo.nombre}" if nuevo else f"{t['id']} lo espera") + ", sin gastar intento",
                  t["id"], s.nombre)
         self._liberar(s)

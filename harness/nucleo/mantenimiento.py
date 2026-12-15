@@ -127,11 +127,16 @@ def revisar():
     linea("ok" if repo and os.path.isdir(repo) else "mal", f"repo: {repo or '(sin definir)'}")
 
     for clave, conf in (cfg.get("ejecutores") or {}).items():
+        if conf.get("api"):
+            continue  # no usa una CLI: se revisa abajo
         exe = conf.get("exe", clave)
         ruta = exe if os.path.exists(exe) else shutil.which(exe)
         linea("ok" if ruta else "mal", f"ejecutor {clave}: {exe}{'' if ruta else ' (no se encuentra)'} · modelo {conf.get('modelo', '?')}")
         if clave == "claude" and not conf.get("permitidos"):
             linea("aviso", "ejecutor claude sin «permitidos»: en modo automático se negará todo comando que pida aprobación")
+    from harness.api import alta
+    for nivel, texto in alta.revisar(cfg):
+        linea(nivel, texto)
     for clave, conf, modelo in _modelos_configurados(cfg):
         estado = comprobar_modelo(cfg, clave, conf, modelo)
         if estado:

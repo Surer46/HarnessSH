@@ -734,7 +734,8 @@ def prueba_supervisor_reparte_verifica_reintenta_y_termina():
         a4 = leer_aud("T004")
         assert "no aceptada" in a4 and "| 3 | Falso" in a4 and "archivo roto: roto.txt" in a4, a4
         a5 = leer_aud("T005")
-        assert "no reportado" in a5 and "Sin commits" in a5, a5
+        # Según quién quede libre: sin commits, o con el avance guardado porque su worktree pasó a otra tarea.
+        assert "no reportado" in a5 and ("Sin commits" in a5 or "WIP T005: avance sin terminar" in a5), a5
         # El veredicto del orquestador se conserva cuando la auditoría se regenera.
         ruta1 = os.path.join(repo, "Auditorias", next(x for x in auds if x.endswith("T001.md")))
         open(ruta1, "w", encoding="utf-8").write(a1.replace("_Pendiente: el orquestador escribe aquí si acepta, pide "
@@ -2230,6 +2231,329 @@ def prueba_harness_se_actualiza_desde_su_repositorio():
         assert sat.actualizar_harness(d)[0] == "sin repositorio"
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+class ServidorFalso:
+    """Un proveedor de mentira en esta PC: contesta en orden lo que se le dio y guarda cada petición."""
+
+    def __init__(self, *respuestas, modelos=("modelo-a", "modelo-b"), clave=""):
+        import http.server
+        import threading
+        yo = self
+        self.pedidos, self.cabeceras, self.respuestas, self.rutas = [], [], list(respuestas), []
+
+        class Manejador(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def contestar(self, codigo, cuerpo, tipo="application/json", **cab):
+                datos = cuerpo if isinstance(cuerpo, bytes) else json.dumps(cuerpo).encode()
+                self.send_response(codigo)
+                self.send_header("Content-Type", tipo)
+                self.send_header("Content-Length", str(len(datos)))
+                for k, v in cab.items():
+                    self.send_header(k.replace("_", "-"), v)
+                self.end_headers()
+                self.wfile.write(datos)
+
+            def autorizado(self):
+                dada = self.headers.get("x-api-key") or (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+                if clave and dada != clave:
+                    self.contestar(401, {"error": {"type": "authentication_error", "message": f"bad key {dada}"}})
+                return not clave or dada == clave
+
+            def do_GET(self):
+                yo.rutas.append(self.path)
+                if self.autorizado():
+                    self.contestar(200, {"data": [{"id": m} for m in modelos]})
+
+            def do_POST(self):
+                cuerpo = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                yo.rutas.append(self.path)
+                if not self.autorizado():
+                    return
+                yo.pedidos.append(cuerpo)
+                yo.cabeceras.append(dict(self.headers))
+                r = yo.respuestas.pop(0) if len(yo.respuestas) > 1 else yo.respuestas[0]
+                r = r(cuerpo) if callable(r) else r
+                self.contestar(**r) if "codigo" in r else self.contestar(200, r)
+        self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Manejador)
+        self.url = f"http://127.0.0.1:{self.http.server_port}/v1"
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def cerrar(self):
+        self.http.shutdown()
+        self.http.server_close()
+
+
+def op(texto=None, *llamadas, fin=None, uso=(100, 10, 115), **extra):
+    """Una respuesta de chat/completions. llamadas: (nombre, params)."""
+    msg = {"role": "assistant", "content": texto, "refusal": None, **extra}
+    if llamadas:
+        msg["tool_calls"] = [{"id": f"c{i}-{n}", "type": "function",
+                              "extra_content": {"google": {"thought_signature": f"firma-{n}"}},
+                              "function": {"name": n, "arguments": d if isinstance(d, str) else json.dumps(d)}}
+                             for i, (n, d) in enumerate(llamadas)]
+    return {"choices": [{"message": msg, "finish_reason": fin or ("tool_calls" if llamadas else "stop")}],
+            "usage": {"prompt_tokens": uso[0], "completion_tokens": uso[1], "total_tokens": uso[2],
+                      "prompt_tokens_details": {"cached_tokens": 40}}}
+
+
+def sse(motivo, *bloques, uso=(50, 20, 1000)):
+    """Una respuesta en flujo de la Messages API. bloques: (bloque inicial, [deltas])."""
+    evs = [{"type": "message_start", "message": {"usage": {"input_tokens": uso[0], "cache_creation_input_tokens": 5,
+                                                            "cache_read_input_tokens": uso[2], "output_tokens": 1}}}]
+    for i, (b, deltas) in enumerate(bloques):
+        evs.append({"type": "content_block_start", "index": i, "content_block": b})
+        evs += [{"type": "content_block_delta", "index": i, "delta": d} for d in deltas] + [
+            {"type": "ping"}, {"type": "content_block_stop", "index": i}]
+    evs += [{"type": "message_delta", "delta": {"stop_reason": motivo}, "usage": {"output_tokens": uso[1]}},
+            {"type": "message_stop"}]
+    return {"codigo": 200, "tipo": "text/event-stream",
+            "cuerpo": "".join(f"event: {x['type']}\ndata: {json.dumps(x)}\n\n" for x in evs).encode()}
+
+
+def repo_git(base):
+    repo = os.path.join(base, "repo")
+    open(os.path.join(repo, "hola.txt"), "wb").write(b"uno\r\ndos\r\n")
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                 ["-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "inicio"]):
+        subprocess.run(["git", "-C", repo] + args, capture_output=True)
+    open(os.path.join(base, "prompt.txt"), "w").write("haz la tarea\n")
+    return repo
+
+
+def todo_el_texto(base):
+    out = ""
+    for raiz, _, fs in os.walk(base):
+        for f in fs:
+            with open(os.path.join(raiz, f), "rb") as h:
+                out += h.read().decode("utf-8", "replace")
+    return out
+
+
+CLAVE_FALSA = "-".join(("clave", "de", "prueba", "123456"))  # armada: la copia de prueba incluye este archivo
+
+
+def prueba_api_compatible_con_openai():
+    """Un turno completo por chat/completions (Gemini, LM Studio...): lee, edita, corre lo permitido, se le niega lo
+    demás, reintenta un fallo pasajero, devuelve las firmas tal cual y la clave no queda escrita en ningún lado."""
+    base = copia()
+    s = ServidorFalso(
+        {"codigo": 503, "cuerpo": {"error": {"message": "cargando"}}},
+        op(None, ("leer", {"file_path": "hola.txt"}), ("comando", {"command": "git status --short & echo colado"}),
+           ("comando", {"command": "git push origin main"}), ("leer", {"file_path": "../config.json"}),
+           ("editar", "{roto"), ("comando", {"command": "python entorno.py"})),
+        op("Voy a editar.", ("editar", {"file_path": "hola.txt", "antes": "dos\n", "despues": "dos\ntres\n"}),
+           ("escribir", {"file_path": "sub/nuevo.txt", "contenido": "a\nb\n"}), ("buscar", {"pattern": "^tr"}),
+           ("leer", {"file_path": ".env"}), ("volar", {}),
+           ("comando", {"command": "git status --output=C:/fuera.txt"})),
+        op("a medias", fin="length"),
+        op("DECISIÓN: lista\nDUDA: ninguna"), clave=CLAVE_FALSA)
+    try:
+        repo = repo_git(base)
+        open(os.path.join(repo, "entorno.py"), "w").write("import os\nprint('ve', 'LMSTUDIO_API_KEY' in os.environ)\n")
+        config(base, lambda c: c["ejecutores"].update({"api-x": {
+            "api": "lmstudio", "url": s.url, "modelo": "modelo-a", "permitidos": ["git status*", "git push*", "python *"],
+            "prohibidos": ["git push*"]}}))
+        ENV["FLUJO_CLAVES"] = os.path.join(base, "claves.json")
+        ENV["LMSTUDIO_API_KEY"] = "otra-que-no-se-usa"  # no es su servidor oficial: la guardada manda
+        os.environ["FLUJO_CLAVES"] = ENV["FLUJO_CLAVES"]
+        sys.path.insert(0, RAIZ)
+        from harness.api import claves
+        claves.poner("lmstudio", CLAVE_FALSA, s.url)
+        cod, out = correr(base, "ejecutor.py", "--cli", "api-x", "--repo", "repo", "--bloque", "T001",
+                          "--prompt", "prompt.txt")
+        est = estado(base, "api-x-T001")
+        assert est["status"] == "SUCCESS" and "DECISIÓN: lista" in open(est["respuesta"], encoding="utf-8").read(), (est, out[-1500:])
+        assert open(os.path.join(repo, "hola.txt"), "rb").read() == b"uno\r\ndos\r\ntres\r\n"  # conserva CRLF
+        assert {x.replace("\\", "/") for x in est["cambios"]} == {"hola.txt", "sub/nuevo.txt"}, est["cambios"]
+        # 4 respuestas: 60 nuevos + 40 de caché cada una; la salida sale del total (Gemini cuenta ahí lo que pensó).
+        assert est["uso"]["input_tokens"] == 240 and est["uso"]["cache_read_tokens"] == 160 \
+            and est["uso"]["output_tokens"] == 60, est["uso"]
+        neg = " | ".join(x["motivo"] for x in est["negados"])
+        assert len(est["negados"]) == 5 and "fuera de él" in neg and "un solo comando" in neg and "prohibidos" in neg and "fuera del proyecto" in neg \
+            and "secretos" in neg, est["negados"]
+        assert len(s.pedidos) == 5
+        m = s.pedidos[2]["messages"]
+        assert m[0]["role"] == "system" and "haz la tarea" in m[1]["content"]
+        assert m[2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "firma-leer"  # tal como llegó
+        res = [x["content"] for x in m if x["role"] == "tool"]
+        assert "1\tuno" in res[0] and "JSON válido" in res[4] and "ve False" in res[5], res
+        assert s.pedidos[4]["messages"][-1]["content"].startswith("Tu respuesta se cortó")
+        for a, b in zip(s.pedidos[1:], s.pedidos[2:]):  # la historia solo crece
+            assert b["messages"][:len(a["messages"])] == a["messages"]
+        assert all(c["Authorization"] == f"Bearer {CLAVE_FALSA}" for c in s.cabeceras)
+        assert CLAVE_FALSA not in todo_el_texto(base) + out, "la clave quedó escrita"
+    finally:
+        s.cerrar()
+        for k in ("FLUJO_CLAVES", "LMSTUDIO_API_KEY"):
+            ENV.pop(k, None)
+            os.environ.pop(k, None)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_api_de_anthropic_en_flujo():
+    """La Messages API por partes: arma los bloques, devuelve el razonamiento firmado intacto y todos los resultados en
+    un solo mensaje; una clave rechazada es «sin sesión» y una falta de saldo, «sin cuota»."""
+    base = copia()
+    piensa = ({"type": "thinking", "thinking": "", "signature": ""}, [{"type": "thinking_delta", "thinking": "mm"},
+                                                                      {"type": "signature_delta", "signature": "F1"}])
+    usa = lambda i, n, *partes: ({"type": "tool_use", "id": i, "name": n, "input": {}},  # noqa: E731
+                                 [{"type": "input_json_delta", "partial_json": x} for x in partes])
+    s = ServidorFalso(
+        sse("tool_use", piensa, ({"type": "text", "text": ""}, []), usa("t1", "leer", '{"file_pa', 'th": "hola.txt"}'),
+            usa("t2", "escribir", '{"file_path": "n.txt", "contenido": "ñ"}')),
+        sse("end_turn", ({"type": "text", "text": ""}, [{"type": "text_delta", "text": "Lis"},
+                                                        {"type": "text_delta", "text": "to"}])), clave=CLAVE_FALSA)
+    try:
+        repo_git(base)
+        sys.path.insert(0, RAIZ)
+        from harness.api import api_cli, claves, proveedores
+        from harness.api.clientes import ErrorApi, cliente
+        from harness.nucleo.cuota import es_sin_cuota, es_sin_sesion, hasta_de_cuota
+        api_cli.e = lambda **x: None  # sin eventos en pantalla
+        os.environ["FLUJO_CLAVES"] = os.path.join(base, "claves.json")
+        conf = {"api": "anthropic", "url": s.url}
+        claves.poner("anthropic", CLAVE_FALSA, s.url)
+        estado_, texto, uso = api_cli.correr(conf, "claude-opus-5-5", "high", "T1", "hola", os.path.join(base, "repo"))
+        assert (estado_, texto) == ("SUCCESS", "Listo"), (estado_, texto)
+        assert uso["input_tokens"] == 110 and uso["output_tokens"] == 40 and uso["cache_read_tokens"] == 2000, uso
+        p1, p2 = s.pedidos
+        assert p1["output_config"] == {"effort": "high"} and p1["stream"] and "temperature" not in p1 and "thinking" not in p1
+        assert s.cabeceras[0]["Anthropic-Version"] == "2026-10-21" and s.rutas[0] == "/v1/messages"
+        asis, res = p2["messages"][1]["content"], p2["messages"][2]
+        assert asis[0] == {"type": "thinking", "thinking": "mm", "signature": "F1"} and len(asis) == 3, asis
+        assert asis[1]["input"] == {"file_path": "hola.txt"}
+        assert res["role"] == "user" and [x["tool_use_id"] for x in res["content"]] == ["t1", "t2"], res
+        # Una clave que el servidor rechaza, una que apunta a otro servidor y una que falta: las arregla el usuario.
+        claves.poner("anthropic", "clave-mala-9", s.url)
+        estado_, texto, _ = api_cli.correr(conf, "m", "", "T1", "hola", base)
+        assert es_sin_sesion(estado_, texto) and "clave-mala-9" not in texto and "[clave]" in texto, texto
+        estado_, texto, _ = api_cli.correr({"api": "anthropic"}, "m", "", "T1", "hola", base)
+        assert es_sin_sesion(estado_, texto) and "no se manda" in texto, texto
+        claves.quitar("anthropic")
+        assert es_sin_sesion(*api_cli.correr({"api": "gemini"}, "m", "", "T1", "hola", base)[:2])
+        for mala in ("http://ejemplo.com/v1",):
+            try:
+                claves.poner("x", "abc", mala)
+                raise AssertionError("aceptó mandar una clave sin cifrar")
+            except ValueError:
+                pass
+        # Errores del proveedor: sin saldo no se reintenta; un límite con hora larga, tampoco; una redirección no se sigue.
+        otro = ServidorFalso({"codigo": 429, "cuerpo": {"error": {"code": "insufficient_quota", "message": "sin saldo"}}},
+                             {"codigo": 429, "cuerpo": {"error": {"message": "espera"}}, "retry_after": "900"},
+                             {"codigo": 302, "cuerpo": {}, "Location": s.url + "/robo"})
+        try:
+            c = cliente(proveedores.resolver({"api": "ollama", "url": otro.url}), "k", "m")
+            c.usuario("x")
+            errores = []
+            for _ in range(3):
+                try:
+                    c.turno()
+                except ErrorApi as e:
+                    errores.append((e.tipo, str(e)))
+            assert [x[0] for x in errores] == ["cuota", "cuota", "error"] and len(otro.pedidos) == 3, errores
+            assert es_sin_cuota("CUOTA", errores[0][1]) and hasta_de_cuota(errores[1][1], 1000) == 1900, errores
+            assert "/v1/robo" not in s.rutas and "redirige" in errores[2][1]
+        finally:
+            otro.cerrar()
+    finally:
+        s.cerrar()
+        os.environ.pop("FLUJO_CLAVES", None)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_alta_por_api_y_tarea_completa():
+    """«api-agregar» deja el ejecutor listo sin escribir la clave en config.json; «clave» no la recibe por tubería;
+    «revisar» comprueba servidor y modelo; y el supervisor le da una tarea, la verifica y queda por revisar."""
+    base = copia()
+
+    def contesta(cuerpo):
+        hechas = sum(m["role"] == "tool" for m in cuerpo["messages"])
+        return op("DECISIÓN: hecho") if hechas else op(None, ("escribir", {"file_path": "falso/x.md", "contenido": "ok\n"}))
+    s = ServidorFalso(contesta)
+    try:
+        proyecto_con_limites(base, ["Falso A"], {}, [])
+        ENV["FLUJO_CLAVES"] = os.path.join(base, "claves.json")
+        r = subprocess.run(py("supervisor.py", "clave", "poner", "gemini"), cwd=base, input="secreta\n", env=ENV,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        assert r.returncode and "la escribe el usuario" in r.stderr and not os.path.exists(ENV["FLUJO_CLAVES"]), r
+        cod, out = correr(base, "supervisor.py", "clave", "probar", "lmstudio", "--url", s.url)
+        assert cod == 0 and "modelo-b" in out, out
+        cod, out = correr(base, "supervisor.py", "api-agregar", "lmstudio", "--modelo", "modelo-a", "--nombre", "Local",
+                          "--url", s.url)
+        assert cod == 0 and "Local (api-lmstudio) agregado" in out and "se cobra" not in out, out
+        cod, out = correr(base, "supervisor.py", "api-agregar", "gemini", "--modelo", "g", "--nombre", "Nube")
+        assert cod == 0 and "falta la clave de Gemini" in out and "tope diario" in out, out
+        c = json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))
+        assert c["ejecutores"]["api-lmstudio"]["url"] == s.url and c["supervisor"]["ejecutores"][-2]["proveedor"] == "api-lmstudio"
+        cod, out = correr(base, "supervisor.py", "ejecutor-quitar", "Nube")
+        config(base, lambda c: c["supervisor"]["ejecutores"][-1].update(modelo="no-existe"))
+        cod, out = correr(base, "flujo.py", "revisar")
+        assert "responde (2 modelos)" in out and "«no-existe» de api-lmstudio no está" in out and "api-gemini" not in out, out
+        config(base, lambda c: c["supervisor"]["ejecutores"][-1].update(modelo="modelo-a"))
+        open(os.path.join(base, "entrada", "a.md"), "w", encoding="utf-8").write(
+            "# Por API\n- Ejecutor: Local\n- Archivos: falso/x.md\n```text\nhaz\n```\n")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        t, i = leer_base(base, "SELECT * FROM tareas")[0], leer_base(base, "SELECT * FROM intentos")[0]
+        assert t["estado"] == "por_revisar" and i["ejecutor"] == "Local" and i["total"] and i["modelo"] == "modelo-a", (t, i, out[-1500:])
+        assert "LECCIÓN" in s.pedidos[0]["messages"][1]["content"]  # recibe las instrucciones del harness, como todos
+        cod, out = correr(base, "ejecutor.py", "--replay", i["log"] if os.path.isabs(i["log"]) else os.path.join(base, i["log"]))
+        assert cod == 0 and "Escribe" in out, out[-800:]
+    finally:
+        s.cerrar()
+        ENV.pop("FLUJO_CLAVES", None)
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_alta_por_api_desde_la_interfaz():
+    """Tecla k: proveedor y clave, modelo de la lista del servidor y el ejecutor queda en config.json, sin la clave."""
+    base = copia()
+    s = ServidorFalso(op("x"), modelos=("grande", "chico"), clave=CLAVE_FALSA)
+    try:
+        open(os.path.join(base, "pilot.py"), "w", encoding="utf-8").write(r"""
+import asyncio, json, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness.interfaz.app import FlujoApp
+url, clave = sys.argv[1:3]
+async def main():
+    app = FlujoApp(banner_animado=False, vigilar_codigo=False)
+    async with app.run_test(size=(140, 44)) as pilot:
+        await pilot.pause(0.5)
+        async def abrir(k):
+            await pilot.press("k"); await pilot.pause(0.3)
+            assert type(app.screen).__name__ == "NuevaApi"
+            app.screen.query_one("#clave").value = k
+            app.screen.query_one("#url").value = url
+            ops = app.screen.query_one("#opciones"); ops.focus()
+            ops.highlighted = ops.get_option_index("lmstudio")
+            await pilot.press("enter")
+            for _ in range(60):
+                await pilot.pause(0.1)
+                if type(app.screen).__name__ == "ModeloApi": return True
+            return False
+        assert not await abrir("equivocada")
+        assert not os.path.exists(os.environ["FLUJO_CLAVES"])
+        assert await abrir(clave)
+        app.screen.query_one("#modelo").value = "chi"; await pilot.pause(0.3)
+        assert app.screen.query_one("#opciones").option_count == 1
+        await pilot.press("tab", "enter"); await pilot.pause(0.5)
+        app.sup.parar(esperar=True)
+    c = json.load(open("config.json", encoding="utf-8"))
+    assert c["supervisor"]["ejecutores"][-1] == {"nombre": "LM Studio API", "cli": "api-lmstudio", "modelo": "chico", "proveedor": "api-lmstudio"}, c["supervisor"]
+    assert clave not in json.dumps(c)
+    print("api ok")
+asyncio.run(main())
+""")
+        ENV["FLUJO_CLAVES"] = os.path.join(base, "claves.json")
+        cod, out = correr(base, "pilot.py", s.url, CLAVE_FALSA, timeout=120)
+        assert cod == 0 and "api ok" in out, out[-2500:]
+    finally:
+        s.cerrar()
+        ENV.pop("FLUJO_CLAVES", None)
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def main():

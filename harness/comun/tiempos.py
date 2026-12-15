@@ -14,6 +14,7 @@ TIEMPOS = {
     "supervisor.max_min_tarea": (60, "min", True, "un intento completo de un ejecutor"),
     "supervisor.espera_cuota_min": (60, "min", False, "ejecutor sin cuota, si la CLI no dijo hasta cuándo"),
     "limites.max_min_comando": (10, "min", True, "un comando de shell del ejecutor, también si la CLI lo pasó a segundo plano"),
+    "limites.max_min_respuesta_api": (10, "min", True, "el silencio de una API antes de darla por caída"),
     "mecanico.max_min_paso": (0, "min", True, "un paso del mecánico"),
     "verificacion.max_min_paso": (0, "min", True, "un paso de la verificación (compilar, pruebas, interfaz)"),
     "verificacion.max_min_espera": (30, "min", True, "la espera del turno (candado y «ocupado»)"),

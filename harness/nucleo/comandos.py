@@ -144,7 +144,7 @@ def _guardar_config(path, cfg):
     os.replace(tmp, path)
 
 
-def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo=""):
+def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo="", proveedor=""):
     """Suma un ejecutor al proyecto (otra instancia de una CLI conocida). Rige en segundos, sin detener a nadie."""
     from harness.ejecutores import ejecutor
     path, cfg = _leer_config(datos)
@@ -160,6 +160,8 @@ def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo=""):
         nuevo["modelo"] = modelo
     if esfuerzo:
         nuevo["esfuerzo"] = esfuerzo
+    if proveedor:
+        nuevo["proveedor"] = proveedor
     sup["ejecutores"] = lista + [nuevo]
     _guardar_config(path, cfg)
     return f"{nombre} ({cli}) agregado: {len(sup['ejecutores'])} ejecutores"
@@ -567,6 +569,16 @@ def main(argv=None):
     ca.add_argument("--exe", default="")
     ca.add_argument("--modelo", default="")
     ca.add_argument("--banner", default="")
+    cl = sub.add_parser("clave", help="MECAI: claves de API: poner (la escribes en tu terminal, sin verse), lista, probar, quitar")
+    cl.add_argument("accion", choices=("poner", "lista", "probar", "quitar"))
+    cl.add_argument("proveedor", nargs="?", default="")
+    cl.add_argument("--url", default="", help="solo si no es uno de los conocidos, o usa otra dirección")
+    aa = sub.add_parser("api-agregar", help="MECAI: suma un ejecutor que trabaja por API, sin CLI (anthropic, gemini, lmstudio...)")
+    aa.add_argument("proveedor")
+    aa.add_argument("--modelo", required=True, help="«flujo.cmd clave probar <proveedor>» los lista")
+    aa.add_argument("--nombre", default="")
+    aa.add_argument("--esfuerzo", default="")
+    aa.add_argument("--url", default="")
     c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
     c.add_argument("ejecutor")
     sub.add_parser("cola", help="lista las tareas")
@@ -661,6 +673,12 @@ def main(argv=None):
             import shlex
             print(agregar_cli(ui.DATOS, a.clave, shlex.split(a.comando, posix=os.name != "nt"), a.nombre, a.modelo,
                               a.banner, a.exe))
+        elif a.cmd == "clave":
+            from harness.api import alta
+            print(alta.mandar(cfg, a.accion, a.proveedor, a.url))
+        elif a.cmd == "api-agregar":
+            from harness.api import alta
+            print(alta.agregar_api(ui.DATOS, a.proveedor, a.modelo, a.nombre, a.url, a.esfuerzo))
         elif a.cmd == "reactivar":
             n = resolver_ejecutor(cfg, a.ejecutor)
             confs = (cfg.get("supervisor") or {}).get("ejecutores") or []
@@ -682,7 +700,7 @@ def main(argv=None):
         sys.exit(str(e))
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
                  "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
-                 "leccion-recomendar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar", "nota", "archivos", "al-dia"):
+                 "leccion-recomendar", "clave", "api-agregar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar", "nota", "archivos", "al-dia"):
         return 0
     elif a.cmd == "cola":
         motivos = motivos_de_espera(base, cfg)

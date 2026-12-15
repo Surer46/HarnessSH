@@ -64,6 +64,8 @@ def adaptador_de_log(path):
     base = os.path.basename(path)
     if base.startswith("neon-"):
         return ADAPTADORES["gemini"]
+    if base.startswith("api-"):
+        return adaptadores.AdaptadorApi(re.split(r"-(?:S-|T?\d)", base)[0], {})
     return next((a for a in ADAPTADORES.values() if base.startswith(a.prefijo + "-")), ADAPTADORES["gemini"])
 
 
@@ -731,7 +733,7 @@ def main():
     ui.init_terminal()
 
     if args.replay:
-        ad = ADAPTADORES[args.cli] if args.cli else adaptador_de_log(args.replay)  # la ruta del repo sale del log
+        ad = adaptador(args.cli, cfg) if args.cli else adaptador_de_log(args.replay)  # la ruta del repo sale del log
         replay(ad, args.replay, args.detalle)
         return
     clave = args.cli or cfg.get("cli_por_omision", "gemini")

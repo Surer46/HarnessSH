@@ -124,6 +124,7 @@ La barra de abajo muestra las teclas de la pestaña abierta, y `?` las muestra t
 | `r` | reintentar |
 | `v` | veredicto |
 | `l` | responder las lecciones propuestas |
+| `k` | MECAI: sumar un ejecutor por API |
 | `g` | publicar en GitHub |
 | `p` | pausar |
 | `[` `]` | cambiar de ejecutor |

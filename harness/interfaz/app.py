@@ -554,6 +554,77 @@ class NuevoEjecutor(ModalScreen):
         self.dismiss(None)
 
 
+class NuevaApi(ModalScreen):
+    """Alta de un ejecutor por API, primer paso: el proveedor y su clave."""
+    BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
+
+    def compose(self):
+        from harness.api.proveedores import PROVEEDORES, es_local
+        with Vertical(id="dialogo"):
+            yield Label("MECAI · Ejecutor por API", classes="titulo")
+            yield Label("Trabaja directo con el proveedor, sin CLI. La clave se guarda cifrada con tu cuenta de Windows, "
+                        "fuera del proyecto, y no va en config.json. Un servidor local no la necesita.")
+            yield Input(placeholder="Clave de API (vacío: la ya guardada, o servidor local)", password=True, id="clave")
+            yield Input(placeholder="Otra dirección (opcional), p. ej. http://localhost:8080/v1", id="url")
+            yield OptionList(*[Option(v[0] + ("  ·  local" if es_local(v[2]) else ""), id=k)
+                               for k, v in PROVEEDORES.items()], id="opciones")
+
+    def on_input_submitted(self, ev):
+        self.focus_next()
+
+    def on_option_list_option_selected(self, ev):
+        self.dismiss({"proveedor": ev.option.id, "clave": self.query_one("#clave", Input).value.strip(),
+                      "url": self.query_one("#url", Input).value.strip()})
+
+    def action_cancelar(self):
+        self.dismiss(None)
+
+
+class ModeloApi(ModalScreen):
+    """Segundo paso: el modelo, de la lista que dio el servidor (escribir la filtra), y el nombre del ejecutor."""
+    BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
+
+    def __init__(self, nombre, modelos, nota):
+        super().__init__()
+        self.nombre, self.modelos, self.nota = nombre, sorted(modelos), nota
+
+    def compose(self):
+        with Vertical(id="dialogo"):
+            yield Label(f"MECAI · Modelo de {self.nombre}", classes="titulo")
+            yield Label(self.nota, markup=False)
+            yield Input(value=f"{self.nombre} API", placeholder="Nombre del ejecutor", id="nombre")
+            yield Input(placeholder="Modelo: escribe para filtrar; Enter usa lo escrito", id="modelo")
+            yield OptionList(*self._opciones(""), id="opciones")
+
+    def on_mount(self):
+        self.query_one("#modelo", Input).focus()
+
+    def _opciones(self, filtro):
+        return [Option(Text(m), id=f"m{i}") for i, m in enumerate(self.modelos) if filtro.lower() in m.lower()]
+
+    def on_input_changed(self, ev):
+        if ev.input.id == "modelo":
+            lista = self.query_one("#opciones", OptionList)
+            lista.clear_options()
+            lista.add_options(self._opciones(ev.value.strip()))
+            lista.highlighted = 0 if lista.option_count else None  # Enter en la lista elige la primera
+
+    def on_input_submitted(self, ev):
+        if ev.input.id == "nombre":
+            self.focus_next()
+        elif ev.value.strip():
+            self._listo(ev.value.strip())
+
+    def on_option_list_option_selected(self, ev):
+        self._listo(self.modelos[int(ev.option.id[1:])])
+
+    def _listo(self, modelo):
+        self.dismiss({"modelo": modelo, "nombre": self.query_one("#nombre", Input).value.strip()})
+
+    def action_cancelar(self):
+        self.dismiss(None)
+
+
 class NuevaTarea(ModalScreen):
     BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
 
@@ -633,6 +704,7 @@ AYUDA = """\
 | `a` | agregar una tarea |
 | `n` | sumar un ejecutor (rige en segundos) |
 | `l` | responder las lecciones propuestas (o clic en «Para ti») |
+| `k` | MECAI: sumar un ejecutor por API (Anthropic, Gemini, LM Studio…), con su clave y modelo |
 | `g` | publicar en GitHub: dirección del remoto, rama y si lo aceptado sube solo |
 | `p` | pausar o reanudar (lo que corre termina) |
 | `s` | detener todo |
@@ -767,7 +839,7 @@ class FlujoApp(App):
     #parati { width: 1fr; margin: 0 0 0 1; border-left: tall #F59E0B; }
     #eventos { height: 9; margin: 1 0 1 0; border-left: tall $apagado; }
     DataTable { height: 1fr; margin: 1; background: $panel; }
-    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, PreguntaLeccion, Ayuda, Publicar { align: center middle;
+    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, PreguntaLeccion, NuevaApi, ModeloApi, Ayuda, Publicar { align: center middle;
         background: #0B1220 70%; }
     Ayuda #dialogo { max-height: 90%; }
     Ayuda Markdown { background: $panel; }
@@ -791,7 +863,7 @@ class FlujoApp(App):
     #dialogo { width: 90; max-width: 96%; height: auto; padding: 1 3; background: $panel; border: none;
                border-left: tall $acento; }
     .titulo { text-style: bold; color: #E2E8F0; margin: 0 0 1 0; }
-    #dialogo Label { color: #94A3B8; }
+    #dialogo Label { color: #94A3B8; width: 100%; }
     #dialogo .titulo { color: #E2E8F0; }
     #dialogo .leccion { color: #E2E8F0; margin: 0 0 1 0; width: 100%; }
     #dialogo #recomendacion { color: #FBBF24; width: 100%; }
@@ -820,6 +892,7 @@ class FlujoApp(App):
         Binding("v", "veredicto", "veredicto"),
         Binding("a", "agregar", "tarea"),
         Binding("n", "nuevo_ejecutor", "ejecutor"),
+        Binding("k", "nueva_api", "MECAI"),
         Binding("l", "lecciones", "lecciones"),
         Binding("g", "publicar", "publicar"),
         Binding("p", "pausa", "pausa"),
@@ -1554,6 +1627,46 @@ class FlujoApp(App):
             except ValueError as e:
                 self.notify(str(e), severity="error")
         self.push_screen(NuevoEjecutor(clis), listo)
+
+    def action_nueva_api(self):
+        """Clave y proveedor → se comprueba con el servidor → modelo de su lista → config.json."""
+        if isinstance(self.screen, ModalScreen):
+            return
+        from harness.api import alta, claves
+        from harness.api.clientes import ErrorApi
+
+        def con_proveedor(r):
+            if not r:
+                return
+            self.notify("Comprobando con el servidor…")
+
+            def trabajo():  # en otro hilo: la red puede tardar
+                modelos = []
+                try:
+                    p = alta.conexion(self.sup.cfg, r["proveedor"], r["url"])
+                    nota = alta.guardar_clave(p, r["clave"]) if r["clave"] else "Se usa la clave guardada, si hace falta."
+                    try:
+                        modelos = alta.modelos(p)
+                    except ErrorApi as e:
+                        if e.tipo == "sesion":
+                            raise
+                        nota += f" No se pudo leer su lista de modelos: {e}"
+                except (OSError, ValueError, ErrorApi, claves.SinClave) as e:
+                    self.call_from_thread(self.notify, str(e), severity="error", timeout=12, markup=False)
+                    return
+                self.call_from_thread(self.push_screen, ModeloApi(p["nombre"], modelos, nota),
+                                      lambda m: con_modelo(r, m))
+            threading.Thread(target=trabajo, daemon=True).start()
+
+        def con_modelo(r, m):
+            if not m:
+                return
+            try:
+                self.notify(alta.agregar_api(self.sup.datos, r["proveedor"], m["modelo"], m["nombre"], r["url"]),
+                            timeout=15, markup=False)
+            except (OSError, ValueError) as e:
+                self.notify(str(e), severity="error")
+        self.push_screen(NuevaApi(), con_proveedor)
 
     def action_reintentar(self):
         tabla = self.query_one("#cola", DataTable)
