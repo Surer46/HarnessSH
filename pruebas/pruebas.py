@@ -247,6 +247,117 @@ def prueba_guardian_corta_un_comando_colgado():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_tiempos_limite_configurables():
+    """Los tiempos salen de config.json, un valor que no sirve deja el de por omisión y «revisar» lo marca; un paso de
+    la verificación o del mecánico que no termina se corta, aunque el límite se ponga con el paso ya corriendo."""
+    sys.path.insert(0, RAIZ)
+    from harness.comun import tiempos
+    assert tiempos.tiempo({}, "supervisor.max_min_tarea") == 60 and tiempos.plazo_satelite({}) == 120
+    assert tiempos.tiempo({"supervisor": {"max_min_tarea": 0}}, "supervisor.max_min_tarea") == 0
+    assert tiempos.plazo_satelite({"supervisor": {"max_min_tarea": 45}}) == 90
+    mala = {"limites": {"max_min_comando": "20"}, "publicar": {"max_s_git": 0}, "verificacion": {"max_min_paso": -1}}
+    assert len(tiempos.malos(mala)) == 3 and tiempos.tiempo(mala, "limites.max_min_comando") == 10
+    assert tiempos.tiempo(mala, "publicar.max_s_git") == 180
+    base = copia()
+    try:
+        colgada = [sys.executable, "-c", "import time; time.sleep(120)"]
+        config(base, lambda c: (c["verificacion"].update(compilar=[], variantes=[], candado="", ocupado=[],
+                                                         pruebas=colgada),
+                                c.setdefault("limites", {}).update(max_min_comando="mucho")))
+        cod, out = correr(base, "flujo.py", "revisar")
+        assert "limites.max_min_comando: \"mucho\" no es un tiempo válido" in out, out[-2500:]
+        assert "verificacion.max_min_paso = sin límite" in out, out[-2500:]
+        t0 = time.time()
+        p = subprocess.Popen(py("verificar.py", "lenta", "--repo", "repo"), cwd=base, env=ENV,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(5)
+        assert p.poll() is None
+        config(base, lambda c: c["verificacion"].update(max_min_paso=0.05))  # 3 s, con el paso ya corriendo
+        assert p.wait(timeout=60) == 1 and time.time() - t0 < 60
+        est = estado(base, "verificacion-lenta")
+        assert est["pasos"][0]["codigo"] and "cortado: pasó de 0.05 min" in est["pasos"][0]["resumen"], est
+        config(base, lambda c: c.setdefault("mecanico", {}).update(max_min_paso=0.05))
+        t0 = time.time()
+        r = subprocess.run([sys.executable, os.path.join(RAIZ, "harness", "mecanico", "mecanico_cli.py")],
+                           input=json.dumps({"tarea": "T9", "pasos": [f'"{sys.executable}" -c "import time; time.sleep(120)"',
+                                                                      "echo no-debe-correr"]}),
+                           capture_output=True, text=True, encoding="utf-8", timeout=60, env=dict(ENV, FLUJO_DATOS=base))
+        assert time.time() - t0 < 40 and "cortado: pasó de 0.05 min" in r.stdout, (r.stdout, r.stderr)
+        assert "CODIGO_" in r.stdout and "no-debe-correr" not in r.stdout, r.stdout
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_comando_que_opencode_deja_en_segundo_plano_se_corta():
+    """OpenCode da por «completed» un comando que pasó a segundo plano y espera a que cierre (SXGPC 2026-12-15, un Godot
+    sin «quit»): se corta al pasar max_min_comando, y solo ese; uno que ya terminó no se toca."""
+    base = copia()
+    try:
+        config(base, lambda c: (c.setdefault("limites", {}).update(max_min_comando=0.1),
+                                c["ejecutores"].update(opencode={"exe": "opencode", "modelo": "x/y"})))
+        cuerpo = (
+            'if "--help" in sys.argv: sys.exit(print("--standalone"))\n'  # el adaptador consulta la ayuda
+            'h = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+            'otro = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(14)"])\n'
+            'ini = int(time.time() * 1000)\n'
+            'def fondo(i, pid): e({"type": "tool_use", "sessionID": "s", "part": {"id": i, "tool": "shell", "state": {'
+            '"status": "completed", "input": {"command": "godot sonda"}, "time": {"start": ini}, '
+            '"metadata": {"metadata": {"status": "running", "pid": pid}}}}})\n'
+            'e({"type": "step_start", "sessionID": "s"})\n'
+            'fondo("a", h.pid)\n'
+            'h.wait()\n'
+            'e({"type": "text", "part": {"text": "otro vivo: %s" % (otro.poll() is None)}})\n'
+            'e({"type": "step_finish", "part": {"reason": "stop", "tokens": {"input": 5, "output": 2}}})\n')
+        cli_falsa(base, cuerpo)
+        config(base, lambda c: c["ejecutores"]["opencode"].update(exe=c["ejecutores"]["gemini"]["exe"]))
+        t0 = time.time()
+        cod, out = correr(base, "ejecutor.py", "--cli", "opencode", "--repo", "repo", "--bloque", "F",
+                          "--prompt", "prompt.txt")
+        est = estado(base, "opencode-F")
+        assert time.time() - t0 < 60 and est["status"] == "SUCCESS", (est, out[-1500:])
+        assert len(est["comandos_cortados"]) == 1 and "segundo plano" in est["comandos_cortados"][0], est
+        assert "otro vivo: True" in open(est["respuesta"], encoding="utf-8").read() + out, out[-1500:]
+        from harness.comun import ui
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            assert not ui.matar_pid(p.pid, time.time() - 3600) and p.poll() is None  # mismo número, otro proceso
+        finally:
+            p.kill()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_espera_del_turno_con_limite_y_solo_verificar():
+    """Si el turno de las pruebas no se libera en max_min_espera, la tarea queda bloqueada sin contar como fallo; al
+    reintentar se verifica lo ya hecho, sin otro turno de IA ni gastar el tope del orquestador."""
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A"], {}, [("Hecha", "y", ["falso/"])])
+        candado = os.path.join(base, "p.lock")
+        open(candado, "w").write("otro")
+        config(base, lambda c: c["verificacion"].update(candado=candado, max_min_espera=0.05))
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        t = leer_base(base, "SELECT * FROM tareas")[0]
+        assert t["estado"] == "bloqueada" and t["nota"].startswith("sin turno para verificar: no hubo turno"), (t, out[-1500:])
+        assert "candado de otro" in t["nota"], t
+        os.remove(candado)
+        cod, out = correr(base, "supervisor.py", "reintentar", t["id"], "ya se cerró")
+        assert cod == 0, out
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        t = leer_base(base, "SELECT * FROM tareas")[0]
+        it = leer_base(base, "SELECT * FROM intentos ORDER BY id")
+        assert t["estado"] == "por_revisar" and len(it) == 2, (t, it, out[-1500:])
+        assert it[1]["total"] == 0 and not it[1]["log"] and it[1]["verificacion"].startswith("OK"), it[1]
+        metas = {r["clave"] for r in leer_base(base, "SELECT clave FROM meta")}
+        assert not any(m.startswith(("reintentos:", "solo_verificar:")) for m in metas), metas
+        r = subprocess.run(["git", "-C", os.path.join(base, "repo"), "ls-tree", "-r", "--name-only", t["rama"]],
+                           capture_output=True, text=True)
+        assert "falso/T001.md" in r.stdout, r.stdout
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def prueba_tira_de_imagenes():
     """«flujo.cmd tira» junta capturas recortadas a la misma zona en una imagen chica con sus nombres."""
     base = copia()

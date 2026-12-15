@@ -14,7 +14,7 @@ HERE = rutas.RAIZ  # carpeta del código del harness (donde está flujo.py), com
 # Datos del proyecto (config.json, flujo.db, estado/, logs/, uso-*.csv). Por omisión, junto al código; para otro
 # proyecto, la carpeta que diga la variable FLUJO_DATOS (la prepara «flujo.cmd nuevo-proyecto»).
 DATOS = os.path.abspath(os.environ.get("FLUJO_DATOS") or HERE)
-VERSION = "3.4.0"
+VERSION = "3.5.0"
 # Copia portátil (extraída de un ZIP): lleva el archivo .portatil y crea su configuración sola al primer uso.
 PORTATIL = os.path.exists(os.path.join(HERE, ".portatil"))
 
@@ -320,6 +320,23 @@ def matar_arbol(proc):
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
     else:
         proc.terminate()
+
+
+def matar_pid(pid, inicio):
+    """Detiene un proceso que la CLI dejó en segundo plano, con los que lanzó. Solo si sigue vivo y nació cuando la CLI
+    dijo (`inicio`): Windows reutiliza los números y no se debe tocar el proceso de otro. Devuelve si lo detuvo."""
+    import subprocess
+    if os.name != "nt":
+        return False
+    ps = (f"((Get-Process -Id {int(pid)} -ErrorAction Stop).StartTime.ToUniversalTime() - [datetime]'1970-01-01')"
+          ".TotalSeconds.ToString([cultureinfo]::InvariantCulture)")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=30)
+        if abs(float(r.stdout.strip()) - inicio) > 15:
+            return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False  # ya terminó, o no se puede comprobar que sea el mismo
+    return subprocess.run(["taskkill", "/T", "/F", "/PID", str(int(pid))], capture_output=True).returncode == 0
 
 
 def matar_lanzados_desde(proc, desde):

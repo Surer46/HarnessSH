@@ -253,8 +253,37 @@ Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.
 | Intentos seguidos sin avance verificado | `intentos_sin_avance` (4) | Pausa y aviso en «Para ti»; `p` reanuda. Si la causa fue un error del orquestador, `flujo.cmd reintentar` la levanta |
 | Reintentos del orquestador | `reintentos_orquestador` (2 por tarea) | `flujo.cmd reintentar` se niega y la decisión pasa al usuario (tecla `r`) |
 | Muestra de imágenes por turno | `imagenes_por_turno` (5; 0 = sin límite) | Se corta el turno; en Claude, un hook niega la lectura de más antes de que ocurra |
-| Comando colgado del ejecutor | `max_min_comando` (10; 0 = sin límite) | Un comando de shell del ejecutor que pasa ese tiempo (un Godot que nunca cierra) se corta solo, sin cortar a la CLI: recibe el error y sigue su turno. Queda en la auditoría y en los eventos. Si no se puede cortar solo el comando, se detiene el turno. No aplica al mecánico ni a los comandos en segundo plano |
+| Comando colgado del ejecutor | `max_min_comando` (10; 0 = sin límite) | Un comando de shell del ejecutor que pasa ese tiempo (un Godot que nunca cierra) se corta solo, sin cortar a la CLI: recibe el error y sigue su turno. Queda en la auditoría y en los eventos. Si no se puede cortar solo el comando, se detiene el turno. Incluye los que OpenCode pasa a segundo plano cuando vencen su propio plazo (los da por «completados», pero siguen corriendo); los que aún sigan al terminar el turno también se cortan. No aplica al mecánico ni a lo que Claude lanza a propósito en segundo plano |
 | Tiempo y reintentos | `supervisor.max_min_tarea`, `supervisor.max_intentos` | Se detiene limpio / pasa a «Para ti» |
+
+### Tiempos límite (config.json)
+
+Todos se cambian en `config.json`. Con la interfaz o `flujo.cmd correr` abiertos no hay que cerrar nada, y el valor
+nuevo rige también para el turno, el comando o la verificación que ya corre (en la espera de cuota, desde la próxima).
+`flujo.cmd revisar` muestra los que rigen y marca los que no sirven (un texto, un negativo); en ese caso rige el de por
+omisión.
+
+| Clave | Por omisión | Qué limita |
+|---|---|---|
+| `supervisor.max_min_tarea` | 60 min (0 = sin límite) | Un intento completo de un ejecutor, también del mecánico |
+| `supervisor.espera_cuota_min` | 60 min | Cuánto queda fuera un ejecutor sin cuota, si la CLI no dijo hasta cuándo |
+| `limites.max_min_comando` | 10 min (0 = sin límite) | Un comando de shell del ejecutor |
+| `mecanico.max_min_paso` | 0 (sin límite propio) | Un paso del mecánico; al pasar, la tarea falla con ese motivo |
+| `verificacion.max_min_paso` | 0 (sin límite) | Un paso de la verificación (compilar, pruebas o interfaz). Al pasar, se corta con todo lo que lanzó y cuenta como fallo, con el motivo en el resumen. No incluye la espera del turno ni `arreglos` |
+| `verificacion.max_min_espera` | 30 min (0 = sin límite) | Cuánto se espera el turno (el `candado` y los procesos de `ocupado`) antes de verificar. Al pasar, la tarea queda bloqueada, con el número, la hora y el comando de los procesos que ocupan el turno. No cuenta como fallo, y `flujo.cmd reintentar` la verifica sin otro turno de IA. Al publicar, la publicación falla con ese motivo |
+| `verificacion.sin_tocar_s` | 210 s | PC sin uso antes de una prueba de `--sin-tocar` (rige desde la próxima batería) |
+| `publicar.max_s_git` | 180 s | Una orden de git al publicar (súbelo con un repositorio grande o una red lenta) |
+| `coordinacion.max_s_git` | 120 s | Una orden de git con los satélites |
+| `coordinacion.intervalo_s` | 120 s | Cada cuánto se revisa GitHub |
+| `coordinacion.max_min_respuesta` | el doble de `max_min_tarea` (0 = sin límite) | La respuesta de un satélite |
+
+```json
+"supervisor": { "max_min_tarea": 90 },
+"limites": { "max_min_comando": 20 },
+"verificacion": { "max_min_paso": 30 }
+```
+
+Se agregan dentro de la sección que ya exista, sin repetirla. Los tiempos internos (latidos, autoprueba) siguen fijos.
 
 Dónde no se puede imponer en código:
 - **Tokens a mitad de turno con Gemini (agy):** agy informa el consumo solo al terminar, así que el tope por tarea corta

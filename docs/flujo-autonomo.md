@@ -139,7 +139,8 @@ Están en `config.json` → `limites`. Los ejecutores no los pueden cambiar:
   misma zona de cada una, y el prompt apunta a ella.
 - **Comando colgado:** un comando de shell del ejecutor que pasa `max_min_comando` (10 min) se corta solo; la CLI sigue
   su turno.
-- **Tiempo y reintentos:** tiempo máximo por intento y 2 reintentos.
+- **Tiempo y reintentos:** tiempo máximo por intento y 2 reintentos. Todos los tiempos límite se cambian en
+  `config.json` sin cerrar nada: la lista está en `INSTALAR.md`, «Tiempos límite», y en `flujo.cmd revisar`.
 - **Aviso antes de lanzar:** si la tarea se ve cara para lo que le queda al ejecutor (imágenes de más, o un turno típico
   suyo que no cabe en su tope del día). Avisa, no frena.
 
@@ -358,6 +359,9 @@ proyecto (Rust, C#, Java, Python, JavaScript, C++…) y lo escribe en `config.js
 - `resumen` y `fallas` (opcionales): listas de expresiones regulares, si el corredor de pruebas es propio y no se
   reconoce. `resumen`, los renglones con los totales; `fallas`, los que nombran una prueba que falló.
 - `sin_tocar_s`: segundos sin uso de la PC que esperan las pruebas de `--sin-tocar`.
+- `max_min_espera`: minutos que se espera el turno (`candado` y `ocupado`); 30 por omisión, 0 = sin límite. Al pasar, la
+  tarea queda bloqueada diciendo quién lo ocupa, y reintentarla solo la verifica.
+- `max_min_paso`: minutos máximos de cada paso; al pasar, se corta y cuenta como fallo. 0 (por omisión) = sin límite.
 - Los nombres anteriores (`dirs`, `ctest`, `gui`) se siguen aceptando.
 
 Los comandos son los del propio proyecto. Por ejemplo, solo como referencia: `cargo build` y `cargo test` (Rust);

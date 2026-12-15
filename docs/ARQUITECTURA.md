@@ -55,6 +55,7 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
 |---|---|
 | Otra CLI de IA, sin escribir código | `flujo.cmd cli-agregar` (adaptador genérico de `adaptadores.py`) |
 | Otra CLI con herramientas y consumo a la vista | Un adaptador propio en `harness/ejecutores/adaptadores.py`, registrado en `ADAPTADORES` |
+| Otro tiempo límite | `harness/comun/tiempos.py` (tabla `TIEMPOS`); `revisar` lo muestra solo |
 | Otro tope o límite | `limites` en `config.json`; se aplica en `supervisor.py` (`_revisar_topes_del_dia`, `_vigilar_turno`) |
 | Otra pestaña o panel | `harness/interfaz/app.py` (lee la base y los registros; no decide nada) |
 | Otra columna en la auditoría | `harness/nucleo/auditoria.py` (`armar`) |

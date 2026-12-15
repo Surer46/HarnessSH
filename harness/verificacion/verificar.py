@@ -34,11 +34,13 @@ import subprocess
 import sys
 import time
 
-from harness.comun import ui
+from harness.comun import tiempos, ui
 
 LOGS = os.path.join(ui.DATOS, "logs")
 ESTADO = os.path.join(ui.DATOS, "estado")
 R, B = ui.RESET, ui.BOLD
+ESPERA = "verificacion.max_min_espera"  # cuánto se espera el turno; 0 = sin límite
+TOPE = "verificacion.max_min_paso"  # tiempo máximo de un paso; 0 (por omisión) = sin límite
 
 
 def ahora():
@@ -59,6 +61,23 @@ def ocupado(conf):
             if proc.lower() in lista:
                 return f"corre {proc}"
     return ""
+
+
+def quien_ocupa(conf):
+    """Los procesos de «ocupado» que corren, con su número, su hora y su comando: para saber a quién se esperó."""
+    nombres = [p.lower() for p in conf.get("ocupado") or []]
+    if not nombres or os.name != "nt":
+        return ""
+    ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { "
+          "'{0}|{1}|{2:HH:mm}|{3}' -f $_.Name,$_.ProcessId,$_.CreationDate,$_.CommandLine }")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    filas = [x.split("|", 3) for x in r.stdout.splitlines() if x.count("|") >= 3]
+    return "; ".join(f"PID {pid} desde las {hora}: {' '.join((orden or nombre).split())[:200]}"
+                     for nombre, pid, hora, orden in filas if any(n in nombre.lower() for n in nombres))[:800]
 
 
 def segundos_sin_uso():
@@ -85,7 +104,7 @@ class Bateria:
         self.logdir = os.path.join(LOGS, f"verificacion-{nombre}-{stamp}")
         self.vivo = os.path.join(ESTADO, f"verificacion-{nombre}.vivo.json")
         self.detener_path = os.path.join(ESTADO, f"verificacion-{nombre}.detener")
-        self.detenida = ""
+        self.detenida, self.sin_turno = "", ""
         os.makedirs(self.logdir, exist_ok=True)
         os.makedirs(ESTADO, exist_ok=True)
         self.env = dict(os.environ)
@@ -105,9 +124,11 @@ class Bateria:
             json.dump(data, f, ensure_ascii=False)
         ui.reemplazar(tmp, self.vivo, obligatorio=False)  # un latido perdido no detiene la batería
 
-    def esperar(self, motivo_fn, texto, tipo="pensando"):
-        """Espera mientras motivo_fn() devuelva texto, avisando una vez y latiendo cada pocos segundos."""
-        avisado = False
+    def esperar(self, motivo_fn, texto, tipo="pensando", tope=""):
+        """Espera mientras motivo_fn() devuelva texto, avisando una vez y latiendo cada pocos segundos. Con `tope` (una
+        clave de tiempos.py) se rinde al pasar ese tiempo y lo deja en self.sin_turno."""
+        avisado, t0 = False, time.time()
+        limite = tiempos.tiempo({"verificacion": self.conf}, tope) if tope else 0
         while True:
             motivo = motivo_fn()
             if not motivo:
@@ -121,6 +142,12 @@ class Bateria:
             if parar:  # también mientras espera turno o la PC sin tocar
                 self.detenida = parar
                 return
+            limite = tiempos.vivo(tope, limite) if tope else 0  # se lee cada vez: rige también para esta espera
+            if limite and time.time() - t0 > limite * 60:
+                quien = quien_ocupa(self.conf)
+                self.sin_turno = self.detenida = (f"no hubo turno en {limite:g} min ({tope}): {motivo}"
+                                                  + (f" · {quien}" if quien else ""))
+                return
             time.sleep(5)
 
     def paso(self, clave, cmd, resumen=None):
@@ -128,7 +155,7 @@ class Bateria:
         self.accion = clave
         self.latido()
         log = os.path.join(self.logdir, re.sub(r"[^\w.-]+", "_", clave) + ".log")
-        ini = ahora()
+        ini, t0, limite, cortado = ahora(), time.time(), tiempos.tiempo({"verificacion": self.conf}, TOPE), ""
         # Windows busca el programa en el PATH de este proceso, no en el de env: se resuelve aquí con el PATH ampliado.
         exe = shutil.which(cmd[0], path=self.env["PATH"])
         codigo = 127
@@ -143,11 +170,20 @@ class Bateria:
                     if motivo:  # estado/verificacion-<nombre>.detener o las 03:00 sin tiempo extra (en el principal)
                         self.detenida = motivo
                         ui.matar_arbol(proc)
+                    # Se lee cada vez: si el usuario lo cambia, rige también para el paso que ya corre.
+                    limite = tiempos.vivo(TOPE, limite)
+                    if limite and not motivo and time.time() - t0 > limite * 60:
+                        cortado = f"cortado: pasó de {limite:g} min ({TOPE})"
+                        ui.matar_arbol(proc)
+                        break
                     time.sleep(1)
-                codigo = proc.returncode
+                proc.wait()
+                codigo = proc.returncode or (1 if cortado else 0)
         with open(log, encoding="utf-8", errors="replace") as f:
             texto = f.read()
         extra = (resumen(texto) if resumen else "") if exe else f"no se encontró {cmd[0]}"
+        if cortado:
+            extra = cortado + (f" · {extra}" if extra else "")
         p = {"paso": clave, "codigo": codigo, "inicio": ini, "fin": ahora(), "resumen": extra,
              "log": os.path.relpath(log, ui.DATOS)}
         if codigo and exe:
@@ -295,7 +331,7 @@ def main():
     tomado, error = False, ""
     tras_arreglos = None
     try:
-        bat.esperar(lambda: ocupado(conf), "Esperando turno")
+        bat.esperar(lambda: ocupado(conf), "Esperando turno", tope=ESPERA)
         if candado and not bat.detenida:  # si se pidió parar mientras esperaba, no toma el candado
             with open(candado, "w", encoding="utf-8") as f:
                 f.write(f"orquestador {datetime.datetime.now():%Y-%m-%d %H:%M:%S}")
@@ -333,11 +369,11 @@ def main():
             if bat.detenida:
                 break
             bat.paso(t, comando(conf, "interfaz", prueba=t), res_pruebas)
-        espera = conf.get("sin_tocar_s", 210)
+        espera = tiempos.tiempo({"verificacion": conf}, "verificacion.sin_tocar_s")
         for t in args.sin_tocar:
             def falta():
                 s = segundos_sin_uso()
-                return "" if s is None or s >= espera else f"PC usada hace {int(s)} s (hacen falta {espera} s)"
+                return "" if s is None or s >= espera else f"PC usada hace {int(s)} s (hacen falta {espera:g} s)"
             bat.esperar(falta, f"{t} espera la PC sin tocar")
             if bat.detenida:
                 break
@@ -360,7 +396,7 @@ def main():
         error = f"detenida: {bat.detenida}"
         print(f"{ui.c('aviso')}⏹ Detenida: {bat.detenida}{R}")
     ok = len(bat.pasos) == total and all(p["codigo"] == 0 for p in bat.pasos)
-    estado = {"nombre": args.nombre, "repo": repo, "ok": ok, "error": error, "pasos": bat.pasos, "total": total,
+    estado = {"nombre": args.nombre, "repo": repo, "ok": ok, "error": error, "pasos": bat.pasos, "total": total, "sin_turno": bat.sin_turno,
               "logs": os.path.relpath(bat.logdir, ui.DATOS), "fin": datetime.datetime.now().isoformat(timespec="seconds")}
     if tras_arreglos is not None:
         estado["sin_seguimiento_tras_arreglos"] = tras_arreglos

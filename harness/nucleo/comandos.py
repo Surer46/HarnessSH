@@ -16,7 +16,7 @@ from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
 from harness.nucleo.lecciones import decidir_leccion, listar_lecciones
-from harness.nucleo.supervisor import DUDA, Supervisor
+from harness.nucleo.supervisor import DUDA, SIN_TURNO, Supervisor
 from harness.nucleo.tareas import encolar, leer_tarea_md, nombres_ejecutores, resolver_ejecutor
 
 
@@ -311,7 +311,8 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
     limites = cfg.get("limites") or {}
     hechos = int(base.meta(f"reintentos:{tid}") or 0)
     tope = int(limites.get("reintentos_orquestador", 2) or 0)
-    respuesta = (t.get("nota") or "").startswith(DUDA)  # contestar una duda no es corregir un error propio: no cuenta
+    # Contestar una duda o volver a verificar algo que no tuvo turno no es corregir un error propio: no cuenta.
+    respuesta = (t.get("nota") or "").startswith((DUDA, SIN_TURNO))
     if quien == "orquestador" and tope and hechos >= tope and not respuesta:
         raise ValueError(f"{tid} ya se reintentó {hechos} veces por el orquestador (tope "
                          "limites.reintentos_orquestador): ahora decide el usuario (tecla r en la interfaz)")
@@ -320,6 +321,8 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
     repo = os.path.abspath(cfg.get("repo") or ".")
     cambio = {"estado": "pendiente", "asignada": None, "max_intentos": (t.get("intentos") or 0) + nuevos,
               "nota": f"reintento ({quien}): {motivo}"}
+    if prompt or desde_cero:  # hay trabajo nuevo que hacer: no basta con verificar
+        base.borrar_meta(f"solo_verificar:{tid}")
     if prompt:
         cambio["descripcion"] = prompt
     if desde_cero and t.get("rama"):

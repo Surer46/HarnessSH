@@ -353,6 +353,12 @@ class AdaptadorOpenCode(Adaptador):
             if st.get("status") == "error" and "Permission denied" in str(st.get("error", "")):
                 out.append({"t": "negado", "id": part.get("id"), "motivo": str((st.get("input") or {}).get("command", ""))})
             out.append({"t": "tool_fin", "id": part.get("id")})
+            # Un comando que pasa su «timeout» no se corta: OpenCode lo deja en segundo plano y lo da por «completed».
+            meta = (st.get("metadata") or {}).get("metadata") or {}
+            if meta.get("status") == "running" and meta.get("pid"):
+                out.append({"t": "en_fondo", "id": part.get("id"), "pid": meta["pid"],
+                            "inicio": ((st.get("time") or {}).get("start") or ev.get("timestamp") or 0) / 1000,
+                            "desc": str((st.get("input") or {}).get("command", ""))})
         elif t == "text" and part.get("text"):
             out += [{"t": "texto", "delta": part["text"]}, {"t": "texto_fin"}]
         elif t == "step_finish":

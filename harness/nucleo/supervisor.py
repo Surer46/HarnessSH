@@ -37,7 +37,7 @@ config.json -> "supervisor" (todo opcional):
   "ejecutores": [{"nombre": "Gemini", "cli": "gemini", "modelo": "...", "esfuerzo": "...", "proveedor": "..."}, ...]
                 (por omisión, uno por cada CLI de "ejecutores"; los del mismo «proveedor» comparten la cuota)
   "max_intentos": 3          1 intento + 2 reintentos
-  "max_min_tarea": 60        tiempo máximo de un intento; al vencer, se detiene limpio
+  "max_min_tarea": 60        tiempo máximo de un intento; al vencer, se detiene limpio (0 = sin límite)
   "rama_base": "main"        de dónde sale la rama de cada tarea (tarea/<id>)
   "worktrees": "<carpeta>"   dónde van los worktrees (por omisión, <repo>-wt junto al repo)
   "detener_si_vacio": true   sin tareas pendientes ni en curso, el supervisor termina
@@ -61,6 +61,7 @@ config.json -> "limites" (topes en código; los agentes no los pueden cambiar: c
                                   un hook la niega antes). 0 = sin límite.
   "max_min_comando": 10           un comando de shell del ejecutor que pasa este tiempo se corta solo (la CLI sigue su
                                   turno); 0 = sin límite.
+Todos los tiempos límite, con su valor por omisión: harness/comun/tiempos.py.
 Un intento sin consumo informado cuenta como 0 para los topes: el harness lo marca «no reportado» y no lo inventa.
 """
 import datetime
@@ -74,7 +75,7 @@ import sys
 import threading
 import time
 
-from harness.comun import rutas, ui
+from harness.comun import rutas, tiempos, ui
 from harness.ejecutores.adaptadores import adaptador
 from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
@@ -87,6 +88,7 @@ from harness.nucleo.tareas import (INSTRUCCION_ENTREGA, NADA, duda_de, encolar, 
 PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "falso": "falso"}
 
 
+SIN_TURNO = "sin turno para verificar: "  # así empieza la nota de una tarea hecha que no se pudo probar
 DUDA = "DUDA del ejecutor: "  # así empieza la nota de una tarea que se paró por una duda
 ARRANQUE_FALLIDO_S = 20  # un fallo sin consumo ni cambios en menos de esto es de configuración
 
@@ -163,11 +165,11 @@ class Supervisor:
         self.repo = os.path.abspath(self.cfg.get("repo") or ".")
         sup = self.cfg.get("supervisor") or {}
         self.max_intentos = int(sup.get("max_intentos", 3))
-        self.max_seg = float(sup.get("max_min_tarea", 60)) * 60
+        self.max_seg = tiempos.tiempo(self.cfg, "supervisor.max_min_tarea") * 60  # 0 = sin límite
         self.rama_base = sup.get("rama_base") or self.cfg.get("rama_principal") or "main"
         self.wt_dir = os.path.abspath(sup.get("worktrees") or (self.repo.rstrip("\\/") + "-wt"))
         self.detener_si_vacio = sup.get("detener_si_vacio", True)
-        self.espera_cuota = float(sup.get("espera_cuota_min", 60)) * 60
+        self.espera_cuota = tiempos.tiempo(self.cfg, "supervisor.espera_cuota_min") * 60
         self.respaldo = sup.get("respaldo") or {}
         self.duda_detiene = sup.get("duda_detiene", True)
         self.db.compartidos = publicar.compartidos(self.cfg)
@@ -186,7 +188,8 @@ class Supervisor:
         self.rol = (self.cfg.get("rol") or "principal").lower()
         coord = self.cfg.get("coordinacion") or {}
         self.remoto = coord.get("remoto") or "origin"
-        self.intervalo = float(coord.get("intervalo_s", 120))
+        self.intervalo = tiempos.tiempo(self.cfg, "coordinacion.intervalo_s")
+        self.plazo_satelite = tiempos.plazo_satelite(self.cfg) * 60  # 0 = sin límite
         self.esperar_tareas = bool(coord.get("esperar", self.rol == "satelite"))
         self.mi_nombre = (self.cfg.get("satelite") or {}).get("nombre", "") if self.rol == "satelite" else "principal"
         confs = list(confs) + [{"nombre": x["nombre"], "cli": "satelite"} for x in satelites_de(self.cfg)]
@@ -585,8 +588,7 @@ class Supervisor:
 
     def _componer_prompt(self, s, tarea, n, wt=""):
         if tarea["tipo"] == "comando":  # el mecánico no lee instrucciones: recibe los pasos
-            return json.dumps({"tarea": tarea["id"], "pasos": tarea["pasos"], "timeout_s": self.max_seg},
-                              ensure_ascii=False)
+            return json.dumps({"tarea": tarea["id"], "pasos": tarea["pasos"]}, ensure_ascii=False)
         partes = [f"TAREA: {tarea['id']}", f"# {tarea['titulo']}"]
         for dep in tarea.get("depende") or []:  # lo que ya corrió el mecánico, resumido: la IA no repite comandos
             d = self.db.tarea(dep) or {"titulo": "?", "estado": "?"}
@@ -776,11 +778,11 @@ class Supervisor:
         res = canal.leer_json(s.nombre, f"resultados/{tid}.json")
         if not res or res.get("intento", 0) < (s.tarea.get("intentos") or 1):
             espera = float(self.db.meta(f"espera_remota:{tid}") or 0)
-            limite = max(s.inicio, espera) + self.max_seg * 2  # plazo medido con el reloj del principal
-            if time.time() > limite:
+            # El plazo se mide con el reloj del principal.
+            if self.plazo_satelite and time.time() > max(s.inicio, espera) + self.plazo_satelite:
                 self.db.cerrar_intento(s.intento, "SIN_RESPUESTA")
                 self.db.actualizar(tid, estado="bloqueada", asignada=None,
-                                   nota=f"sin respuesta de {s.nombre} en {self.max_seg * 2 / 60:.0f} min")
+                                   nota=f"sin respuesta de {s.nombre} en {self.plazo_satelite / 60:g} min")
                 self._ev("bloqueo", f"{tid}: {s.nombre} no respondió a tiempo; pasa a «Para ti» (se puede reasignar)",
                          tid, s.nombre)
                 self._liberar(s)
@@ -974,6 +976,11 @@ class Supervisor:
             self.db.actualizar(tarea["id"], estado="bloqueada", nota=f"No se pudo preparar el worktree: {e}")
             self._ev("bloqueo", f"{tarea['id']}: no se pudo preparar el worktree ({e})", tarea["id"], s.nombre)
             return
+        if self.db.meta(f"solo_verificar:{tarea['id']}"):
+            self.db.borrar_meta(f"solo_verificar:{tarea['id']}")
+            if n > 1 and any(self._avance(wt, tarea["id"])):
+                self._lanzar_verificacion(s, tarea, wt, rama)
+                return
         texto = self._componer_prompt(s, tarea, n, wt)
         self._aviso_costo(s, tarea, texto)
         prompt, h = self._archivar_prompt(s, tarea, n, texto)
@@ -1000,6 +1007,19 @@ class Supervisor:
         self._guardar_slot(s)
         self._ev("lanzado", f"{s.nombre} toma {tarea['id']} (intento {n}/{self.max_intentos}): {tarea['titulo']}",
                  tarea["id"], s.nombre)
+
+    def _lanzar_verificacion(self, s, tarea, wt, rama):
+        """La tarea ya está hecha y solo le faltaban las pruebas (no hubo turno): se verifica, sin llamar a la IA."""
+        previo = next((i for i in reversed(self.db.intentos(tarea["id"])) if i.get("cambios")), {})
+        cero = dict.fromkeys(("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens"), 0)
+        s.intento = self.db.nuevo_intento(tarea["id"], s.nombre, s.cli, "", "", "", previo.get("prompt") or "", "")
+        self.db.cerrar_intento(s.intento, "SUCCESS", cero, 0, previo.get("cambios"))
+        if previo.get("entrega"):
+            self.db.poner_entrega(s.intento, previo["entrega"])
+        self.db.actualizar(tarea["id"], asignada=s.nombre, rama=rama)
+        s.tarea, s.log, s.inicio, s.worktree, s.parada = self.db.tarea(tarea["id"]), "", time.time(), wt, None
+        self._ev("lanzado", f"{tarea['id']}: ya estaba hecha; solo se verifica, sin llamar a la IA", tarea["id"], s.nombre)
+        self._verificar(s)
 
     def _aviso_costo(self, s, tarea, texto):
         """Avisa (no frena) si la tarea se ve cara para lo que le queda al ejecutor: imágenes de más para la muestra
@@ -1034,8 +1054,8 @@ class Supervisor:
                     self._ev("limite", f"{s.nombre}: {s.tarea['id']} llegó al {motivo}; se detiene", s.tarea["id"],
                              s.nombre)
                     return
-            if time.time() - s.inicio > self.max_seg and s.fase != "deteniendo":
-                self.detener(s, f"tiempo máximo de {self.max_seg / 60:.0f} min", "tiempo")
+            if self.max_seg and time.time() - s.inicio > self.max_seg and s.fase != "deteniendo":
+                self.detener(s, f"tiempo máximo de {self.max_seg / 60:g} min", "tiempo")
                 self._ev("limite", f"{s.nombre}: {s.tarea['id']} superó el tiempo máximo; se detiene", s.tarea["id"],
                          s.nombre)
             return
@@ -1178,6 +1198,19 @@ class Supervisor:
             self._liberar(s)
             return
         est = self._json(os.path.join(self.estado_dir, f"verificacion-{s.verif_nombre}.json"))
+        if est.get("sin_turno"):
+            # Las pruebas no llegaron a correr: no es un fallo del ejecutor. El trabajo queda guardado y, al reintentar,
+            # solo se verifica (sin otro turno de IA).
+            tid, t = s.tarea["id"], self.db.tarea(s.tarea["id"])
+            self.db.poner_verificacion(s.intento, f"SIN TURNO: {est['sin_turno']}")
+            if s.cli != "satelite":
+                self.db.poner_meta(f"solo_verificar:{tid}", "1")
+            self.db.actualizar(tid, estado="bloqueada", asignada=None, nota=SIN_TURNO + est["sin_turno"],
+                               max_intentos=(t.get("max_intentos") or self.max_intentos) + 1)
+            self._ev("bloqueo", f"{tid}: {SIN_TURNO}{est['sin_turno']}. El trabajo está hecho: cierra lo que ocupa el "
+                                f"turno y «flujo.cmd reintentar {tid}» la verifica sin gastar IA", tid, s.nombre)
+            self._liberar(s)
+            return
         resumen = self._resumen_verificacion(est, s.verif.returncode)
         self.db.poner_verificacion(s.intento, resumen)
         previas = self.db.meta(f"cambios_ej:{s.intento}")

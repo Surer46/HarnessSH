@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import time
 
+from harness.comun import tiempos, ui
+
 ESQUEMA = 1
 PREFIJO = "flujo/coord/"
 
@@ -25,7 +27,8 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-") or "x"
 
 
-def _git(cwd, *args, timeout=120):
+def _git(cwd, *args, timeout=None):
+    timeout = timeout or tiempos.tiempo(ui.load_config(), "coordinacion.max_s_git")
     try:
         r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=timeout)
@@ -91,7 +94,7 @@ class Canal:
     def hay_cambios(self):
         """¿Cambió algo en el remoto desde la última vez? Un «ls-remote»: no baja nada."""
         cod, out = _git(self.repo, "ls-remote", self.remoto, f"refs/heads/{PREFIJO}*", "refs/heads/tarea/*",
-                        "refs/heads/main", timeout=60)
+                        "refs/heads/main")
         if cod:
             return False
         firma = out.strip()

@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 
-from harness.comun import estilo, ui
+from harness.comun import estilo, tiempos, ui
 from harness.ejecutores import adaptadores
 from harness.ejecutores.adaptadores import (  # noqa: F401  (se reexportan: los usan la interfaz y las pruebas)
     ADAPTADORES, IMAGENES, adaptador, clis_disponibles)
@@ -356,7 +356,7 @@ def footer(ok, status, code, duration, tools, usage, resp_rel, diff=None, negado
 def nuevo_acc(conv=""):
     return {"conv_id": conv, "status": "SIN_RESULTADO", "response": "", "usage": {}, "duration": 0.0, "tools": 0,
             "diff": {}, "snap": {}, "edits": {}, "descs": {}, "negados": [], "base": {}, "fondo": {},
-            "comandos": {}, "cortados": []}
+            "comandos": {}, "en_fondo": {}, "cortados": []}
 
 
 # Guardián de comandos colgados («limites.max_min_comando» de config.json; 0 = sin límite). Un comando de shell del
@@ -366,6 +366,9 @@ MAX_MIN_COMANDO = 10
 
 
 def vigilar_comandos(acc, scr):
+    global MAX_MIN_COMANDO
+    if acc["comandos"] or acc["en_fondo"]:  # si el usuario lo cambia a mitad del turno, rige también para lo que ya corre
+        MAX_MIN_COMANDO = tiempos.vivo("limites.max_min_comando", MAX_MIN_COMANDO)
     if not MAX_MIN_COMANDO or "proc" not in acc:
         return
     ahora = time.time()
@@ -385,6 +388,18 @@ def vigilar_comandos(acc, scr):
             scr.set("comando", f"Deteniendo: {motivo}")
             ui.matar_arbol(acc["proc"])
             return
+    for cid, (inicio, desc, pid) in list(acc["en_fondo"].items()):
+        if ahora - inicio >= MAX_MIN_COMANDO * 60:
+            cortar_en_fondo(acc, scr, cid, f"comando en segundo plano más de {MAX_MIN_COMANDO:g} min: {fit(desc, 80)}")
+
+
+def cortar_en_fondo(acc, scr, cid, motivo):
+    """Corta un comando que la CLI dejó en segundo plano (un Godot sin «quit» retuvo media hora las pruebas de otra
+    tarea, SXGPC 2026-12-15). Si ya había terminado solo, no hay nada que contar."""
+    inicio, _, pid = acc["en_fondo"].pop(cid)
+    if ui.matar_pid(pid, inicio):
+        acc["cortados"].append(motivo)
+        scr.line(f"  {ui.c('aviso')}⏹ Cortado{R}  {ui.c('texto')}{motivo}{R}")
 
 
 # ----------------------------------------------------------------------------------------------- medición de cambios
@@ -572,6 +587,8 @@ def procesar(ad, ev, scr, acc):
                 acc["raw"].write(json.dumps(ev_diff, ensure_ascii=False) + "\n")
                 record_diff(scr, acc, ev_diff)
             scr.set("pensando", "Pensando")
+        elif t == "en_fondo":
+            acc["en_fondo"][n["id"]] = (n["inicio"], n["desc"], n["pid"])
         elif t == "negado":
             que = acc["descs"].get(n["id"], "herramienta")
             acc["negados"].append({"accion": que, "motivo": n.get("motivo", "")})
@@ -708,7 +725,7 @@ def main():
     adaptadores.LIMITE_IMAGENES = int((cfg.get("limites") or {}).get("imagenes_por_turno",
                                                                       adaptadores.LIMITE_IMAGENES) or 0)
     global MAX_MIN_COMANDO
-    MAX_MIN_COMANDO = float((cfg.get("limites") or {}).get("max_min_comando", MAX_MIN_COMANDO) or 0)
+    MAX_MIN_COMANDO = tiempos.tiempo(cfg, "limites.max_min_comando")
     repo = os.path.abspath(args.repo) if args.repo else cfg.get("repo", "")
     REPO_PREFIX = repo
     ui.init_terminal()
@@ -827,6 +844,8 @@ def main():
             acc["status"] = "INTERRUMPIDO"
             ui.matar_arbol(proc)
             proc.wait()
+    for cid, (_, desc, _) in list(acc["en_fondo"].items()):  # nada del turno queda corriendo después del turno
+        cortar_en_fondo(acc, scr, cid, f"comando que seguía en segundo plano al terminar el turno: {fit(desc, 80)}")
     if acc.get("detener"):
         acc["status"] = "DETENIDO"
         acc["response"] = (acc["response"] + "\n\n" if acc["response"] else "") + f"Detenido: {acc['detener']}."

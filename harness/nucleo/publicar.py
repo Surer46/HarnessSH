@@ -27,7 +27,7 @@ import os
 import shutil
 import subprocess
 
-from harness.comun import rutas, ui
+from harness.comun import rutas, tiempos, ui
 
 POR_OMISION = {"activo": False, "remoto": "origin", "rama": "main", "incluir_registros": True,
                "verificar_integracion": True, "union": ["*.md", "*.txt"], "avanzar_local": False}
@@ -97,7 +97,8 @@ def compartidos(cfg):
     return tuple(p.get("union") or ()) if p["activo"] else ()
 
 
-def _git(cwd, *args, timeout=180):
+def _git(cwd, *args, timeout=None):
+    timeout = timeout or tiempos.tiempo(ui.load_config(), "publicar.max_s_git")
     try:
         r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=timeout)

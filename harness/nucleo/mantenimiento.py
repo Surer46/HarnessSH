@@ -18,7 +18,7 @@ import shutil
 import sys
 import time
 
-from harness.comun import ui
+from harness.comun import tiempos, ui
 
 VIVO_VIEJO = 60  # segundos sin actualizarse para dar por muerto un progreso en vivo
 
@@ -180,6 +180,11 @@ def revisar():
     if usa_mecanico and not (cfg.get("mecanico") or {}).get("permitidos"):
         linea("aviso", "el mecánico corre comandos con tus permisos y solo una lista mínima de prohibidos: define "
                        "«mecanico.permitidos» para negar todo lo que no esté en ella")
+    for clave, valor in tiempos.malos(cfg):
+        linea("mal", f"{clave}: {json.dumps(valor, ensure_ascii=False)} no es un tiempo válido; rige el de por omisión")
+    linea("ok", "tiempos límite (se cambian en config.json, sin cerrar nada):")
+    for renglon in tiempos.lista(cfg):
+        print(f"      {ui.c('tenue')}{renglon}{R}")
     est = os.path.join(ui.DATOS, "estado")
     for path in glob.glob(os.path.join(est, "*.vivo.json")):
         viejo = time.time() - os.path.getmtime(path) > VIVO_VIEJO
