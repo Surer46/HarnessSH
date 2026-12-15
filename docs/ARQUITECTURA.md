@@ -31,7 +31,7 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   ├── harness/verificacion/verificar.py    la batería del proyecto (otro proceso)
   │
   ├── harness/hooks/limite_lecturas.py     hook de Claude Code: corta la muestra de imágenes
-  ├── harness/hooks/orquestador.py         hook de fin de turno y «esperar»: el orquestador no se detiene solo
+  ├── harness/hooks/orquestador.py         despertador y fin de turno: al orquestador se le llama solo con algo suyo
   │
   └── harness/comun/                       ui.py (configuración, paleta, horario), estilo.py (dibujo), rutas.py
 ```

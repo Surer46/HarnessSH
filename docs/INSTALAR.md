@@ -55,9 +55,10 @@ escribe código de producción.
 5. **Abrir la interfaz** en una pestaña que el usuario pueda ver: `& '<proyecto>\flujo\flujo.cmd'`.
 6. **Registrar a los ejecutores:** `flujo.cmd ejecutor-agregar <nombre> --cli <cli>`, o la tecla `n` en la interfaz.
 7. **Orquestador autónomo:** `flujo.cmd orquestador --instalar --carpeta <carpeta donde corre su sesión de Claude
-   Code>`. Deja el hook de fin de turno que no lo deja detenerse ni preguntar mientras haya trabajo suyo (ver «El
-   orquestador no se detiene solo» en `flujo-autonomo.md`). Sin él, puede pararse a preguntar si revisa las
-   auditorías.
+   Code>`. Deja dos hooks: uno que lo despierta cuando una tarea queda por revisar o bloqueada, y otro que, si queda
+   algo suyo al terminar su turno, no lo deja detenerse a preguntar. Con la cola vacía o mientras el supervisor
+   trabaja, no se le llama. Ver «El orquestador: se le llama solo cuando hay algo suyo» en `flujo-autonomo.md`. Si
+   ya estaba instalado de una versión anterior, se vuelve a correr para que quede el despertador.
 
 Todo lo del proyecto (configuración, base, estado, logs y uso) queda dentro de esa carpeta `flujo\`. Para quitarlo,
 basta con borrarla.
@@ -318,5 +319,5 @@ publica en el repositorio.
 2. Leer `flujo-autonomo.md` (el ciclo de una tarea) y las reglas del proyecto (`AGENTS.md` o equivalente).
 3. Abrir la interfaz (`flujo.cmd`) y correr `flujo.cmd pendientes`.
 4. Escribir las primeras tareas en `entrada/`: el harness las lanza solo.
-5. Dejar `flujo.cmd esperar` en segundo plano: despierta al orquestador cuando haya algo suyo. Revisar, dar veredictos
+5. Con los hooks del orquestador instalados, nada más: se le despierta cuando hay algo suyo. Revisar, dar veredictos
    y planear lo siguiente va sin preguntar al usuario.

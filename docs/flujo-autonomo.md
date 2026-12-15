@@ -78,22 +78,20 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
 **A mano:** `flujo.cmd ejecutor --cli <cli> --bloque <B> --prompt <archivo>` corre un turno suelto y `flujo.cmd
 verificar` una batería suelta. Sirve para probar una CLI; el trabajo del proyecto va siempre por el ciclo de arriba.
 
-## El orquestador no se detiene solo
+## El orquestador: se le llama solo cuando hay algo suyo
 
-Lo que en la 1.4.2 hacían `no_parar.py` y `avisar_fin.py`, adaptado al supervisor (`harness/hooks/orquestador.py`):
+Lo suyo es una auditoría por revisar o una tarea que terminó bloqueada. Con la cola vacía o mientras el supervisor
+trabaja, no se le llama. Lo instala una vez por proyecto `flujo.cmd orquestador --instalar --carpeta <carpeta de su
+sesión>` (`harness/hooks/orquestador.py`, lo mismo que hacían `no_parar.py` y `avisar_fin.py` en la 1.4.2):
 
-- **Hook de fin de turno** (`flujo.cmd orquestador --instalar --carpeta <carpeta de su sesión>`, una vez por
-  proyecto). Al terminar cada turno, mira la base:
-  - si hay algo suyo (por revisar, una bloqueada nueva, la cola vacía), no lo deja terminar y le dice qué hacer, sin
-    preguntar al usuario;
-  - si el supervisor trabaja y no hay nada suyo, lo deja terminar solo si ya dejó corriendo `flujo.cmd esperar`;
-  - si hay tareas en cola y el supervisor no corre, le pide abrirlo.
-
-  Nunca lo retiene con pausa, en el horario de cierre ni en la segunda vuelta (lo que queda es del usuario y ya lo
-  dijo). Una bloqueada se le avisa una vez: si su decisión es del usuario, no lo retiene turno tras turno.
-- **Despertar:** `flujo.cmd esperar` en segundo plano. Termina cuando hay trabajo para el orquestador (o pausa) y su
-  salida lo resume: la sesión se despierta y sigue.
-- `flujo.cmd revisar` avisa si la sesión del orquestador no tiene el hook.
+- **Despertador** (hook en segundo plano, sin gastar tokens): con trabajo en curso, espera. Cuando una tarea queda
+  por revisar o bloqueada, despierta a la sesión del orquestador con el aviso. Sin trabajo en curso no hace nada, y
+  hay uno a la vez.
+- **Fin de turno:** si al terminar su turno queda algo suyo, no lo deja terminar y le dice qué hacer, sin preguntar
+  al usuario. Si no queda nada suyo, termina. Nunca lo retiene con pausa, en el horario de cierre ni en la segunda
+  vuelta (lo que queda es del usuario y ya lo dijo). Una bloqueada se le avisa una vez.
+- **Sin los hooks** (otra herramienta), `flujo.cmd esperar` en segundo plano hace lo del despertador.
+- `flujo.cmd revisar` avisa si la sesión del orquestador no tiene los dos hooks.
 
 ## La interfaz
 

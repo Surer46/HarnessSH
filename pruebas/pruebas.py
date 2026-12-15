@@ -1074,9 +1074,10 @@ def prueba_cuota_por_proveedor_espera_y_sigue_sola():
 
 
 def prueba_orquestador_autonomo_hook_y_esperar():
-    """El hook de fin de turno no deja que el orquestador se detenga (ni pregunte) mientras haya algo suyo, lo deja ir
-    con pausa, en la segunda vuelta o si ya dejó «esperar» corriendo; «esperar» termina cuando llega algo suyo; el
-    instalador deja el hook sin tocar lo demás y sin duplicarlo."""
+    """Al orquestador se le llama solo cuando hay algo suyo (una auditoría por revisar, una tarea que terminó
+    bloqueada): el hook de fin de turno lo retiene entonces, y nunca con la cola vacía ni mientras el supervisor
+    trabaja. El despertador asíncrono espera sin gastar tokens y lo despierta (código 2) cuando una tarea termina; sin
+    trabajo en curso, o con otro esperando, no hace nada. El instalador deja los dos hooks sin tocar lo demás."""
     base = copia()
     try:
         sys.path.insert(0, RAIZ)
@@ -1084,10 +1085,10 @@ def prueba_orquestador_autonomo_hook_y_esperar():
         repo = os.path.join(base, "repo")
         subprocess.run(["git", "init", "-q", repo], check=True, capture_output=True)
         config(base, lambda c: c.update(repo=repo))
-        env = dict(ENV, FLUJO_DATOS=base)
+        script = os.path.join(base, "flujo.py")
 
-        def hook(evento=None):
-            r = subprocess.run(py(os.path.join(base, "flujo.py"), "hook-orquestador", "--datos", base), cwd=repo, env=ENV,
+        def hook(evento=None, *extra):
+            r = subprocess.run(py(script, "hook-orquestador", *extra, "--datos", base), cwd=repo, env=ENV,
                                input=json.dumps(evento or {"hook_event_name": "Stop"}), capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=60)
             assert r.returncode == 0, r.stderr
@@ -1095,7 +1096,9 @@ def prueba_orquestador_autonomo_hook_y_esperar():
 
         assert hook() == ""  # sin base todavía: nada que hacer
         b = dbmod.abrir(base)
+        assert hook() == ""  # cola vacía: no se le llama
         t1 = b.agregar("Uno", "x")
+        assert hook() == ""  # una tarea en cola o corriendo: tampoco
         b.actualizar(t1, estado="por_revisar")
         razon = hook()
         assert "sin preguntar" in razon and t1 in razon and "veredicto" in razon, razon
@@ -1104,29 +1107,36 @@ def prueba_orquestador_autonomo_hook_y_esperar():
         assert hook() == ""
         os.remove(os.path.join(base, "estado", "PAUSA"))
         b.actualizar(t1, estado="aceptada")
-        t2 = b.agregar("Dos", "y")  # en cola, sin supervisor corriendo
-        assert "supervisor no está corriendo" in hook()
-        b.poner_meta("supervisor_latido", time.time())
-        assert "flujo.cmd esperar" in hook()  # trabaja, pero nada lo despertaría
-        json.dump({"pid": 1, "latido": time.time()}, open(os.path.join(base, "estado", "esperando.json"), "w"))
-        assert hook() == ""  # trabaja y «esperar» lo despertará
-        os.remove(os.path.join(base, "estado", "esperando.json"))
+        assert hook() == ""  # todo cerrado: no se le llama para planear
+        t2 = b.agregar("Dos", "y")
         b.actualizar(t2, estado="bloqueada", nota="algo")
         assert t2 in hook()
-        assert hook() == "" or t2 not in hook()  # una bloqueada se avisa una vez
-        # «esperar» termina cuando aparece algo para el orquestador.
+        assert hook() == ""  # una bloqueada se avisa una vez
+        # Despertador: sin trabajo en curso no espera ni despierta.
+        desp = lambda: subprocess.Popen(py(script, "hook-orquestador", "--despertar", "--datos", base), cwd=repo,  # noqa: E731
+                                        env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, encoding="utf-8", errors="replace")
+        p = desp()
+        p.communicate("{}", timeout=30)
+        assert p.returncode == 0
+        # Con trabajo en curso, espera y despierta cuando la tarea termina.
         t3 = b.agregar("Tres", "z")
-        b.poner_meta("supervisor_latido", time.time())
-        p = subprocess.Popen(py("flujo.py", "esperar", "--max-min", "1"), cwd=base, env=env, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        b.actualizar(t3, estado="corriendo")
+        p = desp()
+        p.stdin.write("{}")
+        p.stdin.close()
         time.sleep(3)
         assert p.poll() is None and os.path.exists(os.path.join(base, "estado", "esperando.json"))
+        otro = desp()  # ya hay uno esperando: este termina enseguida
+        otro.communicate("{}", timeout=30)
+        assert otro.returncode == 0
         b.actualizar(t3, estado="por_revisar")
-        out, _ = p.communicate(timeout=30)
-        assert p.returncode == 0 and "Hay trabajo para el orquestador" in out and t3 in out, out
+        p.wait(timeout=30)
+        err = p.stderr.read()
+        assert p.returncode == 2 and t3 in err and "sin preguntar" in err, (p.returncode, err)
         assert not os.path.exists(os.path.join(base, "estado", "esperando.json"))
         b.cerrar()
-        # Instalador: conserva lo que había, no duplica y saca el archivo de git.
+        # Instalador: conserva lo que había, deja los dos hooks una sola vez y saca el archivo de git.
         ses = os.path.join(base, "sesion")
         subprocess.run(["git", "init", "-q", ses], check=True, capture_output=True)
         os.makedirs(os.path.join(ses, ".claude"))
@@ -1137,9 +1147,11 @@ def prueba_orquestador_autonomo_hook_y_esperar():
             cod, out = correr(base, "flujo.py", "orquestador", "--instalar", "--carpeta", ses)
             assert cod == 0 and "Hook del orquestador" in out, out
         a = json.load(open(os.path.join(ses, ".claude", "settings.local.json"), encoding="utf-8"))
-        cmds = [h["command"] for g in a["hooks"]["Stop"] for h in g["hooks"]]
-        assert a["permissions"] == {"allow": ["Bash(ls)"]} and cmds[0] == "echo otro", a
-        assert sum("hook-orquestador" in c for c in cmds) == 1, cmds
+        stop = [h["command"] for g in a["hooks"]["Stop"] for h in g["hooks"]]
+        post = [h for g in a["hooks"]["PostToolUse"] for h in g["hooks"]]
+        assert a["permissions"] == {"allow": ["Bash(ls)"]} and stop[0] == "echo otro", a
+        assert sum("hook-orquestador" in c for c in stop) == 1 and len(post) == 1, a["hooks"]
+        assert post[0]["asyncRewake"] is True and "--despertar" in post[0]["command"], post
         assert "/.claude/settings.local.json" in open(os.path.join(ses, ".git", "info", "exclude")).read()
         cod, out = correr(base, "flujo.py", "revisar")
         assert "orquestador autónomo: hook en" in out, out
