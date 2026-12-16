@@ -131,7 +131,8 @@ def preparar_demo(d=None):
         ("Cambio que rompe las pruebas", "FALSO: segundos 8\nFALSO: rompe src/roto.py", ["src/roto.py"]),
         ("CLI que falla y no informa consumo", "FALSO: segundos 6\nFALSO: falla\nFALSO: sin-uso", ["docs/"]),
     ]:
-        base.agregar(titulo, desc, arch)
+        # «Impuestos» toca el mismo archivo que «Redondeo»: parte de su rama en vez de esperar el veredicto.
+        base.agregar(titulo, desc, arch, depende=["T001"] if titulo.startswith("Impuestos") else ())
     base.cerrar()
     return d
 

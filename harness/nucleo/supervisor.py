@@ -203,6 +203,7 @@ class Supervisor:
         self.lock = threading.RLock()
         self.terminado = False
         self.motivo_fin = ""
+        self._ult_publicar, self._hilo_publicar = 0.0, None
         self._hilo = None
         self._parar = threading.Event()
         self.estado_dir = os.path.join(self.datos, "estado")
@@ -269,9 +270,32 @@ class Supervisor:
         self.db.poner_meta("pausa_motivo", motivo)
         self._ev("pausa", f"En pausa: {motivo}. Lo que está en curso termina; no se lanza nada nuevo.")
 
+    def _retomar_publicaciones(self):
+        """Una aceptada cuyo «veredicto» murió antes de terminar de subirla se publica aquí, en otro hilo (corre pruebas)."""
+        if time.time() - self._ult_publicar < 5 or (self._hilo_publicar and self._hilo_publicar.is_alive()):
+            return
+        self._ult_publicar = time.time()
+        from harness.nucleo import comandos
+        cortadas = comandos.publicaciones_cortadas(self.db)
+        if not cortadas:
+            return
+
+        def trabajo():
+            for tid in cortadas:
+                self._ev("publicando", f"{tid}: su publicación se había cortado; se retoma", tid)
+                try:
+                    comandos.publicar_tarea(self.db, self.cfg, tid)
+                except Exception as e:
+                    self._ev("error", f"{tid}: no se pudo retomar su publicación ({type(e).__name__}: {e})", tid)
+        self._hilo_publicar = threading.Thread(target=trabajo, daemon=True)
+        self._hilo_publicar.start()
+
     def hay_trabajo_nuevo(self):
         """Con el supervisor detenido (cola vacía o pausa): ¿apareció algo que lanzar? Una tarea en cola (un veredicto
         «corrige» o un «reintentar» desde la terminal), un .md en entrada/, y sin pausa ni tope del día."""
+        from harness.nucleo import comandos
+        if comandos.publicaciones_cortadas(self.db):
+            return True
         if self.pausado or self.tope_dia_alcanzado():
             return False
         quietas = self.db.detenidas()
@@ -454,6 +478,7 @@ class Supervisor:
                     self._vigilar_verificacion(s)
             self._revisar_topes_del_dia()
             self._tareas_de_ejecutores_sin_cuota()
+            self._retomar_publicaciones()
             if not self.pausado and not self.tope_dia_alcanzado():
                 for s in self.slots:
                     if not s.ocupado and not self.db.sin_cuota(s.nombre):
@@ -476,7 +501,8 @@ class Supervisor:
                                                 "gastar el turno", t["id"])
                         elif t:
                             self._lanzar(s, t)
-            if self.detener_si_vacio and not self.ocupados() and not self.esperar_tareas:
+            if self.detener_si_vacio and not self.ocupados() and not self.esperar_tareas \
+                    and not (self._hilo_publicar and self._hilo_publicar.is_alive()):
                 pendientes = self.db.tareas("pendiente")
                 if not pendientes and self.rol == "satelite":
                     self._reportar_satelite()  # lo último que terminó, antes de detenerse
@@ -488,8 +514,8 @@ class Supervisor:
                 elif len(self.db.detenidas()) == len(pendientes):
                     self._auditar()
                     self.terminado = True
-                    self.motivo_fin = (f"No queda trabajo que pueda salir: {len(pendientes)} tarea(s) retenidas o que se "
-                                       "esperan entre sí (flujo.cmd cola)")
+                    self.motivo_fin = (f"No queda trabajo que pueda salir: {len(pendientes)} tarea(s) retenidas, a la espera "
+                                       "de un veredicto o que se esperan entre sí (flujo.cmd cola)")
                     self._ev("supervisor", self.motivo_fin)
                 elif self.pausado or self.tope_dia_alcanzado():
                     # Queda trabajo pero no se puede lanzar: el supervisor se detiene con el motivo (la interfaz lo

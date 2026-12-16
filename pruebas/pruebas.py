@@ -710,6 +710,8 @@ def prueba_supervisor_reparte_verifica_reintenta_y_termina():
         for titulo, desc, archivos in tareas:
             cod, out = correr(base, "supervisor.py", "tarea", titulo, "--desc", desc, "--archivos", *archivos)
             assert cod == 0, out
+        # Mismo archivo que T001: sale cuando T001 queda por revisar, desde su rama (sin depender, esperaría el veredicto).
+        assert correr(base, "supervisor.py", "dependencias", "T003", "T001")[0] == 0
         cod, out = correr(base, "supervisor.py", "correr", timeout=240)
         assert cod == 0 and "No queda trabajo" in out, out[-1500:]
         import sqlite3
@@ -1976,6 +1978,106 @@ def prueba_publicar_tras_el_visto_bueno():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_dos_publicaciones_a_la_vez_van_en_fila():
+    """Dos «acepta» a la vez (SXGPC 2026-12-15: una quedó «publicada» sin su código). La segunda espera, lo dice al
+    instante y sube completa, aunque la primera falle. Si el proceso muere a mitad, el supervisor la retoma. Una marcada
+    como publicada cuyo trabajo no llegó se detecta."""
+    base = copia()
+    procs = []
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [(x, x, [f"falso/T00{i}.md"]) for i, x in
+                                                             enumerate(("Uno", "Dos", "Tres", "Cuatro"), 1)])
+        remoto = os.path.join(base, "remoto.git")
+        g = lambda *a, cwd=repo: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True,  # noqa: E731
+                                                encoding="utf-8", errors="replace")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remoto], check=True, capture_output=True)
+        g("remote", "add", "origin", remoto)
+        g("push", "-q", "origin", "main")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=180)
+        assert len(leer_base(base, "SELECT id FROM tareas WHERE estado='por_revisar'")) == 4, out[-1000:]
+        # Algo ajeno llega al remoto: cada unión corre las pruebas, que tardan; con T001 dentro, fallan.
+        otro = os.path.join(base, "otro")
+        subprocess.run(["git", "clone", "-q", remoto, otro], check=True, capture_output=True)
+        open(os.path.join(otro, "ajeno.txt"), "w").write("x\n")
+        g("add", "-A", cwd=otro)
+        g("-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qm", "ajeno", cwd=otro)
+        g("push", "-q", "origin", "main", cwd=otro)
+        lenta = os.path.join(base, "lenta.py")
+        open(lenta, "w").write("import os, sys, time\ntime.sleep(6)\nsys.exit(os.path.exists('falso/T001.md'))\n")
+        config(base, lambda c: (c.__setitem__("publicar", {"activo": True, "remoto": "origin", "rama": "main"}),
+                                c["verificacion"].update(pruebas=[sys.executable, lenta], compilar=[], variantes=[])))
+
+        def aceptar(t):
+            p = subprocess.Popen(py("supervisor.py", "veredicto", t, "acepta", "bien"), cwd=base, env=ENV,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                 errors="replace")
+            procs.append(p)
+            return p
+        a = aceptar("T001")
+        time.sleep(3)
+        b = aceptar("T002")
+        t0 = time.time()
+        primera = b.stdout.readline()
+        assert "en fila para publicar, detrás de T001" in primera and a.poll() is None and time.time() - t0 < 5, primera
+        assert "ya se está publicando" in correr(base, "supervisor.py", "publicar", "T002")[1]
+        assert "PUBLICÁNDOSE: T001" in correr(base, "supervisor.py", "pendientes")[1]
+        sa, sb = a.communicate(timeout=90)[0], b.communicate(timeout=90)[0]
+        assert "no pasa las pruebas" in sa and "publicada en origin/main" in sb, (sa, sb)
+        arbol = g("ls-tree", "-r", "--name-only", "main", cwd=remoto).stdout
+        assert "falso/T002.md" in arbol and "falso/T001.md" not in arbol, arbol
+        # El proceso muere mientras espera las pruebas: la tarea no se pierde, la sube el supervisor.
+        c = aceptar("T003")
+        time.sleep(3.5)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(c.pid)], capture_output=True)
+        assert "T003" not in g("log", "--format=%s", "main", cwd=remoto).stdout
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        assert "su publicación se había cortado; se retoma" in out, out[-1200:]
+        assert "falso/T003.md" in g("ls-tree", "-r", "--name-only", "main", cwd=remoto).stdout, out[-1200:]
+        # Lo que pasó de verdad: figura como publicada y su código no está.
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        d = dbmod.abrir(base)
+        d.poner_meta("publicada:T004", "publicada en origin/main (371bb92)")
+        d.cerrar()
+        cod, out = correr(base, "flujo.py", "revisar")
+        assert cod and "T004 figura como publicada, pero su trabajo no está" in out and "T002 figura" not in out, out
+        # «al-dia» avanza la carpeta del usuario y corre lo que el proyecto pida después.
+        config(base, lambda c: c["publicar"].update(tras_avanzar=f'"{sys.executable}" -c "open(\'listo.txt\', \'w\')"'))
+        cod, out = correr(base, "supervisor.py", "al-dia")
+        assert "«tras_avanzar» terminó bien" in out and os.path.exists(os.path.join(repo, "listo.txt")), out
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_por_revisar_reserva_sus_archivos():
+    """Una tarea no arranca si pisa archivos con otra que espera el veredicto; si depende de ella, sí; al decidir, sigue."""
+    sys.path.insert(0, RAIZ)
+    from harness.nucleo import db
+    d = tempfile.mkdtemp(prefix="flujo-prueba-reserva-")
+    b = None
+    try:
+        b = db.abrir(d)
+        uno, dos = b.agregar("uno", "", ["port/a.gd"]), b.agregar("dos", "", ["port"])
+        tres = b.agregar("tres", "", ["docs/x.txt"])
+        b.actualizar(uno, estado="por_revisar")
+        assert b.siguiente("X")["id"] == tres and "espera tu veredicto" in b.motivo_espera(b.tarea(dos))
+        b.actualizar(tres, estado="aceptada")
+        assert b.siguiente("X") is None and b.detenidas() == {dos}  # «correr» termina en vez de esperar para siempre
+        b.actualizar(dos, depende=[uno])
+        assert b.siguiente("X")["id"] == dos
+        b.actualizar(dos, depende=[])
+        b.actualizar(uno, estado="cancelada")
+        assert b.siguiente("X")["id"] == dos and not b.detenidas()
+    finally:
+        if b:
+            b.cerrar()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def prueba_ronda_y_conflicto_trivial_al_publicar():
     """Las tareas de una ronda tienen su resumen conjunto (se pone al día solo y «pendientes» lo muestra). Al publicar,
     si lo último del remoto y la tarea agregaron cada uno una sección al final de DECISIONES.md, se quedan ambas, se
@@ -1994,8 +2096,8 @@ def prueba_ronda_y_conflicto_trivial_al_publicar():
         g("push", "-q", "origin", "main")
         for i, (titulo, prompt) in enumerate((("Uno", "FALSO: edita DECISIONES.md\nuno"), ("Dos", "dos"))):
             path = os.path.join(base, "entrada", f"{i}.md")
-            open(path, "w", encoding="utf-8").write(f"# {titulo}\n- Ronda: R1\n- Archivos: falso/{titulo}.md "
-                                                    f"DECISIONES.md\n```text\n{prompt}\n```\n")
+            open(path, "w", encoding="utf-8").write(f"# {titulo}\n- Ronda: R1\n- Archivos: falso/{titulo}.md"
+                                                    f"{'' if i else ' DECISIONES.md'}\n```text\n{prompt}\n```\n")
             os.utime(path, (time.time() + i, time.time() + i))
         cod, out = correr(base, "supervisor.py", "correr", timeout=180)
         assert cod == 0, out[-1000:]
@@ -2705,7 +2807,7 @@ def prueba_retener_soltar_y_dependencias_circulares():
             cod, out = correr(base, *cmd)
             assert "T002 y T003" in out and (cmd[1] == "revisar" or "falta el sonido" in out), (cmd, out)
         cod, out = correr(base, "supervisor.py", "correr", timeout=60)
-        assert cod == 0 and "retenidas o que se esperan" in out and not leer_base(base, "SELECT id FROM intentos"), out
+        assert cod == 0 and "3 tarea(s) retenidas" in out and "se esperan entre sí" in out and not leer_base(base, "SELECT id FROM intentos"), out
         assert correr(base, "supervisor.py", "dependencias", "T003")[0] == 0
         assert correr(base, "supervisor.py", "soltar", "T001")[0] == 0
         cod, out = correr(base, "supervisor.py", "correr", timeout=120)

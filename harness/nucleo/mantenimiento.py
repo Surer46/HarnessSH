@@ -194,6 +194,9 @@ def revisar():
         base = dbmod.abrir(ui.DATOS)
         for c in base.ciclos():
             linea("mal", f"{' y '.join(c)} se esperan entre sí: ninguna puede arrancar («flujo.cmd dependencias»)")
+        from harness.nucleo import publicar
+        for t in publicar.perdidas(cfg, repo, [m["clave"].split(":", 1)[1] for m in base.metas("publicada:")]) if repo else []:
+            linea("mal", f"{t} figura como publicada, pero su trabajo no está en la rama remota: «flujo.cmd publicar {t}»")
         base.cerrar()
     for clave, valor in tiempos.malos(cfg):
         linea("mal", f"{clave}: {json.dumps(valor, ensure_ascii=False)} no es un tiempo válido; rige el de por omisión")

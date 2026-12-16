@@ -1,31 +1,72 @@
-# flujo · harness multiagente
+# HiveAI
 
-Un orquestador escribe tareas; el harness las reparte entre ejecutores de IA (Gemini, Claude, OpenCode, cualquier CLI
-declarada, o directo por API con MECAI: Anthropic, Gemini, OpenAI, LM Studio y otras), cada uno en su git worktree, verifica con las pruebas del proyecto, reintenta, audita y lo muestra todo en
-una interfaz de terminal.
+**Un harness que pone a varias IA a trabajar en tu proyecto, en paralelo y con las pruebas como filtro.**
 
-```powershell
-& '<proyecto>\flujo\flujo.cmd'          # la interfaz (arranca el supervisor)
-& '<proyecto>\flujo\flujo.cmd' demo     # la interfaz con ejecutores falsos (sin cuota)
-& '<proyecto>\flujo\flujo.cmd' pruebas  # las pruebas del harness (sin IA)
-```
+Un orquestador (una IA o tú) escribe las tareas. HiveAI las reparte entre los ejecutores, cada uno en su propia copia de
+trabajo de git, corre las pruebas del proyecto, reintenta lo que falla y deja una auditoría de cada tarea. Nada se acepta
+sin pasar las pruebas y sin un veredicto.
 
-## Dónde está cada cosa
+## Qué hace
+
+- **Reparte el trabajo.** Dos tareas no tocan los mismos archivos a la vez, y una puede esperar el resultado de otra.
+- **Usa las IA que ya tienes.** Gemini (`agy`), Claude Code, OpenCode o cualquier otra CLI que declares.
+- **MECAI: también directo por API.** Anthropic, Gemini, OpenAI, NVIDIA, OpenRouter, DeepSeek, Groq, Mistral, y modelos
+  locales con LM Studio u Ollama. Las claves quedan cifradas con tu cuenta de Windows, fuera del proyecto.
+- **Verifica siempre.** Corre las pruebas de tu proyecto, en cualquier lenguaje, antes de dejar algo por revisar.
+- **Cuida la cuota.** Topes por tarea y por día. Si un ejecutor se queda sin cuota, su avance pasa a otro.
+- **Ahorra IA.** Los comandos que no la necesitan los corre un ejecutor mecánico, con 0 tokens.
+- **Publica en GitHub,** si lo activas: solo lo aceptado, de una en una y sin forzar nunca.
+- **Muestra todo en vivo** en una interfaz de terminal, y se actualiza sin detener a los ejecutores.
+
+## Requisitos
+
+- Windows con PowerShell, git y Python 3.10 o más nuevo, con `textual` para la interfaz.
+- Al menos un ejecutor: una CLI de IA con la sesión iniciada, una clave de API o un servidor local.
+- Un proyecto con pruebas automáticas, o una primera tarea que las cree.
+
+## Empezar
+
+1. Extrae el ZIP en la carpeta de tu proyecto. Queda `<proyecto>\flujo\`.
+2. Corre la revisión. La primera vez crea `config.json` y te dice qué falta ajustar:
+
+   ```powershell
+   & '<proyecto>\flujo\flujo.cmd' revisar
+   ```
+
+3. Abre la interfaz:
+
+   ```powershell
+   & '<proyecto>\flujo\flujo.cmd'
+   ```
+
+4. Suma ejecutores con la tecla `n` (por CLI) o `k` (por API, con MECAI). `?` muestra todas las teclas.
+
+Para verlo funcionar sin gastar cuota, con ejecutores falsos: `flujo.cmd demo`. La guía completa está en
+[docs/INSTALAR.md](docs/INSTALAR.md).
+
+## Documentación
+
+| Documento | Para qué |
+|---|---|
+| [INSTALAR.md](docs/INSTALAR.md) | Instalar, configurar y usar, con todos los comandos |
+| [flujo-autonomo.md](docs/flujo-autonomo.md) | El protocolo: el ciclo de una tarea y lo que hace el orquestador |
+| [ARQUITECTURA.md](docs/ARQUITECTURA.md) | Cómo está hecho y dónde se extiende |
+
+## Mapa del código
 
 | Carpeta | Qué hay |
 |---|---|
 | `flujo.py`, `flujo.cmd` | Punto de entrada único: todos los comandos pasan por aquí |
-| `harness/comun/` | Configuración, paleta y horario (`ui.py`), dibujo en la terminal (`estilo.py`), rutas (`rutas.py`) |
-| `harness/nucleo/` | El supervisor (`supervisor.py`, el bucle), sus comandos (`comandos.py`), las tareas en Markdown (`tareas.py`), la cuota (`cuota.py`), las lecciones (`lecciones.py`), la cola en SQLite (`db.py`), las auditorías (`auditoria.py`), la actualización en caliente (`recarga.py`), el mantenimiento: diagnóstico, uso y horario (`mantenimiento.py`), la publicación en GitHub (`publicar.py`) y los satélites del mini harness (`satelites.py`) |
-| `harness/ejecutores/` | Un turno de un ejecutor (`ejecutor.py`), un adaptador por CLI (`adaptadores.py`) y la CLI falsa (`falso_cli.py`) |
-| `harness/api/` | MECAI, los ejecutores por API, sin CLI: el turno, los protocolos, las herramientas con sus permisos y las claves cifradas |
-| `harness/mecanico/` | El ejecutor mecánico: corre comandos sin IA (`mecanico_cli.py`), extrae la causa raíz de salidas largas (`extracto.py`) y arma tiras comparativas de capturas (`tira.py`) |
-| `harness/verificacion/` | La batería de pruebas del proyecto (`verificar.py`) |
-| `harness/interfaz/` | La interfaz de Textual (`app.py`) |
-| `harness/hooks/` | Hooks de Claude Code: la muestra de imágenes (`limite_lecturas.py`) y la autonomía del orquestador (`orquestador.py`: fin de turno y `esperar`) |
-| `config/` | Lo que leen las CLIs: instrucciones base (`instrucciones/base.md`) y el plugin «caveman» de AGY |
-| `docs/` | `INSTALAR.md` (instalar y usar), `flujo-autonomo.md` (el protocolo), `ARQUITECTURA.md` (cómo está hecho), `PLAN-mecanizacion.md` (próximo paso propuesto) |
-| `pruebas/` | Las pruebas del harness, con ejecutores falsos |
+| `harness/nucleo/` | El supervisor y sus comandos: cola, tareas, cuota, lecciones, auditorías, publicación y satélites |
+| `harness/ejecutores/` | Un turno de un ejecutor y un adaptador por CLI |
+| `harness/api/` | MECAI: los ejecutores por API, sus herramientas, sus permisos y las claves cifradas |
+| `harness/mecanico/` | Comandos sin IA, el extracto de salidas largas y las tiras de capturas |
+| `harness/verificacion/` | La batería de pruebas del proyecto |
+| `harness/interfaz/` | La interfaz de terminal (Textual) |
+| `harness/hooks/` | Hooks de Claude Code: límite de imágenes y autonomía del orquestador |
+| `harness/comun/` | Configuración, tiempos límite, paleta y dibujo |
+| `config/` | Instrucciones base de los ejecutores y el plugin «caveman» |
+| `pruebas/` | Las pruebas del harness, sin IA: `flujo.cmd pruebas` |
 
 Los datos de cada proyecto (`config.json`, `flujo.db`, `estado/`, `logs/`, `entrada/`) van en su carpeta de datos, nunca
 en el código ni en git.

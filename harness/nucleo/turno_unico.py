@@ -1,21 +1,20 @@
-"""Un solo supervisor por cola. El que arranca toma un candado del sistema sobre <datos>/estado/supervisor.lock y lo
-conserva mientras vive; Windows lo suelta solo si el proceso muere, así que nunca queda uno viejo estorbando. Se toma
-antes de crear el Supervisor: al crearse ya devuelve tareas a la cola, y eso pisaría al que está trabajando.
+"""Candados entre procesos: un solo supervisor por cola y una sola publicación a la vez.
+
+Son candados del sistema sobre un archivo: duran lo que dure el proceso, y Windows los suelta solo si muere, así que
+nunca queda uno viejo estorbando. El del supervisor se toma antes de crearlo: al crearse ya devuelve tareas a la cola, y
+eso pisaría al que está trabajando.
 """
 import os
 
 _tomados = {}  # carpeta de datos -> archivo abierto: cerrarlo soltaría el candado
-LEJOS = 4096   # el byte que se bloquea: lejos del número de proceso, para que otro pueda leerlo
+LEJOS = 4096   # el byte que se bloquea: lejos del texto, para que otro pueda leerlo
 
 
-def tomar(datos):
-    """None si esta cola queda a cargo de este proceso; si ya la lleva otro, su número de proceso («?» si no se sabe)."""
-    datos = os.path.abspath(datos)
-    if datos in _tomados:
-        return None
-    os.makedirs(os.path.join(datos, "estado"), exist_ok=True)
-    # Sin búfer: con él, leer el número de proceso leería de más y tropezaría con el byte bloqueado.
-    f = open(os.path.join(datos, "estado", "supervisor.lock"), "a+b", buffering=0)
+def candado(ruta, texto=""):
+    """(archivo, ""): es nuestro hasta cerrarlo. (None, texto): lo tiene otro, con lo que dejó escrito."""
+    os.makedirs(os.path.dirname(ruta), exist_ok=True)
+    # Sin búfer: con él, leer el texto leería de más y tropezaría con el byte bloqueado.
+    f = open(ruta, "a+b", buffering=0)
     try:
         if os.name == "nt":
             import msvcrt
@@ -26,13 +25,56 @@ def tomar(datos):
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         f.seek(0)
-        pid = f.read(20).decode("ascii", "replace").strip() or "?"
+        dice = f.read(200).decode("utf-8", "replace").strip()
         f.close()
-        return pid
+        return None, dice or "?"
     f.truncate(0)
-    f.write(str(os.getpid()).encode())
+    f.write(str(texto).encode("utf-8")[:200])
+    return f, ""
+
+
+def tomar(datos):
+    """None si esta cola queda a cargo de este proceso; si ya la lleva otro, su número de proceso («?» si no se sabe)."""
+    datos = os.path.abspath(datos)
+    if datos in _tomados:
+        return None
+    f, otro = candado(os.path.join(datos, "estado", "supervisor.lock"), os.getpid())
+    if f is None:
+        return otro
     _tomados[datos] = f
     return None
+
+
+def vive(pid):
+    """¿Sigue corriendo ese proceso?"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k.CloseHandle.argtypes = (wintypes.HANDLE,)
+    h = k.OpenProcess(0x1000, False, pid)  # solo consultar
+    if not h:
+        return ctypes.GetLastError() == 5  # existe, pero es de otro usuario
+    codigo = wintypes.DWORD()
+    try:
+        return bool(k.GetExitCodeProcess(h, ctypes.byref(codigo))) and codigo.value == 259  # 259: todavía corre
+    finally:
+        k.CloseHandle(h)
 
 
 def aviso(pid):

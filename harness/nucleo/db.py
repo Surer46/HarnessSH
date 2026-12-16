@@ -211,8 +211,10 @@ class Base:
         return sorted(map(list, grupos))
 
     def detenidas(self):
-        """Las pendientes que no van a salir solas: retenidas, en un ciclo o que dependen de una de ellas."""
+        """Las pendientes que no van a salir solas: retenidas, en un ciclo, a la espera de un veredicto o que dependen de
+        una de ellas."""
         quietas = {m["clave"].split(":", 1)[1] for m in self.metas("retenida:")} | {x for c in self.ciclos() for x in c}
+        quietas |= {t["id"] for t in self.tareas("pendiente") if self.esperan_veredicto(t)}
         return {t["id"] for t in self.tareas("pendiente")
                 if t["id"] in quietas or quietas & self._alcanza(t.get("depende") or [])}
 
@@ -234,6 +236,15 @@ class Base:
         ids = [m["clave"].split(":", 1)[1] for m in self.metas("publicando:")
                if time.time() - float(m["valor"] or 0) < 3600]
         return [t for t in map(self.tarea, ids) if t]
+
+    def esperan_veredicto(self, t):
+        """Las tareas por revisar que cambiaron archivos que esta también declara: hasta el veredicto no se sabe de dónde
+        parte. Si depende de una de ellas, nace de su rama y no espera. Solo cuenta lo que las dos declararon."""
+        if not t["archivos"]:
+            return []
+        suyas = self._alcanza(t.get("depende") or [])
+        return [a for a in self.tareas("por_revisar") if a["id"] != t["id"] and a["id"] not in suyas and a["archivos"]
+                and conflicto(t["archivos"], a["archivos"], self.compartidos)]
 
     def motivo_espera(self, t):
         """Por qué una tarea pendiente no ha arrancado (o "" si nada la frena en la cola): dependencias o archivos que
@@ -259,6 +270,9 @@ class Base:
                     return (f"{a['id']} (en curso) no declaró «- Archivos:» y no deja correr nada a la vez; espera "
                             "a que termine")
                 return f"pisa archivos con {a['id']} (en curso); espera a que termine"
+        revisar = self.esperan_veredicto(t)
+        if revisar:
+            return f"pisa archivos con {', '.join(a['id'] for a in revisar)}, que espera tu veredicto"
         return ""
 
     def siguiente(self, ejecutor, cli=None, externos=()):
@@ -277,6 +291,8 @@ class Base:
                 if not self.dependencias_listas(t) or self.meta(f"retenida:{t['id']}"):
                     continue
                 if any(conflicto(t["archivos"], a["archivos"], self.compartidos) for a in activas):
+                    continue
+                if self.esperan_veredicto(t):
                     continue
                 if any(conflicto(t["archivos"], x, self.compartidos) for x in externos):  # trabajo propio anunciado por un satélite
                     continue

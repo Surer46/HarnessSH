@@ -188,6 +188,8 @@ el acceso con `git push --dry-run`, que sube los archivos de verdad: usa `git ls
 
 **Tu rama local** queda detrás de lo publicado y `pendientes` lo dice. `flujo.cmd al-dia` la avanza; con
 `"avanzar_local": true` en `publicar`, se hace solo después de cada publicación (cambia archivos en tu carpeta).
+  `"tras_avanzar": "<comando>"` corre en tu carpeta cada vez que avanza, para dejarla lista (importar, instalar
+  dependencias); su salida queda en `logs/tras-avanzar.log`.
 
 **Registros comunes:** un archivo que cubre `union` (un `DECISIONES.md`) no impide que dos tareas corran a la vez, porque
 la publicación une lo que cada una agregó. Si las dos cambian el mismo renglón, la segunda queda «sin publicar».

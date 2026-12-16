@@ -12,7 +12,7 @@ import sys
 import time
 
 from harness.comun import ui
-from harness.nucleo import auditoria, publicar
+from harness.nucleo import auditoria, publicar, turno_unico
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
 from harness.nucleo.lecciones import decidir_leccion, describir, listar_lecciones, recomendar_leccion
@@ -46,6 +46,10 @@ def pendientes(base, cfg, datos):
                    "<tarea> \"respuesta\"»")
         for t in bloqueadas:
             out.append(f"  {t['id']}  {t['titulo']}  ·  {(t.get('nota') or '').splitlines()[0][:400] if t.get('nota') else ''}")
+    fila = fila_de_publicacion(base)
+    if fila:
+        out.append("PUBLICÁNDOSE: " + ", ".join(f"{t} (desde {time.strftime('%H:%M', time.localtime(d))})"
+                                                for t, d, _ in fila) + "; de una en una, no hay que hacer nada")
     sin_publicar = base.metas("publicar_pendiente:")
     if sin_publicar:
         out.append(f"SIN PUBLICAR ({len(sin_publicar)}): aceptadas que no subieron; «flujo.cmd publicar <tarea>»")
@@ -260,7 +264,7 @@ def unirse_como_satelite(datos, url, nombre, carpeta=""):
             "verificación del proyecto en config.json si aún no está.")
 
 
-def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
+def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador", avisar=None):
     """Veredicto sobre una tarea cerrada, escrito en su auditoría existente (nunca en otra). Lo usan
     «flujo.cmd veredicto» (el orquestador) y la tecla v de la interfaz (el usuario). Devuelve una línea."""
     t = base.tarea(tid)
@@ -288,7 +292,7 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador"):
     base.evento("veredicto", f"{tid}: {auditoria.DECISIONES[decision].lower()} ({quien}) · {motivo}", tid)
     extra = ""
     if decision == "acepta":
-        extra = " · " + publicar_tarea(base, cfg, tid)
+        extra = " · " + publicar_tarea(base, cfg, tid, avisar)
     elif decision == "descarta":
         limpiar_remota(base, cfg, tid)
     else:
@@ -460,8 +464,51 @@ def limpiar_remota(base, cfg, tid):
                 tid)
 
 
-def publicar_tarea(base, cfg, tid):
-    """Sube una tarea aceptada al remoto si el proyecto lo activó (pruebas, auditoría y visto bueno ya pasaron).
+def fila_de_publicacion(base):
+    """[(tarea, desde, número de proceso)] de las que se están publicando o esperan su turno, en orden."""
+    out = []
+    for m in base.metas("publicar_fila:"):
+        try:
+            d = json.loads(m["valor"])
+            out.append((m["clave"].split(":", 1)[1], float(d["desde"]), d["pid"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return sorted(out, key=lambda x: x[1])
+
+
+def publicaciones_cortadas(base):
+    """Las aceptadas cuyo proceso murió antes de terminar de publicarlas (se cerró la terminal, venció un plazo)."""
+    return [t for t, _, pid in fila_de_publicacion(base)
+            if not turno_unico.vive(pid) and (base.tarea(t) or {}).get("estado") == "aceptada"]
+
+
+def _turno_de_publicar(base, cfg, repo, tid, avisar):
+    """Espera el turno y devuelve el candado (se suelta al cerrarlo). Todas comparten un worktree: dos a la vez se borran
+    la unión una a otra. Salen en el orden en que se aceptaron."""
+    ruta = os.path.join(publicar.carpeta_worktrees(cfg, repo), "publicar.lock")
+    avisado = False
+    while True:
+        antes = [x for x in fila_de_publicacion(base) if x[0] != tid and turno_unico.vive(x[2])]
+        yo = next((x[1] for x in fila_de_publicacion(base) if x[0] == tid), 0)
+        antes = [x for x in antes if x[1] < yo]
+        f, dice = turno_unico.candado(ruta, tid) if not antes else (None, "")
+        if f:
+            return f
+        if not avisado:
+            avisado = True
+            primero = antes[0] if antes else (dice, None, None)
+            desde = f" (desde {time.strftime('%H:%M', time.localtime(primero[1]))})" if primero[1] else ""
+            texto = (f"{tid}: aceptada · en fila para publicar, detrás de {', '.join(x[0] for x in antes) or dice}{desde}; "
+                     "se publica sola cuando le toque")
+            base.evento("publicando", texto, tid)
+            if avisar:
+                avisar(texto)
+        base.poner_meta(f"publicando:{tid}", time.time())  # sigue viva: sus archivos continúan ocupados
+        time.sleep(1)
+
+
+def publicar_tarea(base, cfg, tid, avisar=None):
+    """Si otra se está publicando, espera su turno y lo dice al instante (`avisar` recibe el texto). Sube una tarea aceptada al remoto si el proyecto lo activó (pruebas, auditoría y visto bueno ya pasaron).
     Un fallo no se fuerza: queda «sin publicar» con el motivo (pendientes y Para ti) y se reintenta con
     «flujo.cmd publicar <tarea>». Devuelve una línea."""
     repo = os.path.abspath(cfg.get("repo") or ".")
@@ -473,13 +520,23 @@ def publicar_tarea(base, cfg, tid):
         return f"sin publicar ({motivo})"
     rama_base = (cfg.get("supervisor") or {}).get("rama_base") or cfg.get("rama_principal") or "main"
     p = publicar.config_publicar(cfg)
+    en_curso = next((x for x in fila_de_publicacion(base) if x[0] == tid and turno_unico.vive(x[2])), None)
+    if en_curso:
+        return f"{tid} ya se está publicando o espera su turno (proceso {en_curso[2]})"
     base.poner_meta(f"publicando:{tid}", time.time())
+    base.poner_meta(f"publicar_fila:{tid}", json.dumps({"desde": time.time(), "pid": os.getpid()}))
+    turno = None
     try:
+        turno = _turno_de_publicar(base, cfg, repo, tid, avisar)
+        base.poner_meta(f"publicando:{tid}", time.time())
         # La auditoría que viaja ya dice «Publicada»: así la del remoto y la de la carpeta del usuario son la misma.
         base.poner_meta(f"auditada:{tid}", repr(t["actualizada"]))
         auditoria.escribir(base, t, repo, rama_base, publicada=f"publicada en {p['remoto']}/{p['rama']}")
         ok, texto = publicar.publicar(cfg, repo, publicar.carpeta_worktrees(cfg, repo), t, publicar.identidad(repo))
     finally:
+        if turno:
+            turno.close()
+        base.borrar_meta(f"publicar_fila:{tid}")
         base.borrar_meta(f"publicando:{tid}")
     if ok:
         base.poner_meta(f"publicada:{tid}", texto)
@@ -497,7 +554,7 @@ def publicar_tarea(base, cfg, tid):
 
 
 def correr_sin_interfaz():
-    from harness.nucleo import recarga, turno_unico
+    from harness.nucleo import recarga
     otro = turno_unico.tomar(ui.DATOS)
     if otro:
         print(turno_unico.aviso(otro))
@@ -694,7 +751,7 @@ def main(argv=None):
             print(registrar_satelite(ui.DATOS, a.valor, a.alias) if a.accion == "registrar"
                   else unirse_como_satelite(ui.DATOS, a.valor, a.nombre, a.carpeta))
         elif a.cmd == "publicar":
-            print(publicar_tarea(base, cfg, a.tarea))
+            print(publicar_tarea(base, cfg, a.tarea, lambda t: print(t, flush=True)))
         elif a.cmd == "pendientes":
             print(pendientes(base, cfg, ui.DATOS))
         elif a.cmd == "lecciones":
@@ -705,7 +762,7 @@ def main(argv=None):
             print(decidir_leccion(ui.DATOS, a.n, a.cmd == "leccion-aprobar", getattr(a, "texto", ""),
                                   "flujo.cmd"))
         elif a.cmd == "veredicto":
-            print(dar_veredicto(base, cfg, a.tarea, a.decision, a.motivo))
+            print(dar_veredicto(base, cfg, a.tarea, a.decision, a.motivo, avisar=lambda t: print(t, flush=True)))
         elif a.cmd == "reintentar":
             prompt = None
             if a.prompt:

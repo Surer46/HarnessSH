@@ -111,6 +111,10 @@ sesión>` (`harness/hooks/orquestador.py`, lo mismo que hacían `no_parar.py` y 
   la deja salir.
 - `flujo.cmd dependencias <tarea> [otras...]` cambia de qué depende una pendiente (sin nada, de ninguna). No acepta que dos
   se esperen entre sí; si ya pasó, `cola`, `pendientes` y `revisar` lo dicen.
+- **Por revisar:** una tarea no arranca si pisa archivos con otra que espera el veredicto. Si tiene que partir de ella,
+  `- Depende de:`. Solo cuenta lo que las dos declararon en `- Archivos:`.
+- **Publicar, de una en una:** al aceptar una mientras otra sube, queda en fila, lo dice al instante y se publica sola en
+  su turno. Si el proceso que la publicaba muere, el supervisor la retoma.
 - **Un solo harness por cola:** si ya hay una ventana abierta (o un `correr`), la segunda lo avisa y no arranca.
 
 ## La interfaz

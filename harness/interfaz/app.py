@@ -1544,8 +1544,8 @@ class FlujoApp(App):
 
             def trabajo():  # en otro hilo: publicar (fetch, merge, push) puede tardar unos segundos
                 try:
-                    texto, error = dar_veredicto(self.sup.db, self.sup.cfg, tarea["id"], r["decision"], r["motivo"],
-                                                 quien="usuario"), False
+                    texto, error = dar_veredicto(self.sup.db, self.sup.cfg, tarea["id"], r["decision"], r["motivo"], quien="usuario",
+                                                 avisar=lambda x: self.call_from_thread(self.notify, x)), False
                 except ValueError as e:
                     texto, error = str(e), True
                 self.call_from_thread(self.notify, texto, severity="error" if error or "sin publicar:" in texto

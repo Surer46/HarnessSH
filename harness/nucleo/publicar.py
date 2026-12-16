@@ -193,7 +193,29 @@ def avanzar_local(cfg, repo):
         shutil.rmtree(aparte, ignore_errors=True)
     if cod:
         return False, f"git no pudo avanzar {rama} sin pisar algo tuyo: {out[-300:]}"
-    return True, f"{rama} avanzó {atras} commit(s) hasta {remota}"
+    return True, f"{rama} avanzó {atras} commit(s) hasta {remota}" + _tras_avanzar(cfg, repo)
+
+
+def _tras_avanzar(cfg, repo):
+    """«publicar.tras_avanzar»: un comando del proyecto que deja lista la carpeta del usuario con lo nuevo (importar,
+    instalar dependencias). Si falla, se dice: la rama ya avanzó."""
+    cmd = config_publicar(cfg).get("tras_avanzar")
+    if not cmd:
+        return ""
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([os.path.expandvars(x) for x in ui.verificacion(cfg).get("path_extra") or []]
+                                  + [env.get("PATH", "")])
+    log = os.path.join(ui.DATOS, "logs", "tras-avanzar.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    with open(log, "w", encoding="utf-8") as f:
+        proc = subprocess.Popen(cmd, shell=isinstance(cmd, str), cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=f,
+                                stderr=subprocess.STDOUT)
+        try:
+            cod = proc.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            ui.matar_arbol(proc)
+            return f" · «tras_avanzar» pasó de 10 min y se cortó (ver {log})"
+    return " · «tras_avanzar» terminó bien" if cod == 0 else f" · «tras_avanzar» falló con código {cod} (ver {log})"
 
 
 def verificar_union(cfg, wt, tarea):
@@ -211,8 +233,24 @@ def verificar_union(cfg, wt, tarea):
     return bool(est.get("ok")), (est.get("error") or (", ".join(malos) if malos else "sin detalle"))
 
 
+def contiene(wt, que, donde):
+    """¿`donde` trae el commit `que`?"""
+    return _git(wt, "merge-base", "--is-ancestor", que, donde)[0] == 0
+
+
+def perdidas(cfg, repo, publicadas):
+    """De las tareas dadas por publicadas, las que tienen su rama fuera de la rama remota (según lo último traído)."""
+    p = config_publicar(cfg)
+    remota = f"{p['remoto']}/{p['rama']}"
+    if _git(repo, "rev-parse", "-q", "--verify", f"refs/remotes/{remota}")[0]:
+        return []
+    return [t for t in publicadas if _git(repo, "rev-parse", "-q", "--verify", f"refs/heads/tarea/{t}")[0] == 0
+            and not contiene(repo, f"tarea/{t}", remota)]
+
+
 def publicar(cfg, repo, wt_dir, tarea, identidad=()):
-    """Integra y sube la tarea aceptada. Devuelve (ok, texto). No lanza excepciones por fallos de git: los cuenta."""
+    """Integra y sube la tarea aceptada. Devuelve (ok, texto). No lanza excepciones por fallos de git: los cuenta.
+    Usa un worktree único: quien la llama tiene el turno de publicación (comandos.publicar_tarea)."""
     p = config_publicar(cfg)
     ok, motivo = lista_para_publicar(cfg, repo)
     if not ok:
@@ -226,6 +264,9 @@ def publicar(cfg, repo, wt_dir, tarea, identidad=()):
         cod, out = _git(repo, "worktree", "add", "-f", "--detach", wt, rama_tarea)
         if cod:
             return False, f"no se pudo preparar el worktree de publicación: {out[-200:]}"
+    cod, trabajo = _git(wt, "rev-parse", "--verify", f"{rama_tarea}^{{commit}}")
+    if cod:
+        return False, f"no existe la rama {rama_tarea}"
     ultimo = ""
     for vuelta in (1, 2):  # si el remoto avanzó entre el fetch y el push, una vez más
         cod, out = _git(wt, "fetch", remoto, rama)
@@ -255,6 +296,7 @@ def publicar(cfg, repo, wt_dir, tarea, identidad=()):
             if cod:
                 _git(wt, "merge", "--abort")
                 return False, f"no se pudo cerrar la unión: {out[-200:]}"
+        union = _git(wt, "rev-parse", "HEAD")[1]
         al_dia = _git(wt, "merge-base", "--is-ancestor", f"{remoto}/{rama}", rama_tarea)[0] == 0
         if p.get("verificar_integracion", True) and not al_dia and ui.verificacion(cfg).get("pruebas"):
             ok_union, resumen = verificar_union(cfg, wt, tarea)
@@ -262,6 +304,9 @@ def publicar(cfg, repo, wt_dir, tarea, identidad=()):
                 _git(wt, "reset", "-q", "--hard", f"{remoto}/{rama}")
                 return False, (f"la unión con lo último de {remoto}/{rama} no pasa las pruebas ({resumen[:160]}): "
                                "no se sube; hace falta una tarea que lo concilie")
+        # Lo que se sube es justo lo que se unió y se probó: si alguien movió el worktree, no se sube nada.
+        if _git(wt, "rev-parse", "HEAD")[1] != union:
+            return False, "algo cambió el worktree de publicación mientras corrían las pruebas: no se sube; reinténtala"
         if p["incluir_registros"]:
             copiados = []
             patrones = [f"Prompts/prompts-*-{tarea['id']}.md", f"Prompts/prompts-*-{tarea['id']}-*.md",
@@ -277,9 +322,13 @@ def publicar(cfg, repo, wt_dir, tarea, identidad=()):
             if copiados:
                 _git(wt, "add", "--", *copiados)
                 _git(wt, *identidad, "commit", "-q", "-m", f"{tarea['id']}: registros (prompt y auditoría)")
+        if not contiene(wt, trabajo, "HEAD"):
+            return False, f"la unión no trae el trabajo de {rama_tarea}: no se sube; reinténtala"
         cod, out = _git(wt, "push", remoto, f"HEAD:refs/heads/{rama}")
         if cod == 0:
             _, sha = _git(wt, "rev-parse", "--short", "HEAD")
+            if _git(wt, "fetch", remoto, rama)[0] == 0 and not contiene(wt, trabajo, f"{remoto}/{rama}"):
+                return False, f"se subió {sha}, pero {remoto}/{rama} no trae el trabajo de {rama_tarea}: revísalo"
             return True, f"publicada en {remoto}/{rama} ({sha})"
         ultimo = out
         if "rejected" not in out and "fetch first" not in out and "non-fast-forward" not in out:
