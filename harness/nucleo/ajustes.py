@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 
-from harness.comun import configuracion, tiempos, ui
+from harness.comun import configuracion, memoria, tiempos, ui
 from harness.nucleo import tanda
 
 RE_HORA = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
@@ -93,6 +93,8 @@ def _generales(cfg):
               "avisa.", "", "no se pausa"),
             A("limites.reintentos_orquestador", "Reintentos que decide el orquestador", "entero", 2, "Por tarea. Pasado esto, "
               "reintentarla lo decides tú.", "", "sin límite"),
+            A("supervisor.min_memoria_mb", "Memoria libre mínima para lanzar", "entero", memoria.MINIMO_MB, "Memoria virtual. Por "
+              "debajo no se lanza nada nuevo hasta que se libere.", "MB", "no se mira"),
             A("supervisor.duda_detiene", "Parar si el ejecutor dejó una duda", "si_no", True)]),
         ("Tiempos límite", [
             A(k, para[0].upper() + para[1:], "numero", tiempos.plazo_satelite({**cfg, "coordinacion": {}})
@@ -122,6 +124,9 @@ def _de_ejecutor(datos, cfg, e):
         juntos = "" if suyo else f" Vale para todos los que usan «{e['cli']}»."
         out.append(A("max_contexto", "Contexto antes de recortar", "entero", MAX_CONTEXTO, "Al pasarlo, los resultados viejos se "
                      "cambian por un renglón." + juntos, "tokens", "no se recorta", ejecutor=e))
+        out.append(A("max_peticiones_dia", "Peticiones por día", "entero", 0, "Para un plan gratuito que limita peticiones y no "
+                     "tokens. Si las que quedan no alcanzan para una tarea típica, no se le da otra hasta mañana." + juntos, "",
+                     "sin tope", ejecutor=e))
     if suyo:
         for campo, clave in configuracion.LIMITES_PROPIOS.items():
             if campo == "max_min_respuesta_api" and not conf.get("api"):

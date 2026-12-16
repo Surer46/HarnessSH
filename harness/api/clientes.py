@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-from harness.api import proveedores
+from harness.api import dia, proveedores
 
 VERSION_ANTHROPIC = "2026-10-21"
 ESPERAS = (2, 6, 15, 30)      # segundos entre reintentos de un fallo pasajero
@@ -50,6 +50,7 @@ class Cliente:
         self.herramientas, self.esfuerzo, self.max_salida = herramientas, esfuerzo, int(max_salida or 0)
         self.espera, self.avisar = espera or None, avisar or (lambda t: None)
         self.mensajes = []
+        self.antes_de_pedir = lambda: None  # quien lleva la cuenta de peticiones del día
         self.max_contexto, self.contexto, self._no_antes = int(max_contexto or 0), 0, 0  # en tokens
         manejadores = [_SinRedirecciones()]
         if proveedores.es_local(p["url"]):
@@ -100,6 +101,12 @@ class Cliente:
         if not pide:
             m = re.search(r"retry in (\d+(?:\.\d+)?)\s*s", msg, re.I)
             pide = float(m.group(1)) if m else 0
+        if e.code == 429 and dia.RE_POR_DIA.search(crudo):
+            # Un límite diario no vuelve en unos minutos. Gemini dice «reintenta en 33 s» también en este caso: manda su día.
+            # A los demás se les cree si piden una espera larga.
+            seg = pide if pide > ESPERA_MAXIMA and self.p["proveedor"] != "gemini" else \
+                dia.segundos_hasta_reinicio(self.p["proveedor"])
+            return ErrorApi("cuota", f"límite diario agotado; retry after {int(seg)} s. {texto}"), 0
         pasajero = e.code in PASAJEROS and pide <= ESPERA_MAXIMA
         if e.code == 429:
             return ErrorApi("cuota", f"retry after {int(max(pide, 300))} s. {texto}", pasajero), pide
@@ -115,6 +122,7 @@ class Cliente:
         mudos = 0
         for i in range(len(ESPERAS) + 1):
             pide = 0
+            self.antes_de_pedir()
             try:
                 with self._abrir(ruta, cuerpo) as r:
                     return leer(r)

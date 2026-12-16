@@ -175,7 +175,7 @@ def poner_veredicto(path, decision, texto, quien="orquestador"):
     cuerpo = actual[:i].rstrip() if i >= 0 else actual.rstrip()
     previo = (actual[i + len(VEREDICTO):].strip() if i >= 0 else "").replace(SIN_VEREDICTO, "").strip()
     ahora = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    nuevo = f"- **{DECISIONES[decision]}** ({ahora}, {quien}): {texto.strip()}"
+    nuevo = f"- **{DECISIONES[decision]}** ({ahora}, {quien}): " + texto.strip().replace("\n", "\n  ")
     seccion = (previo + "\n" + nuevo).strip()
     with open(path, "w", encoding="utf-8") as f:
         f.write(f"{cuerpo}\n\n{VEREDICTO}\n\n{seccion}\n")

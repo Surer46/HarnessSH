@@ -31,17 +31,18 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   │
   ├── harness/api/                         MECAI, un turno por API: api_cli.py (el turno), clientes.py (los dos
   │                                        protocolos), herramientas.py (archivos, comandos y permisos), claves.py
-  │                                        (cifradas, fuera del proyecto), proveedores.py y alta.py
+  │                                        (cifradas, fuera del proyecto), proveedores.py, alta.py y dia.py (límites diarios)
   │
   ├── harness/mecanico/                    comandos sin IA (mecanico_cli.py, lanzado como una CLI más), extracto.py y
   │                                        tira.py (tiras comparativas de capturas)
   │
-  ├── harness/verificacion/verificar.py    la batería del proyecto (otro proceso)
+  ├── harness/verificacion/verificar.py    la batería del proyecto (otro proceso); fila.py, el turno por orden de llegada
   │
   ├── harness/hooks/limite_lecturas.py     hook de Claude Code: corta la muestra de imágenes
   ├── harness/hooks/orquestador.py         despertador y fin de turno: al orquestador se le llama solo con algo suyo
   │
-  └── harness/comun/                       configuracion.py (une config.json y ajustes/), ui.py (paleta, horario), estilo.py (dibujo), rutas.py
+  └── harness/comun/                       configuracion.py (une config.json y ajustes/), ui.py (paleta, horario), estilo.py (dibujo), rutas.py,
+                                           tiempos.py, memoria.py (la de la PC) y consola.py (textos que cmd.exe corta)
 ```
 
 ## Procesos

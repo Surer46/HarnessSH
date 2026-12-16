@@ -13,7 +13,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
-from harness.api import claves, proveedores  # noqa: E402
+from harness.api import claves, dia, proveedores  # noqa: E402
 from harness.api.clientes import ErrorApi, cliente  # noqa: E402
 from harness.api.herramientas import HERRAMIENTAS, Fallo, Negado, Taller  # noqa: E402
 from harness.comun import configuracion, rutas, tiempos, ui  # noqa: E402
@@ -98,6 +98,15 @@ def conversar(conf, modelo, esfuerzo, bloque, prompt, raiz, cuenta):
                 max_salida=conf.get("max_salida"), max_contexto=p["max_contexto"], avisar=lambda t: e(tipo="aviso", texto=t),
                 espera=tiempos.tiempo(ui.load_config(), "limites.max_min_respuesta_api",
                                       os.environ.get("FLUJO_EJECUTOR", "")) * 60)
+    quien, tope = os.environ.get("FLUJO_EJECUTOR", "") or bloque, dia.tope(conf)
+
+    def contar():
+        n = dia.peticiones(ui.DATOS, quien, p["proveedor"])
+        if tope and n >= tope:
+            raise ErrorApi("cuota", f"límite diario propio ({n} de {tope} peticiones, «max_peticiones_dia»); retry after "
+                                    f"{dia.segundos_hasta_reinicio(p['proveedor'])} s")
+        dia.sumar(ui.DATOS, quien, p["proveedor"])
+    c.antes_de_pedir = contar
     taller = Taller(raiz, conf, bloque, os.path.join(ui.DATOS, "logs"),
                     int(os.environ.get("FLUJO_LIMITE_IMAGENES") or 0), p["imagenes"])
     c.usuario(prompt)

@@ -72,6 +72,8 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
    nuevos. Si el error fue del ejecutor, reasigna (`asignar`) o descarta. Si se paró por una **DUDA**, la contesta con
    el mismo comando (`reintentar <tarea> "respuesta"`); contestar no gasta su tope de reintentos.
    - Para decirle algo a **una** tarea abierta: `flujo.cmd nota <tarea> "texto"` (va en su próximo intento).
+   - Un texto de varios renglones va con `--archivo <ruta>`: escrito en la orden, `flujo.cmd` solo recibe el primero.
+   - Para corregir con otro ejecutor: `veredicto <tarea> corrige "motivo" --ejecutor <nombre>`.
      `instrucciones.md` va a todas las tareas: lo que es de una sola no se pone ahí, porque se paga en todos los turnos.
    - Para corregir los archivos que declaró: `flujo.cmd archivos <tarea> <archivos...>`.
 5. **Publicar (si el proyecto lo activó).** Una tarea aceptada se integra en `main` y sube sola, con sus registros (ver

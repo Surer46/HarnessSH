@@ -10,6 +10,7 @@
 import fnmatch
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -214,7 +215,9 @@ class Base:
         """Las pendientes que no van a salir solas: retenidas, en un ciclo, a la espera de un veredicto o que dependen de
         una de ellas."""
         quietas = {m["clave"].split(":", 1)[1] for m in self.metas("retenida:")} | {x for c in self.ciclos() for x in c}
-        quietas |= {t["id"] for t in self.tareas("pendiente") if self.esperan_veredicto(t)}
+        subiendo = {t["id"] for t in self.publicandose()}
+        quietas |= {t["id"] for t in self.tareas("pendiente") if self.esperan_veredicto(t)
+                    or (self.espera_publicacion(t) and self.espera_publicacion(t) not in subiendo)}
         return {t["id"] for t in self.tareas("pendiente")
                 if t["id"] in quietas or quietas & self._alcanza(t.get("depende") or [])}
 
@@ -258,6 +261,8 @@ class Base:
             faltan = [d for d in t.get("depende") or [] if (self.tarea(d) or {}).get("estado") not in
                       ("por_revisar", "aceptada", "fallida")]
             return f"espera a sus dependencias ({', '.join(faltan)})"
+        if self.espera_publicacion(t):
+            return f"espera a que se publique {self.espera_publicacion(t)}: su rama choca con lo ya publicado"
         for a in self.publicandose():
             if conflicto(t["archivos"], a["archivos"], self.compartidos):
                 return f"pisa archivos con {a['id']}, que se está publicando; espera a que suba"
@@ -292,12 +297,31 @@ class Base:
                     continue
                 if any(conflicto(t["archivos"], a["archivos"], self.compartidos) for a in activas):
                     continue
-                if self.esperan_veredicto(t):
+                if self.esperan_veredicto(t) or self.espera_publicacion(t):
                     continue
                 if any(conflicto(t["archivos"], x, self.compartidos) for x in externos):  # trabajo propio anunciado por un satélite
                     continue
                 return t
             return None
+
+    # ------------------------------------------------------------------------------------------- correcciones
+    # Lo que pidió el orquestador va aparte de «nota»: una reasignación o un corte de cuota la reescriben, y la corrección
+    # se perdía. Se acumulan hasta que la tarea vuelve a pasar las pruebas.
+    def encargar(self, tid, texto, quien):
+        self.poner_meta(f"encargos:{tid}", json.dumps(self.encargos(tid) + [{"quien": quien, "texto": texto.strip()}],
+                                                      ensure_ascii=False))
+
+    def encargos(self, tid):
+        return json.loads(self.meta(f"encargos:{tid}") or "[]")
+
+    def encargos_atendidos(self, tid):
+        self.borrar_meta(f"encargos:{tid}")
+
+    def espera_publicacion(self, t):
+        """La tarea de la que depende y cuya rama chocó con lo publicado: hasta que se publique no puede nacer de ella."""
+        dep = self.meta(f"espera_publicar:{t['id']}")
+        d = self.tarea(dep) if dep else None
+        return dep if d and d["estado"] in ("por_revisar", "aceptada") and not self.meta(f"publicada:{dep}") else ""
 
     # ------------------------------------------------------------------------------------------- cuota
     def sin_cuota(self, ejecutor, ahora=None):
@@ -314,7 +338,7 @@ class Base:
             return ""
         if hasta - time.time() > 365 * 86400:  # sesión vencida: no tiene hora de vuelta (cuota.SIN_SESION_S)
             return "que el usuario inicie sesión"
-        return time.strftime("%H:%M", time.localtime(hasta))
+        return hora_de(hasta)
 
     def poner_sin_cuota(self, ejecutor, hasta):
         self.poner_meta(f"sin_cuota:{ejecutor}", hasta)
@@ -379,7 +403,7 @@ class Base:
     # ------------------------------------------------------------------------------------------- eventos
     def evento(self, tipo, texto, tarea=None, ejecutor=None):
         self.x("INSERT INTO eventos(ts, tipo, texto, tarea, ejecutor) VALUES(?,?,?,?,?)",
-               (time.time(), tipo, texto, tarea, ejecutor))
+               (time.time(), tipo, re.sub(r"\s*\n\s*", " · ", str(texto)), tarea, ejecutor))  # un renglón por evento
 
     def eventos(self, desde_id=0, limite=200):
         return self.q("SELECT * FROM (SELECT * FROM eventos WHERE id > ? ORDER BY id DESC LIMIT ?) ORDER BY id",
@@ -410,6 +434,13 @@ class Base:
         with self.lock:
             self.cx.execute("VACUUM INTO ?", (destino,))
         return destino
+
+
+def hora_de(ts):
+    """«15:30», «01:00 de mañana» o «18/12 01:00»: una hora sola engaña si no es de hoy."""
+    dias = round((inicio_del_dia(ts) - inicio_del_dia()) / 86400)
+    t = time.localtime(ts)
+    return time.strftime("%H:%M", t) + (" de mañana" if dias == 1 else "") if dias in (0, 1) else time.strftime("%d/%m %H:%M", t)
 
 
 def inicio_del_dia(ahora=None):

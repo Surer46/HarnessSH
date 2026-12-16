@@ -76,7 +76,8 @@ import sys
 import threading
 import time
 
-from harness.comun import configuracion, rutas, tiempos, ui
+from harness.api import dia, medidas
+from harness.comun import configuracion, memoria, rutas, tiempos, ui
 from harness.ejecutores.adaptadores import adaptador
 from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
@@ -89,9 +90,17 @@ from harness.nucleo.tareas import (INSTRUCCION_ENTREGA, NADA, duda_de, encolar, 
 PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "falso": "falso"}
 
 
+def _vineta(texto):
+    return "- " + str(texto).strip().replace("\n", "\n  ")
+
+
 SIN_TURNO = "sin turno para verificar: "  # así empieza la nota de una tarea hecha que no se pudo probar
 DUDA = "DUDA del ejecutor: "  # así empieza la nota de una tarea que se paró por una duda
 ARRANQUE_FALLIDO_S = 20  # un fallo sin consumo ni cambios en menos de esto es de configuración
+
+
+class EsperaPublicacion(Exception):
+    """La rama de la que nace la tarea choca con lo publicado: hay que esperar a que esa otra se publique."""
 
 
 class Seguimiento:
@@ -174,6 +183,7 @@ class Supervisor:
         self.duda_detiene = sup.get("duda_detiene", True)
         self.db.compartidos = publicar.compartidos(self.cfg)
         self._ult_latido = 0.0
+        self._medidas, self._ult_memoria, self.falta_memoria = {}, 0.0, ""
         self.entrada = os.path.join(self.datos, "entrada")
         lim = self.cfg.get("limites") or {}
         self.tope_tarea = lim.get("tokens_por_tarea", 500000) or None
@@ -326,12 +336,67 @@ class Supervisor:
                 self.db.poner_sin_cuota(nombre, manana)
                 self._ev("limite", f"{nombre} llegó a su tope diario ({hoy[nombre]:,} de {tope:,} tokens): queda "
                                    f"fuera hasta mañana y sus tareas pasan a otro".replace(",", " "), ejecutor=nombre)
+        self._revisar_peticiones()
         if self.tope_dia_alcanzado() and self.db.meta("tope_dia_avisado") != str(int(manana)):
             self.db.poner_meta("tope_dia_avisado", int(manana))
             self._ev("limite", f"Tope diario alcanzado ({sum(hoy.values()):,} de {self.tope_dia:,} tokens): no se lanza "
                                "nada nuevo hasta mañana; lo que corre termina".replace(",", " "))
 
     # ------------------------------------------------------------------------------------------- mecánico
+    def _revisar_peticiones(self):
+        """«max_peticiones_dia»: un ejecutor por API al que no le alcanzan las de hoy para una tarea suya típica queda fuera
+        hasta que su proveedor empiece otro día. Empezarla solo dejaría un turno a medias."""
+        for s in self.slots:
+            conf = configuracion.conf_de(self.cfg, s.cli, s.nombre) if not s.ocupado else {}
+            tope = dia.tope(conf) if conf.get("api") else 0
+            if not tope or self.db.sin_cuota(s.nombre):
+                continue
+            prov = str(conf["api"]).lower()
+            n = dia.peticiones(self.datos, s.nombre, prov)
+            if n and tope - n < min(tope, self._peticiones_tipicas(s.nombre)):
+                hasta = dia.hoy(prov)[1] + 60
+                self.db.poner_sin_cuota(s.nombre, hasta)
+                self._ev("limite", f"{s.nombre}: lleva {n} de {tope} peticiones hoy y no le alcanzan para otra tarea; queda "
+                                   f"fuera hasta las {dbmod.hora_de(hasta)}", ejecutor=s.nombre)
+
+    def _peticiones_tipicas(self, nombre):
+        """La mediana de sus últimos cinco turnos; 1 si todavía no hay con qué medir."""
+        ult = self.db.q("SELECT id, log FROM intentos WHERE ejecutor=? AND fin IS NOT NULL AND log<>'' ORDER BY id DESC LIMIT 5",
+                        (nombre,))
+        for x in ult:
+            if x["id"] not in self._medidas:
+                self._medidas[x["id"]] = (medidas.medir(self.db.abs(x["log"])) or {}).get("peticiones", 0)
+        xs = sorted(self._medidas[x["id"]] for x in ult if self._medidas[x["id"]])
+        return xs[len(xs) // 2] if xs else 1
+
+    def _repetir_por_memoria(self, s, que, verificar=False):
+        """Falló porque la PC se quedó sin memoria: no es de la tarea. Vuelve a la cola sin gastar intento, y sale cuando
+        haya memoria. Tras un par de veces deja de suponerse: False, y cuenta como cualquier fallo."""
+        t = self.db.tarea(s.tarea["id"])
+        n = int(self.db.meta(f"sin_memoria:{t['id']}") or 0) + 1
+        if n > memoria.VECES or s.cli == "satelite":
+            self.db.borrar_meta(f"sin_memoria:{t['id']}")
+            return False
+        self.db.poner_meta(f"sin_memoria:{t['id']}", n)
+        if verificar:  # el trabajo está hecho: solo se vuelve a probar
+            self.db.poner_meta(f"solo_verificar:{t['id']}", "1")
+        self.db.actualizar(t["id"], estado="pendiente", asignada=None,
+                           max_intentos=(t.get("max_intentos") or self.max_intentos) + 1)
+        self._ev("reintento", f"{t['id']}: {que} falló porque la PC se quedó sin memoria; se repite cuando haya, sin gastar "
+                              f"intento ({n} de {memoria.VECES})", t["id"], s.nombre)
+        self._liberar(s)
+        return True
+
+    def _sin_memoria(self):
+        """Por qué no se lanza nada ahora mismo, o "". Avisa una vez por episodio."""
+        if time.time() - self._ult_memoria >= 2:
+            self._ult_memoria, antes, self.falta_memoria = time.time(), self.falta_memoria, memoria.falta(self.cfg)
+            if self.falta_memoria and not antes:
+                self._ev("limite", f"{self.falta_memoria}: no se lanza nada nuevo hasta que se libere")
+            elif antes and not self.falta_memoria:
+                self._ev("supervisor", "Ya hay memoria: se sigue lanzando")
+        return self.falta_memoria
+
     def _fin_mecanico(self, s, est, status):
         """El mecánico terminó: su extracto queda como resultado (lo reciben las tareas que dependen de esta). Si
         cambió archivos y la tarea lo pide, se verifica como cualquier otra; si no, queda hecha (o fallida, con el
@@ -342,6 +407,8 @@ class Supervisor:
         primera = resultado.splitlines()[0]
         if status == "SUCCESS" and est.get("cambios") and s.tarea.get("verificar", 1):
             self._verificar(s)
+            return
+        if status == "SIN_MEMORIA" and self._repetir_por_memoria(s, "el comando"):
             return
         ok = status == "SUCCESS"
         self.db.actualizar(tid, estado="aceptada" if ok else "fallida", asignada=None, nota=primera)
@@ -480,7 +547,7 @@ class Supervisor:
             self._retomar_publicaciones()
             if not self.pausado and not self.tope_dia_alcanzado():
                 for s in self.slots:
-                    if not s.ocupado and not self.db.sin_cuota(s.nombre):
+                    if not s.ocupado and not self.db.sin_cuota(s.nombre) and not self._sin_memoria():
                         t = self.db.siguiente(s.nombre, s.cli, self._archivos_externos)
                         if t and self.tope_tarea and self.consumo_tarea(t["id"]) >= self.tope_tarea:
                             gasto = self.consumo_tarea(t["id"])
@@ -567,7 +634,31 @@ class Supervisor:
             self._git(wt, "checkout", "-q", rama)
         else:
             self._git(wt, "checkout", "-q", "-B", rama, desde)
+            if len(ramas_dep) == 1:
+                self._unir_lo_publicado(wt, tarea, rama, remota if pub["activo"] else self.rama_base, pub)
         return wt, rama
+
+    def _unir_lo_publicado(self, wt, tarea, rama, remota, pub):
+        """Una tarea que nace de la rama de otra trae también lo publicado después de que esa naciera. Un choque que no se
+        resuelve solo se espera: al publicarse la otra, queda resuelto."""
+        if self._git(wt, "rev-parse", "--verify", "-q", remota, check=False).returncode \
+                or publicar.contiene(wt, remota, "HEAD"):
+            return
+        r = self._git(wt, *self._identidad(wt), "merge", "-q", "--no-verify", "-m", f"Unión de {remota} en {rama}", remota,
+                      check=False)
+        if r.returncode == 0:
+            return
+        if publicar.resolver_triviales(wt, pub.get("union") or []) is not None and self._git(
+                wt, *self._identidad(wt), "commit", "-q", "--no-verify", "--no-edit", check=False).returncode == 0:
+            return
+        chocan = self._git(wt, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
+        self._git(wt, "merge", "--abort", check=False)
+        dep = next(d for d in tarea["depende"] if (self.db.tarea(d) or {}).get("rama") and self.db.tarea(d)["tipo"] == "ia")
+        detalle = f"la rama de {dep} choca con {remota}" + (f" en {', '.join(chocan[:5])}" if chocan else "")
+        if publicar.config_publicar(self.cfg)["activo"] and not self.db.meta(f"publicada:{dep}"):
+            self._git(wt, "checkout", "-q", "--detach", check=False)  # la rama vuelve a crearse cuando le toque
+            raise EsperaPublicacion(dep, detalle)
+        self._ev("bloqueo", f"{tarea['id']}: {detalle}; nace sin lo último publicado", tarea["id"])
 
     def _guardar_lo_de_otra(self, wt, rama):
         """Antes de limpiar el worktree para otra tarea: si la anterior sigue abierta (falló y espera su reintento) y
@@ -636,6 +727,7 @@ class Supervisor:
         partes += self._notas(tarea["id"])
         if n > 1:
             partes.append(self._traspaso(tarea, n, wt))
+        partes += self._encargos(tarea["id"])
         texto = "\n\n".join(self._instrucciones() + partes)
         conf = configuracion.conf_de(self.cfg, s.cli, s.nombre)
         estilo = ui.texto_estilo(self.cfg, conf) if s.cli != "falso" else ""
@@ -645,7 +737,13 @@ class Supervisor:
         """Lo que el orquestador agregó a esta tarea con «flujo.cmd nota» (va en cada intento que falte)."""
         notas = json.loads(self.db.meta(f"notas:{tid}") or "[]")
         return ["Notas del orquestador para esta tarea (mandan sobre lo anterior):\n"
-                + "\n".join(f"- {x}" for x in notas)] if notas else []
+                + "\n".join(_vineta(x) for x in notas)] if notas else []
+
+    def _encargos(self, tid):
+        """Las correcciones pedidas que nadie terminó todavía: van en cada intento, sea quien sea el ejecutor."""
+        xs = self.db.encargos(tid)
+        return ["LO QUE HAY QUE CORREGIR O TENER EN CUENTA AHORA (pedido al revisar; en orden: si algo se contradice, vale lo "
+                "último):\n" + "\n".join(_vineta(x["texto"]) for x in xs)] if xs else []
 
     def _traspaso(self, tarea, n, wt=""):
         """Lo que recibe un reintento del anterior: qué falló (las pruebas en rojo, con su mensaje), lo que dejó dicho
@@ -662,7 +760,9 @@ class Supervisor:
         for clave, nombre in (("decision", "DECISIÓN"), ("duda", "DUDA"), ("pendiente", "PENDIENTE")):
             if (entrega.get(clave) or "").lower().strip(" .«»\"") not in NADA | {""}:
                 out.append(f"- {nombre} del ejecutor anterior: {entrega[clave]}")
-        if tarea.get("nota"):
+        # La corrección va completa en su propio bloque (_encargos): aquí solo se repetiría.
+        if tarea.get("nota") and not (self.db.encargos(tarea["id"])
+                                      and tarea["nota"].startswith(("corrección pedida por", "reintento (orquestador)"))):
             out.append(f"- Nota: {tarea['nota']}")
         if wt:
             sucios, commits = self._avance(wt, tarea["id"])
@@ -769,6 +869,7 @@ class Supervisor:
         partes += self._notas(tarea["id"])
         if n > 1:
             partes.append(self._traspaso(tarea, n))
+        partes += self._encargos(tarea["id"])
         return "\n\n".join(x for x in partes if x)
 
     def _lanzar_remoto(self, s, tarea):
@@ -1006,6 +1107,11 @@ class Supervisor:
         n = (tarea.get("intentos") or 0) + 1
         try:
             wt, rama = self._preparar_worktree(s, tarea, reintento=n > 1)
+        except EsperaPublicacion as e:
+            dep, detalle = e.args
+            self.db.poner_meta(f"espera_publicar:{tarea['id']}", dep)
+            self._ev("espera", f"{tarea['id']}: {detalle}; espera a que se publique {dep}", tarea["id"])
+            return
         except Exception as e:
             self.db.actualizar(tarea["id"], estado="bloqueada", nota=f"No se pudo preparar el worktree: {e}")
             self._ev("bloqueo", f"{tarea['id']}: no se pudo preparar el worktree ({e})", tarea["id"], s.nombre)
@@ -1153,6 +1259,8 @@ class Supervisor:
         if es_sin_cuota(status, texto_fin):
             self._emergencia_cuota(s, status, texto_fin)
             return
+        if status != "SUCCESS" and memoria.RE_FALTA.search(texto_fin) and self._repetir_por_memoria(s, "su turno"):
+            return
         if status not in ("SUCCESS", "DETENIDO", "INTERRUMPIDO") and not uso_total and not est.get("cambios") \
                 and float(est.get("duracion_s") or 0) < ARRANQUE_FALLIDO_S:
             # Falló al arrancar, sin consumo ni cambios (un modelo que ya no existe, una CLI mal configurada): es
@@ -1290,12 +1398,13 @@ class Supervisor:
             if r.returncode != 0:
                 self._fallo(s, "no se pudo hacer commit en el worktree: " + (r.stderr or r.stdout).strip()[:200])
                 return
+            self.db.encargos_atendidos(tid)
             self.db.actualizar(tid, estado="por_revisar", asignada=None)
             self._sin_avance(True)
             self._ev("verificado", f"{tid}: pruebas en verde; queda en la rama {s.tarea.get('rama')} para revisión",
                      tid, s.nombre)
             self._liberar(s)
-        else:
+        elif not (est.get("sin_memoria") and self._repetir_por_memoria(s, "la verificación", verificar=True)):
             self._fallo(s, "las pruebas del proyecto fallaron", con_duda=True)
 
     # ------------------------------------------------------------------------------------------- entrada y cuota
@@ -1355,7 +1464,7 @@ class Supervisor:
             self._sin_sesion(s, t, nuevo)
             return
         aviso = (f"{s.nombre} se quedó sin cuota ({status}) a mitad de {t['id']}; queda fuera hasta "
-                 f"{time.strftime('%H:%M', time.localtime(hasta))}"
+                 f"{dbmod.hora_de(hasta)}"
                  f" ({'lo dijo la CLI' if informado else 'estimado: espera_cuota_min'})"
                  + (f"; también {', '.join(x.nombre for x in afectados if x is not s)} (mismo proveedor)"
                     if len(afectados) > 1 else ""))
@@ -1370,10 +1479,10 @@ class Supervisor:
             # reanudación: parte de su rama, con el avance guardado).
             self.db.actualizar(t["id"], estado="pendiente", ejecutor=s.nombre, asignada=None,
                                max_intentos=(t.get("max_intentos") or self.max_intentos) + 1,
-                               nota=f"espera cuota: sigue sola a las {time.strftime('%H:%M', time.localtime(hasta))} "
+                               nota=f"espera cuota: sigue sola a las {dbmod.hora_de(hasta)} "
                                     f"con {s.nombre}; el avance está en la rama {t.get('rama')}")
             self._ev("emergencia", f"{aviso}. No hay otro ejecutor con cuota: la tarea espera y sigue sola a las "
-                                   f"{time.strftime('%H:%M', time.localtime(hasta))}.", t["id"], s.nombre)
+                                   f"{dbmod.hora_de(hasta)}.", t["id"], s.nombre)
         self._liberar(s)
 
     def _sin_sesion(self, s, t, nuevo):

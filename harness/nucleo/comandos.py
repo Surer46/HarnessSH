@@ -11,7 +11,8 @@ import subprocess
 import sys
 import time
 
-from harness.comun import configuracion, ui
+from harness.api import dia
+from harness.comun import configuracion, memoria, ui
 from harness.nucleo import auditoria, publicar, tanda, turno_unico
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
@@ -132,6 +133,10 @@ def estado_cuota(base, cfg):
         linea += f" · hoy {gasto:,} tokens".replace(",", " ")
         if topes.get(n):
             linea += f" de {topes[n]:,}".replace(",", " ")
+        conf = configuracion.conf_de(cfg, c.get("cli"), n)
+        if conf.get("api"):
+            hechas, tope = dia.peticiones(base.dir, n, str(conf["api"]).lower()), dia.tope(conf)
+            linea += f" · {hechas}{f' de {tope}' if tope else ''} peticiones hoy" if hechas or tope else ""
         if (hoy.get(n) or {}).get("no_reportados"):
             linea += f" ({hoy[n]['no_reportados']} sin informar)"
         if corte:
@@ -341,7 +346,13 @@ def unirse_como_satelite(datos, url, nombre, carpeta=""):
             "verificación del proyecto en config.json si aún no está.")
 
 
-def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador", avisar=None):
+def _medida(texto):
+    """Cuánto se guardó: así se nota si la terminal cortó algo."""
+    n = len(texto.strip().splitlines())
+    return f"{n} renglón{'es' if n != 1 else ''}, {len(texto.strip())} caracteres".replace("renglónes", "renglones")
+
+
+def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador", avisar=None, ejecutor=None):
     """Veredicto sobre una tarea cerrada, escrito en su auditoría existente (nunca en otra). Lo usan
     «flujo.cmd veredicto» (el orquestador) y la tecla v de la interfaz (el usuario). Devuelve una línea."""
     t = base.tarea(tid)
@@ -362,6 +373,14 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador", avisar=
               "corrige": {"estado": "pendiente", "nota": f"corrección pedida por el {quien}: {motivo}",
                           # al menos dos: con uno solo, un tropiezo de la suite la bloqueaba
                           "max_intentos": max(t.get("max_intentos") or 0, (t.get("intentos") or 0) + 2)}}[decision]
+    if ejecutor and decision != "corrige":
+        raise ValueError("--ejecutor va con «corrige»: es quien hace la corrección")
+    if decision == "corrige":  # aparte de la nota: reasignarla o un corte de cuota no la borra
+        base.encargar(tid, motivo, quien)
+        if ejecutor:
+            cambio["ejecutor"] = ejecutor
+    else:
+        base.encargos_atendidos(tid)
     if decision == "acepta" and publicar.lista_para_publicar(cfg, repo)[0]:
         base.poner_meta(f"publicando:{tid}", time.time())  # antes de aceptarla: nadie toma sus archivos mientras sube
     base.actualizar(tid, **cambio)
@@ -373,7 +392,7 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador", avisar=
     elif decision == "descarta":
         limpiar_remota(base, cfg, tid)
     else:
-        extra = aviso_si_no_corre(base)
+        extra = f" · {_medida(motivo)}" + (f" → {ejecutor}" if ejecutor else "") + aviso_si_no_corre(base)
     if decision != "acepta" or not base.meta(f"publicada:{tid}"):  # publicada: la que se subió ya es la definitiva
         path = auditoria.escribir(base, base.tarea(tid), repo, rama_base)
     base.poner_meta(f"auditada:{tid}", repr(base.tarea(tid)["actualizada"]))
@@ -387,7 +406,7 @@ def _publicacion_vista(base, tid):
         base.poner_meta(f"visto_publicar:{tid}", motivo)
 
 
-def dar_veredictos(base, cfg, tareas, decision, motivo):
+def dar_veredictos(base, cfg, tareas, decision, motivo, ejecutor=None):
     """El mismo veredicto para una o varias, en orden (las publicaciones van en fila). Un tropiezo con una no detiene a las
     demás. Imprime una línea por tarea y devuelve los fallos."""
     tareas = list(dict.fromkeys(tareas))
@@ -397,7 +416,8 @@ def dar_veredictos(base, cfg, tareas, decision, motivo):
     fallos = []
     for tid in tareas:
         try:
-            print(dar_veredicto(base, cfg, tid, decision, motivo, avisar=lambda t: print(t, flush=True)), flush=True)
+            print(dar_veredicto(base, cfg, tid, decision, motivo, avisar=lambda t: print(t, flush=True),
+                                ejecutor=ejecutor), flush=True)
             _publicacion_vista(base, tid)
         except ValueError as e:
             fallos.append(str(e))
@@ -430,6 +450,7 @@ def motivos_de_espera(base, cfg):
             motivo = f"espera a {e}: fuera hasta {base.fuera_hasta(e)}"
         elif not motivo and e and e in ocupados:
             motivo = f"asignada a {e}, que está con {ocupados[e]}"
+        motivo = motivo or memoria.falta(cfg)
         if motivo:
             out[t["id"]] = motivo
     return out
@@ -483,6 +504,8 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
                 subprocess.run(["git", "-C", wt, "checkout", "-q", "--detach"], capture_output=True)
         subprocess.run(["git", "-C", repo, "branch", "-D", rama], capture_output=True)
         cambio["rama"] = None
+    if quien == "orquestador":  # su respuesta o su corrección llega aunque la tarea cambie de manos
+        base.encargar(tid, motivo, quien)
     base.actualizar(tid, **cambio)
     if quien == "orquestador" and not respuesta:
         base.poner_meta(f"reintentos:{tid}", hechos + 1)
@@ -500,7 +523,7 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
     auditoria.poner_veredicto(path, "reintenta", detalle, quien)
     auditoria.escribir(base, base.tarea(tid), repo, rama_base)
     base.evento("tarea", f"{tid}: vuelve a la cola ({quien}): {detalle}{levantada}", tid)
-    return f"{tid} vuelve a la cola con {nuevos} intento(s) nuevo(s){levantada}" + aviso_si_no_corre(base)
+    return f"{tid} vuelve a la cola con {nuevos} intento(s) nuevo(s) · motivo: {_medida(motivo)}{levantada}" + aviso_si_no_corre(base)
 
 
 def retener(base, tid, motivo):
@@ -525,8 +548,8 @@ def soltar(base, tid):
     return f"{tid} vuelve a su lugar en la cola" + aviso_si_no_corre(base)
 
 
-def agregar_nota(base, tid, texto):
-    """Una nota del orquestador para una tarea que sigue abierta: va en el prompt de su próximo intento, solo en esa
+def agregar_nota(base, tid, texto, reemplaza=False):
+    """Con `reemplaza`, anula las anteriores. Una nota del orquestador para una tarea que sigue abierta: va en el prompt de su próximo intento, solo en esa
     tarea (instrucciones.md va a todas)."""
     t = base.tarea(tid)
     if not t:
@@ -535,12 +558,16 @@ def agregar_nota(base, tid, texto):
         raise ValueError(f"{tid} está {t['estado'].replace('_', ' ')}: ya no tiene otro intento al que darle la nota")
     if not texto.strip():
         raise ValueError("la nota está vacía")
-    notas = json.loads(base.meta(f"notas:{tid}") or "[]") + [texto.strip()]
+    previas = json.loads(base.meta(f"notas:{tid}") or "[]")
+    notas = ([] if reemplaza else previas) + [texto.strip()]
     base.poner_meta(f"notas:{tid}", json.dumps(notas, ensure_ascii=False))
     base.evento("tarea", f"{tid}: nota del orquestador: {texto.strip()}", tid)
+    guardada = f"nota guardada ({_medida(texto)}" + (
+        f"; reemplaza {len(previas)} anterior(es))" if reemplaza and previas else
+        f"; van {len(notas)}, todas le llegan: --reemplaza anula las anteriores)" if len(notas) > 1 else ")")
     if t["estado"] in dbmod.ACTIVOS:
-        return f"{tid}: nota guardada; está en curso, así que solo le llega si hace falta otro intento"
-    return f"{tid}: nota guardada; le llega en su próximo intento" + (
+        return f"{tid}: {guardada}; está en curso, así que solo le llega si hace falta otro intento"
+    return f"{tid}: {guardada}; le llega en su próximo intento" + (
         " (está bloqueada: «flujo.cmd reintentar» la devuelve a la cola)" if t["estado"] in ("bloqueada", "fallida") else "")
 
 
@@ -728,6 +755,34 @@ def correr_sin_interfaz():
     return 0
 
 
+def _completar_texto(a):
+    """El texto de la orden: el escrito, o el de --archivo. También reparte las partes de «veredicto»."""
+    campo = "texto" if a.cmd == "nota" else "motivo"
+    if a.cmd == "veredicto":
+        i = next((i for i, x in enumerate(a.partes) if x in ("acepta", "corrige", "descarta")), 0)
+        if not i or len(a.partes) > i + 2:
+            raise ValueError("uso: flujo.cmd veredicto <tarea...> acepta|corrige|descarta \"motivo\" (entre comillas), o "
+                             "--archivo <ruta>")
+        a.tarea, a.decision, a.motivo = a.partes[:i], a.partes[i], (a.partes[i + 1:] or [None])[0]
+    if not hasattr(a, "archivo"):
+        return
+    if a.archivo:
+        if getattr(a, campo):
+            raise ValueError("el texto va en la orden o en --archivo, no en los dos")
+        if a.archivo == "-":
+            texto = sys.stdin.buffer.read().decode("utf-8-sig", "replace")
+        else:
+            with open(a.archivo, encoding="utf-8-sig") as f:
+                texto = f.read()
+        if not texto.strip():
+            raise ValueError(f"{a.archivo} está vacío")
+        setattr(a, campo, texto.replace("\r\n", "\n").strip())
+    elif not getattr(a, campo):
+        if a.cmd != "asignar":
+            raise ValueError(f"falta el {campo}: entre comillas, o --archivo <ruta>")
+        a.motivo = "pedido del orquestador"
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     ui.init_terminal()
@@ -749,7 +804,7 @@ def main(argv=None):
                                        "pasa al otro")
     g.add_argument("tarea")
     g.add_argument("ejecutor", help="nombre o CLI; «cualquiera» para el que convenga")
-    g.add_argument("motivo", nargs="?", default="pedido del orquestador")
+    g.add_argument("motivo", nargs="?")
     g.add_argument("--ya", action="store_true", help=argparse.SUPPRESS)  # aceptado; ya es el comportamiento
     rc = sub.add_parser("receta", help="encola una receta de config.json para el mecánico (sin IA)")
     rc.add_argument("nombre")
@@ -771,26 +826,26 @@ def main(argv=None):
     lr = sub.add_parser("leccion-recomendar", help="lo que opina el orquestador de una lección (la decide el usuario)")
     lr.add_argument("n", type=int)
     lr.add_argument("opcion", choices=("aprobar", "descartar"))
-    lr.add_argument("motivo")
+    lr.add_argument("motivo", nargs="?")
     ld = sub.add_parser("leccion-descartar", help="descarta una lección propuesta, o retira una aprobada")
     ld.add_argument("n", type=int)
     au = sub.add_parser("auditoria", help="escribe (o reescribe) la auditoría de una tarea y muestra dónde quedó")
     au.add_argument("tarea")
     v = sub.add_parser("veredicto", help="el veredicto del orquestador, escrito en la auditoría que ya existe")
-    v.add_argument("tarea", nargs="+", help="una o varias, si la decisión y el motivo son los mismos")
-    v.add_argument("decision", choices=("acepta", "corrige", "descarta"),
-                   help="acepta (queda aceptada) · corrige (vuelve a la cola con el motivo como traspaso) · descarta")
-    v.add_argument("motivo")
+    v.add_argument("partes", nargs="+", metavar="tarea... acepta|corrige|descarta [motivo]",
+                   help="una o varias tareas, si la decisión y el motivo son los mismos · acepta (queda aceptada) · corrige "
+                        "(vuelve a la cola con el motivo) · descarta")
+    v.add_argument("--ejecutor", help="con «corrige»: quién hace la corrección (nombre o CLI), sin otra orden")
     ri = sub.add_parser("reintentar", help="devuelve a la cola una tarea bloqueada o fallida (el error fue del "
                                            "orquestador: prompt, dependencia, configuración), con intentos nuevos")
     ri.add_argument("tarea")
-    ri.add_argument("motivo", help="qué estaba mal y qué se corrigió (queda en la auditoría)")
+    ri.add_argument("motivo", nargs="?", help="qué estaba mal y qué se corrigió (queda en la auditoría)")
     ri.add_argument("--prompt", help="archivo con el prompt corregido (un .md de entrada con su bloque text, o texto)")
     ri.add_argument("--intentos", type=int, default=0, help="intentos nuevos (por omisión, supervisor.max_intentos)")
     ri.add_argument("--desde-cero", action="store_true", help="descarta lo que dejaron los intentos anteriores")
     rt = sub.add_parser("retener", help="deja una tarea en la cola sin lanzarla, con el motivo a la vista")
     rt.add_argument("tarea")
-    rt.add_argument("motivo")
+    rt.add_argument("motivo", nargs="?")
     so = sub.add_parser("soltar", help="vuelve a dejar salir una tarea retenida")
     so.add_argument("tarea")
     de = sub.add_parser("dependencias", help="cambia de qué tareas depende una pendiente (sin nada: de ninguna)")
@@ -798,7 +853,11 @@ def main(argv=None):
     de.add_argument("de", nargs="*")
     nt = sub.add_parser("nota", help="agrega una nota del orquestador a una tarea abierta: va en su próximo intento")
     nt.add_argument("tarea")
-    nt.add_argument("texto")
+    nt.add_argument("texto", nargs="?")
+    nt.add_argument("--reemplaza", action="store_true", help="anula las notas anteriores de esa tarea")
+    for x in (g, lr, v, ri, rt, nt):
+        x.add_argument("--archivo", help="lee el texto de un archivo («-»: la entrada estándar). Para más de un renglón: "
+                                         "flujo.cmd pierde lo que sigue a un salto de línea")
     ar = sub.add_parser("archivos", help="corrige los archivos que declaró una tarea que no está corriendo")
     ar.add_argument("tarea")
     ar.add_argument("archivos", nargs="+")
@@ -854,6 +913,10 @@ def main(argv=None):
     r = sub.add_parser("respaldar", help="copia consistente de la base (aunque el harness esté corriendo)")
     r.add_argument("destino")
     a = ap.parse_args(argv)
+    try:
+        _completar_texto(a)
+    except (OSError, ValueError) as e:
+        sys.exit(str(e))
     cfg = ui.load_config()
     base = dbmod.abrir(ui.DATOS)
     base.compartidos = publicar.compartidos(cfg)
@@ -912,7 +975,8 @@ def main(argv=None):
             print(decidir_leccion(ui.DATOS, a.n, a.cmd == "leccion-aprobar", getattr(a, "texto", ""),
                                   "flujo.cmd"))
         elif a.cmd == "veredicto":
-            fallos = dar_veredictos(base, cfg, a.tarea, a.decision, a.motivo)
+            fallos = dar_veredictos(base, cfg, a.tarea, a.decision, a.motivo,
+                                    resolver_ejecutor(cfg, a.ejecutor) if a.ejecutor else None)
             if fallos:
                 raise ValueError("\n".join(fallos))
         elif a.cmd == "entregas":
@@ -954,7 +1018,7 @@ def main(argv=None):
             base.evento("tarea", f"{a.tarea}: depende de {', '.join(a.de) or 'ninguna'}", a.tarea)
             print(f"{a.tarea} depende de {', '.join(a.de) or 'ninguna'}" + aviso_si_no_corre(base))
         elif a.cmd == "nota":
-            print(agregar_nota(base, a.tarea, a.texto))
+            print(agregar_nota(base, a.tarea, a.texto, a.reemplaza))
         elif a.cmd == "archivos":
             print(cambiar_archivos(base, a.tarea, a.archivos))
         elif a.cmd == "al-dia":

@@ -19,7 +19,8 @@ Uso:
 (Nombres anteriores que se siguen aceptando: --dirs, --ctest, --gui, --solo-gui.)
 
 - Respeta la pausa nocturna: si el flujo está en pausa (o es hora de cierre sin tiempo extra), no arranca (código 3).
-- Espera su turno: mientras exista el candado o corra un proceso de la lista "ocupado", no empieza.
+- Espera su turno, por orden de llegada: mientras exista el candado o corra un proceso de la lista "ocupado", no empieza.
+  Tampoco si casi no queda memoria (supervisor.min_memoria_mb).
 - Cada paso escribe su salida completa en logs/verificacion-<nombre>-<fecha>/ y una línea de resumen en pantalla.
 - Al terminar escribe estado/verificacion-<nombre>.json (pasos, códigos, horas). Mientras corre, el tablero muestra su
   avance (estado/verificacion-<nombre>.vivo.json). Código de salida 0 solo si todo pasó.
@@ -34,7 +35,8 @@ import subprocess
 import sys
 import time
 
-from harness.comun import tiempos, ui
+from harness.comun import memoria, tiempos, ui
+from harness.verificacion.fila import Fila
 
 LOGS = os.path.join(ui.DATOS, "logs")
 ESTADO = os.path.join(ui.DATOS, "estado")
@@ -211,7 +213,7 @@ class Bateria:
         if cortado:
             extra = cortado + (f" · {extra}" if extra else "")
         p = {"paso": clave, "codigo": codigo, "inicio": ini, "fin": ahora(), "resumen": extra,
-             "log": os.path.relpath(log, ui.DATOS)}
+             "log": os.path.relpath(log, ui.DATOS), "sin_memoria": memoria.fue_por_memoria(codigo, texto)}
         if codigo and exe:
             p["fallas"], p["n_fallas"] = (final_de(texto), 0) if resumen is resumen_compilacion \
                 else fallas_pruebas(texto, self.conf)
@@ -354,14 +356,15 @@ def main():
     print(f"{ui.c('marca')}▌{R} {B}Verificación {args.nombre}{R}  {ui.c('tenue')}{repo} · {ahora()}{R}", flush=True)
 
     candado = conf.get("candado", "")  # vacío: el proyecto no usa candado (pruebas que no se pisan entre sí)
-    tomado, error = False, ""
+    fila, error = Fila(candado, args.nombre) if candado else None, ""
+
+    def turno():
+        """Por qué todavía no toca, o "" si ya se puede empezar (con el candado a nuestro nombre)."""
+        motivo = (fila.antes() if fila else "") or ocupado(conf) or memoria.falta(ui.load_config())
+        return motivo or ("candado" if fila and not fila.tomar() else "")
     tras_arreglos = None
     try:
-        bat.esperar(lambda: ocupado(conf), "Esperando turno", tope=ESPERA)
-        if candado and not bat.detenida:  # si se pidió parar mientras esperaba, no toma el candado
-            with open(candado, "w", encoding="utf-8") as f:
-                f.write(f"orquestador {datetime.datetime.now():%Y-%m-%d %H:%M:%S}")
-            tomado = True
+        bat.esperar(turno, "Esperando turno", tope=ESPERA)
         # Arreglos automáticos (formateadores, lint --fix): antes de compilar y probar, para que un detalle de formato
         # no cueste un reintento de IA. Lo que cambien entra en el commit de la tarea. Si uno falla, no tumba la
         # batería (las pruebas dirán si importa).
@@ -411,11 +414,8 @@ def main():
         error = f"{type(e).__name__}: {e}"
         print(f"{ui.c('error')}Error inesperado: {error}{R}")
     finally:
-        if tomado:
-            try:
-                os.remove(candado)
-            except OSError:
-                pass
+        if fila:
+            fila.soltar()
         bat.cerrar()
 
     if bat.detenida:
@@ -423,6 +423,7 @@ def main():
         print(f"{ui.c('aviso')}⏹ Detenida: {bat.detenida}{R}")
     ok = len(bat.pasos) == total and all(p["codigo"] == 0 for p in bat.pasos)
     estado = {"nombre": args.nombre, "repo": repo, "ok": ok, "error": error, "pasos": bat.pasos, "total": total, "sin_turno": bat.sin_turno,
+              "sin_memoria": any(p.get("sin_memoria") for p in bat.pasos),
               "logs": os.path.relpath(bat.logdir, ui.DATOS), "fin": datetime.datetime.now().isoformat(timespec="seconds")}
     if tras_arreglos is not None:
         estado["sin_seguimiento_tras_arreglos"] = tras_arreglos

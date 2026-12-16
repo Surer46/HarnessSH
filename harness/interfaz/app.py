@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -344,6 +345,35 @@ class Caja(Static):
             estilo.pinta("tenue", "  " + cuenta) if cuenta else "")
         cuerpo = [estilo.recortar(x, self.ancho) for x in lineas[:self.alto]]
         self.update(ansi("\n".join([encabezado, ""] + cuerpo)))
+
+
+def anotar_error(datos, que, e):
+    """Un fallo de la pantalla queda escrito (logs/interfaz-errores.log): no tiene dónde más verse."""
+    try:
+        path = os.path.join(datos, "logs", "interfaz-errores.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {que}: " + "".join(
+                traceback.format_exception(type(e), e, e.__traceback__))[-4000:] + "\n")
+    except (OSError, MemoryError):
+        pass
+
+
+def revivir_dibujo(driver):
+    """Textual escribe en la terminal desde un hilo propio que muere con la primera excepción (sin memoria, por ejemplo). Desde
+    ahí su fila se llena y la pantalla se queda bloqueada para siempre, con el supervisor andando. Se pone otro hilo y se
+    vacía la fila del muerto, que suelta a quien esperaba. True si hizo falta."""
+    viejo = getattr(driver, "_writer_thread", None)
+    if viejo is None or viejo.is_alive() or not hasattr(viejo, "_queue"):
+        return False
+    nuevo = type(viejo)(viejo._file)
+    nuevo.start()
+    driver._writer_thread = nuevo
+    for _ in range(20):  # el que esperaba lugar puede dejar algo más
+        while not viejo._queue.empty():
+            viejo._queue.get_nowait()
+        time.sleep(0.02)
+    return True
 
 
 class ParaTi(Caja):
@@ -1118,6 +1148,28 @@ class FlujoApp(App):
             self.vig = recarga.Vigilante(self.sup.datos)
             self.set_interval(1.0, self._revisar_codigo)
         self.refrescar()
+        if not self.is_headless:
+            threading.Thread(target=self._vigilar_dibujo, daemon=True).start()
+
+    # ------------------------------------------------------------------------------------------- que la pantalla no se congele
+    def _vigilar_dibujo(self):
+        while not self._exit:
+            time.sleep(2)
+            try:
+                if not self._exit and revivir_dibujo(self._driver):
+                    self.sup.db.evento("error", "La pantalla se había congelado (murió el hilo que la dibuja); se recuperó. "
+                                                "Detalle en logs/interfaz-errores.log")
+                    self.call_from_thread(self.refresh, layout=True)
+            except Exception as e:  # sin memoria también puede fallar esto: se intenta en la próxima vuelta
+                anotar_error(self.sup.datos, "al recuperar la pantalla", e)
+
+    def _fallo_de_dibujo(self, que, e):
+        """Un error al dibujar no cierra la interfaz ni la deja quieta: se anota y la próxima vuelta lo intenta de nuevo."""
+        if self.is_headless:  # en las pruebas no se esconde
+            raise e
+        if time.time() - self._cache.get("fallo_dibujo", 0) > 60:
+            self._cache["fallo_dibujo"] = time.time()
+            anotar_error(self.sup.datos, que, e)
 
     # ------------------------------------------------------------------------------------------- actualización en caliente
     def _revisar_codigo(self):
@@ -1161,6 +1213,8 @@ class FlujoApp(App):
             self._refrescar()
         except NoMatches:  # la pantalla se está desmontando (al salir): no hay nada que actualizar
             pass
+        except Exception as e:
+            self._fallo_de_dibujo("al refrescar", e)
 
     def _refrescar(self):
         for seg in self.seguidores:
@@ -1309,6 +1363,8 @@ class FlujoApp(App):
             self._animar()
         except NoMatches:
             pass
+        except Exception as e:
+            self._fallo_de_dibujo("al dibujar", e)
 
     def _animar(self):
         t = time.time()
@@ -1333,6 +1389,11 @@ class FlujoApp(App):
         else:
             n = len(sup.ocupados())
             est = estilo.pinta("ok", "en marcha") + estilo.pinta("tenue", f" · {n} trabajando")
+            callado = t - sup._ult_latido if sup._ult_latido else 0
+            if callado > 60:  # el reloj de la derecha anda y esto no: lo parado es el supervisor, no la pantalla
+                est = estilo.pinta("aviso", f"el supervisor no responde hace {estilo.duracion(callado)}")
+            elif sup.falta_memoria:
+                est += estilo.pinta("aviso", " · poca memoria: no se lanza nada nuevo")
         total = sum(c["total"] or 0 for c in self._cache.get("consumo", []))
         sin = sum(c["no_reportados"] or 0 for c in self._cache.get("consumo", []))
         tokens = f"tokens hoy {total:,}".replace(",", " ") + (
@@ -1908,6 +1969,8 @@ def main(argv=None):
             except EOFError:
                 pass
         sys.exit(4)
+    threading.excepthook = lambda x: anotar_error(ui.DATOS, f"hilo {x.thread.name if x.thread else '?'}",
+                                                  x.exc_value or x.exc_type())
     app = FlujoApp(salir_al_terminar="--salir-al-terminar" in argv)
     app.run()
     sys.exit(app.return_code or 0)

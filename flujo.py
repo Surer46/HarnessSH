@@ -193,6 +193,11 @@ def main():
         from harness.nucleo import mantenimiento
         sys.exit(mantenimiento.main(args))
     if nombre in SUPERVISOR:
+        from harness.comun import consola
+        falto = consola.perdido()
+        if falto:  # mejor no hacer nada que guardar una nota a medias
+            sys.exit(f"No se hizo nada: flujo.cmd solo recibe el primer renglón y se perdieron {len(falto.splitlines())} "
+                     "renglón(es). Escribe el texto en un archivo y usa --archivo <ruta>.")
         from harness.nucleo import supervisor
         sys.exit(supervisor.main(args))
     if nombre == "pruebas":

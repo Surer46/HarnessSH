@@ -19,7 +19,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
-from harness.comun import tiempos, ui  # noqa: E402
+from harness.comun import memoria, tiempos, ui  # noqa: E402
 from harness.mecanico.extracto import extracto  # noqa: E402
 
 TOPE = "mecanico.max_min_paso"
@@ -89,7 +89,8 @@ def main():
     cab = (f"Código {codigo}" + (f" en «{fallo}»" if fallo else "") + f" · {len(pasos)} paso(s) · "
            f"{time.time() - t0:.1f} s\nSalida completa: {salida_path}")
     cero = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}
-    e(tipo="fin", status="SUCCESS" if codigo == 0 else f"CODIGO_{codigo}", respuesta=f"{cab}\n\n{resumen}",
+    e(tipo="fin", status="SUCCESS" if codigo == 0 else "SIN_MEMORIA" if memoria.fue_por_memoria(codigo, "\n".join(todo))
+      else f"CODIGO_{codigo}", respuesta=f"{cab}\n\n{resumen}",
       uso=cero, duracion=round(time.time() - t0, 2), conv=f"mecanico-{tarea}")
 
 

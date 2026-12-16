@@ -151,7 +151,9 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 | Auditoría de una tarea | automática al quedar «por revisar», «bloqueada» o «aceptada»: `Auditorias/auditoria-<fecha>-<tarea>.md` en el repo del proyecto, con estado y motivo, rama y commit, cada intento (ejecutor, modelo, resultado, duración, tokens o «no reportado», verificación), `git diff --stat`, permisos negados, DECISIÓN/DUDA/PENDIENTE del ejecutor y los prompts enviados. **El orquestador no crea otra auditoría ni la reescribe a mano:** lee la existente y deja su veredicto con el comando de abajo. `flujo.cmd auditoria T003` la regenera y dice dónde está |
 | Reintentar una bloqueada cuyo error fue del orquestador | `flujo.cmd reintentar T003 "motivo" [--prompt <archivo.md>] [--intentos N] [--desde-cero]`: vuelve a la cola con intentos nuevos (por omisión, `max_intentos`). Con `--prompt`, el corregido reemplaza al anterior; con `--desde-cero`, se descarta lo que dejaron los intentos anteriores. Queda en la auditoría. Si el harness estaba pausado por intentos sin avance, la pausa se levanta. Tope: `limites.reintentos_orquestador` (2 por tarea); pasado, decide el usuario con la tecla `r`. El tope de tokens por tarea sigue valiendo |
 | Contestar la DUDA de un ejecutor | Si las pruebas fallan (o no cambió nada) y dejó una DUDA, la tarea se para sin gastar otro intento. `flujo.cmd reintentar T003 "respuesta"`: no cuenta para `reintentos_orquestador`. Para reintentar siempre sin preguntar, `supervisor.duda_detiene: false` |
-| Agregar una nota a una tarea | `flujo.cmd nota T003 "texto"`: va en su próximo intento, solo en esa tarea |
+| Agregar una nota a una tarea | `flujo.cmd nota T003 "texto"`: va en su próximo intento, solo en esa tarea. Se acumulan; `--reemplaza` anula las anteriores |
+| Un texto de varios renglones | `--archivo <ruta>` (o `--archivo -` para la entrada estándar) en `veredicto`, `nota`, `reintentar`, `asignar`, `retener` y `leccion-recomendar`. `flujo.cmd` solo recibe el primer renglón de un texto escrito en la orden: si se pierde algo, no hace nada y lo dice |
+| Corregir con otro ejecutor | `flujo.cmd veredicto T003 corrige "motivo" --ejecutor <nombre>`, en una sola orden. La corrección llega completa a cada intento, también si la tarea cambia de manos, hasta que vuelva a pasar las pruebas |
 | Corregir los archivos declarados | `flujo.cmd archivos T003 src/a.py docs/`: en una tarea que no esté corriendo |
 | Poner al día tu rama local | `flujo.cmd al-dia`: la avanza hasta lo publicado (`--ff-only`), sin tocar lo que tengas a medias |
 | Cada cuántas entregas se llama al orquestador | `flujo.cmd tanda 3 [--espera 45] [--al-vaciarse si\|no] [--urgentes si\|no]`, o `c` en la interfaz. Sin nada, muestra cómo va. Por omisión, 1: una llamada por entrega. Ver «Entregas en tandas» en `flujo-autonomo.md` |
@@ -173,7 +175,7 @@ herramienta y el resumen final). La salida completa queda en `logs/`.
 | Para | Cómo |
 |---|---|
 | Que corra comandos | Una tarea con `- Tipo: comando` y los pasos en un bloque ```bash (uno por renglón). Si cambia archivos, se verifica y queda «por revisar»; si no, queda hecha, o «fallida» con el error como resultado |
-| Que una tarea de IA reciba el resultado | `- Depende de: T012`: espera a que termine y recibe el extracto en su prompt (no repite el comando). Si depende de una de IA, parte de su rama |
+| Que una tarea de IA reciba el resultado | `- Depende de: T012`: espera a que termine y recibe el extracto en su prompt (no repite el comando). Si depende de una de IA, parte de su rama y trae también lo publicado después. Si chocan, espera a que la otra se publique |
 | Comparar capturas sin abrirlas todas | `flujo.cmd tira <salida.png> <imágenes...> --recorte X,Y,ANCHO,ALTO [--alto 360] [--etiquetas "antes,después"]`: una imagen chica con la misma zona de cada captura, lado a lado y con su nombre. El prompt apunta a la tira y el ejecutor abre una imagen en vez de varias (necesita Pillow) |
 | Que la IA empiece con datos | `- Contexto: git log -5 --oneline; pytest --co -q` (o nombres de recetas): el mecánico lo corre antes y el resultado llega en el prompt |
 | Secuencias con nombre | `recetas` en `config.json`: `{"limpiar": ["cmake --build build --target clean"]}`; `flujo.cmd receta limpiar` o `- Receta: limpiar` |
@@ -355,14 +357,20 @@ muy bajo.
 **Imágenes:** se activan solas al dar de alta Anthropic, Gemini u OpenAI, o un modelo con «vl» o «vision» en su nombre. En
 los demás, `"imagenes": true` en su entrada.
 
-En `config.json` queda así (opcionales: `url`, `protocolo`, `esfuerzo`, `max_salida`, `max_vueltas`, `max_contexto`, `imagenes`,
+En `config.json` queda así (opcionales: `url`, `protocolo`, `esfuerzo`, `max_salida`, `max_vueltas`, `max_contexto`, `max_peticiones_dia`, `imagenes`,
 `reglas_sistema` y `clave`, para usar otra guardada con ese nombre):
 
 ```json
 "ejecutores": { "api-gemini": { "api": "gemini", "modelo": "...", "permitidos": ["git diff*"], "prohibidos": ["git push*"] } }
 ```
 
-**Si algo falla:** un fallo pasajero se reintenta hasta 4 veces. Sin saldo o con el límite agotado, el ejecutor queda sin
+**Planes gratuitos:** muchos limitan las peticiones por día, no los tokens (cada respuesta del modelo es una petición).
+`"max_peticiones_dia": 20` en su entrada las cuenta y no pasa de ahí; si las que quedan no alcanzan para un turno típico de ese
+ejecutor, no se le da otra tarea hasta mañana. `flujo.cmd cuota` muestra cuántas lleva. Cada ejecutor lleva su propia cuenta:
+no ve lo que gastes por fuera con la misma clave.
+
+**Si algo falla:** un límite diario no se reintenta: el ejecutor queda fuera hasta que su proveedor empiece otro día (Gemini,
+a la medianoche del Pacífico; los demás, lo que digan o la medianoche UTC). Un fallo pasajero se reintenta hasta 4 veces. Sin saldo o con el límite agotado, el ejecutor queda sin
 cuota y su tarea pasa a otro. Con la clave rechazada, queda fuera hasta que guardes una válida y corras
 `flujo.cmd reactivar <ejecutor>`.
 
@@ -378,6 +386,7 @@ Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.
 | Intentos seguidos sin avance verificado | `intentos_sin_avance` (4) | Pausa y aviso en «Para ti»; `p` reanuda. Si la causa fue un error del orquestador, `flujo.cmd reintentar` la levanta |
 | Reintentos del orquestador | `reintentos_orquestador` (2 por tarea) | `flujo.cmd reintentar` se niega y la decisión pasa al usuario (tecla `r`) |
 | Muestra de imágenes por turno | `imagenes_por_turno` (5; 0 = sin límite) | Se corta el turno; en Claude, un hook niega la lectura de más antes de que ocurra |
+| Memoria de la PC | `supervisor.min_memoria_mb` (1024; 0 = no se mira) | Con menos memoria virtual libre no se lanza otro ejecutor ni otra verificación, y se avisa. Un fallo por falta de memoria se repite cuando haya, sin gastar intento (dos veces; después cuenta como fallo) |
 | Comando colgado del ejecutor | `max_min_comando` (10; 0 = sin límite) | Un comando de shell del ejecutor que pasa ese tiempo (un Godot que nunca cierra) se corta solo, sin cortar a la CLI: recibe el error y sigue su turno. Queda en la auditoría y en los eventos. Si no se puede cortar solo el comando, se detiene el turno. Incluye los que OpenCode pasa a segundo plano cuando vencen su propio plazo (los da por «completados», pero siguen corriendo); los que aún sigan al terminar el turno también se cortan. No aplica al mecánico ni a lo que Claude lanza a propósito en segundo plano |
 | Tiempo y reintentos | `supervisor.max_min_tarea`, `supervisor.max_intentos` | Se detiene limpio / pasa a «Para ti» |
 
@@ -409,7 +418,7 @@ omisión.
 | `limites.max_min_respuesta_api` | 10 min (0 = sin límite) | El silencio de una API antes de repetir la petición (una sola vez) o darla por caída. Súbelo con un modelo local lento |
 | `mecanico.max_min_paso` | 0 (sin límite propio) | Un paso del mecánico; al pasar, la tarea falla con ese motivo |
 | `verificacion.max_min_paso` | 0 (sin límite) | Un paso de la verificación (compilar, pruebas o interfaz). Al pasar, se corta con todo lo que lanzó y cuenta como fallo, con el motivo en el resumen. No incluye la espera del turno ni `arreglos` |
-| `verificacion.max_min_espera` | 30 min (0 = sin límite) | Cuánto se espera el turno (el `candado` y los procesos de `ocupado`) antes de verificar. Al pasar, la tarea queda bloqueada, con el número, la hora y el comando de los procesos que ocupan el turno. No cuenta como fallo, y `flujo.cmd reintentar` la verifica sin otro turno de IA. Al publicar, la publicación falla con ese motivo |
+| `verificacion.max_min_espera` | 30 min (0 = sin límite) | Cuánto se espera el turno (el `candado` y los procesos de `ocupado`) antes de verificar. Se atienden por orden de llegada. Al pasar, la tarea queda bloqueada, con el número, la hora y el comando de los procesos que ocupan el turno. No cuenta como fallo, y `flujo.cmd reintentar` la verifica sin otro turno de IA. Al publicar, la publicación falla con ese motivo |
 | `verificacion.sin_tocar_s` | 210 s | PC sin uso antes de una prueba de `--sin-tocar` (rige desde la próxima batería) |
 | `publicar.max_s_git` | 180 s | Una orden de git al publicar (súbelo con un repositorio grande o una red lenta) |
 | `coordinacion.max_s_git` | 120 s | Una orden de git con los satélites |

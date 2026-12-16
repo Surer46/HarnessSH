@@ -32,6 +32,7 @@ MODULOS = {"ejecutor.py": "harness.ejecutores.ejecutor", "verificar.py": "harnes
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ENV = {k: v for k, v in os.environ.items() if k != "FLUJO_DATOS"}  # cada prueba usa los datos de su copia
 ENV["PYTHONIOENCODING"] = "utf-8"
+ENV["FLUJO_MEMORIA_LIBRE_MB"] = "999999"  # que no dependa de lo que tenga abierto esta PC
 ENV["FLUJO_FALSO_VEL"] = "0"  # el ejecutor falso sin esperas
 DATOS = os.path.abspath(os.environ.get("FLUJO_DATOS") or RAIZ)
 
@@ -1563,6 +1564,373 @@ asyncio.run(main())
             assert os.path.isdir(os.path.join(base, "ajustes")) == repartida
         finally:
             shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_correccion_no_se_pierde_al_reasignar():
+    """«corrige» y enseguida «asignar» (o un corte de cuota): el prompt lleva la corrección completa, hasta que la tarea
+    vuelve a pasar las pruebas. «corrige --ejecutor» hace las dos cosas en una orden."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        from harness.nucleo.supervisor import Supervisor
+        repo = proyecto_con_limites(base, ["Falso A", "Falso B"], {}, [("Uno", "haz algo", ["falso/"])])
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        largo = os.path.join(base, "puntos.txt")
+        open(largo, "w", encoding="utf-8").write("1) falta el marco 34\n2) falta el marco 37\n")
+        cod, out = correr(base, "flujo.py", "veredicto", "T001", "corrige", "--archivo", largo, "--ejecutor", "Falso B")
+        assert cod == 0 and "2 renglones" in out and "→ Falso B" in out, out
+        b = dbmod.abrir(base)
+        t = b.tarea("T001")
+        assert t["estado"] == "pendiente" and t["ejecutor"] == "Falso B", t
+        sup = Supervisor(datos=base, cfg=json.load(open(os.path.join(base, "config.json"), encoding="utf-8")), base=b)
+        a = sup.slots[0]
+        # Lo que hace una reasignación de emergencia con la nota.
+        b.actualizar("T001", nota="reasignada de Falso B a Falso A por emergencia (sin cuota)")
+        texto = sup._componer_prompt(a, b.tarea("T001"), 2)
+        assert "falta el marco 34" in texto and "falta el marco 37" in texto and "reasignada de Falso B" in texto, texto
+        b.actualizar("T001", nota="corrección pedida por el orquestador: 1) falta el marco 34")
+        assert sup._componer_prompt(a, b.tarea("T001"), 2).count("falta el marco 34") == 1  # sin repetirla
+        # Bloqueada y reintentada: se acumulan, en orden.
+        b.actualizar("T001", estado="bloqueada")
+        cod, out = correr(base, "flujo.py", "reintentar", "T001", "usa la paleta nueva")
+        texto = sup._componer_prompt(a, b.tarea("T001"), 2)
+        assert cod == 0 and texto.index("marco 34") < texto.index("usa la paleta nueva"), (out, texto)
+        # Notas: lo guardado se dice, y --reemplaza anula las anteriores.
+        for i, extra in enumerate(([], [], ["--reemplaza"])):
+            cod, out = correr(base, "flujo.py", "nota", "T001", f"versión {i}", *extra)
+            assert cod == 0 and "1 renglón, 9 caracteres" in out, out
+        texto = sup._componer_prompt(a, b.tarea("T001"), 2)
+        assert "versión 2" in texto and "versión 0" not in texto and "reemplaza 2" in out, (out, texto)
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        assert b.tarea("T001")["estado"] == "por_revisar" and not b.encargos("T001"), out[-1500:]
+        prompts = sorted(os.listdir(os.path.join(repo, "Prompts")))
+        assert "falta el marco 37" in open(os.path.join(repo, "Prompts", prompts[0]), encoding="utf-8").read() \
+            or "falta el marco 37" in open(os.path.join(repo, "Prompts", prompts[-1]), encoding="utf-8").read(), prompts
+        for mal in (("veredicto", "T001", "corrige"), ("nota", "T001"), ("veredicto", "acepta", "bien"),
+                    ("veredicto", "T001", "acepta", "bien", "--ejecutor", "Falso A"),
+                    ("nota", "T001", "x", "--archivo", largo)):
+            cod, out = correr(base, "flujo.py", *mal)
+            assert cod != 0 and "Traceback" not in out, (mal, out)
+        b.cerrar()
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_texto_cortado_por_cmd_no_se_guarda():
+    """flujo.cmd pierde lo que sigue a un salto de línea: antes se guardaba el primer renglón como si fuera todo. Ahora no
+    hace nada y lo dice; --archivo y la entrada estándar lo reciben entero."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.comun import ui as ui_copia
+        from harness.nucleo import db as dbmod
+        cmd = os.path.join(base, "flujo.cmd")
+        open(cmd, "w", newline="\r\n").write(ui_copia.LANZADOR.replace("{codigo}", base))
+        b = dbmod.abrir(base)
+        tid = b.agregar("Uno", "x")
+        notas = lambda: json.loads(b.meta(f"notas:{tid}") or "[]")  # noqa: E731
+
+        def ps(orden):
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", orden], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", env=ENV, timeout=60, cwd=base)
+            return r.returncode, r.stdout + r.stderr
+        cod, out = ps(f"& '{cmd}' nota {tid} \"primero`nsegundo`ntercero\"; exit $LASTEXITCODE")
+        assert cod != 0 and "se perdieron 2" in out and "--archivo" in out and not notas(), out
+        cod, out = ps(f"& '{cmd}' nota {tid} 'un renglon'; exit $LASTEXITCODE")
+        assert cod == 0 and notas() == ["un renglon"], out
+        r = subprocess.run([cmd, "nota", tid, "--archivo", "-", "--reemplaza"], input="uno\ndos\n", capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", env=ENV, timeout=60)
+        assert r.returncode == 0 and notas() == ["uno\ndos"] and "2 renglones" in r.stdout, r.stdout + r.stderr
+        b.cerrar()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_limite_diario_de_una_api():
+    """Un 429 por día no se reintenta a los minutos: el ejecutor queda fuera hasta que su proveedor empieza otro día. Con
+    «max_peticiones_dia», no pasa de ahí ni se le da una tarea que no le alcanza."""
+    import calendar
+    sys.path.insert(0, RAIZ)
+    from harness.api import dia, proveedores
+    from harness.api.clientes import ErrorApi, cliente
+    from harness.nucleo import db as dbmod
+    from harness.nucleo.cuota import hasta_de_cuota
+    from harness.nucleo.supervisor import Supervisor
+    utc = lambda *a: calendar.timegm((*a, 0, 0))  # noqa: E731
+    assert dia.hoy("gemini", utc(2026, 12, 16, 20)) == ("2026-12-16", utc(2026, 12, 17, 8))
+    assert dia.hoy("gemini", utc(2026, 7, 1, 3)) == ("2026-06-30", utc(2026, 7, 1, 7))
+    assert dia.hoy("gemini", utc(2026, 11, 1, 8))[1] == utc(2026, 11, 2, 8)  # el día que cambia la hora
+    assert dia.hoy("nvidia", utc(2026, 7, 1, 3)) == ("2026-07-01", utc(2026, 7, 2, 0))
+    por_dia = {"codigo": 429, "cuerpo": {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message":
+               "Quota exceeded for metric: generate_content_free_tier_requests, limit: 20. Please retry in 33s.",
+               "details": [{"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}}
+    s = ServidorFalso(por_dia)
+    try:
+        p = proveedores.resolver({"api": "gemini", "url": s.url})
+        c = cliente(p, "", "m", "", [])
+        c.usuario("hola")
+        try:
+            c.turno()
+            raise AssertionError("tenía que fallar")
+        except ErrorApi as e:
+            assert e.tipo == "cuota" and len(s.pedidos) == 1, (e, len(s.pedidos))  # sin reintentos
+            assert abs(hasta_de_cuota(str(e)) - dia.hoy("gemini")[1] - 60) < 5, e
+        s.respuestas = [{**por_dia, "retry_after": "7200"}]  # otro proveedor que sí dice cuánto: se le cree
+        c = cliente(proveedores.resolver({"api": "groq", "url": s.url}), "", "m", "", [])
+        c.usuario("hola")
+        try:
+            c.turno()
+        except ErrorApi as e:
+            assert abs(hasta_de_cuota(str(e)) - time.time() - 7200) < 5, e
+    finally:
+        s.cerrar()
+    # El tope propio corta a mitad del turno y saca al ejecutor hasta mañana.
+    base = copia()
+    s = ServidorFalso(lambda c: op(None, ("escribir", {"file_path": f"falso/a{len(c['messages'])}.md", "contenido": "x\n"})))
+    try:
+        proyecto_con_limites(base, ["Falso A"], {}, [])
+        cod, out = correr(base, "supervisor.py", "api-agregar", "lmstudio", "--modelo", "m", "--nombre", "Api", "--url", s.url)
+        assert cod == 0, out
+        config(base, lambda c: c["ejecutores"]["api-lmstudio"].update(max_peticiones_dia=3))
+        open(os.path.join(base, "entrada", "a.md"), "w", encoding="utf-8").write(
+            "# Larga\n- Ejecutor: Api\n- Archivos: falso/\n```text\nhaz\n```\n")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        it = leer_base(base, "SELECT * FROM intentos ORDER BY id")
+        assert len(s.pedidos) == 3 and [x["ejecutor"] for x in it] == ["Api", "Falso A"], (len(s.pedidos), it, out[-1500:])
+        assert leer_base(base, "SELECT * FROM tareas")[0]["estado"] == "por_revisar", out[-1500:]
+        cod, out = correr(base, "flujo.py", "cuota")
+        assert "3 de 3 peticiones hoy" in out and "lo dijo la CLI" in out, out
+        # Le queda una y su turno típico es de tres: no se le da otra tarea.
+        b = dbmod.abrir(base)
+        b.poner_sin_cuota("Api", 0)
+        config(base, lambda c: c["ejecutores"]["api-lmstudio"].update(max_peticiones_dia=4))
+        sup = Supervisor(datos=base, cfg=json.load(open(os.path.join(base, "config.json"), encoding="utf-8")), base=b)
+        sup._revisar_peticiones()
+        assert b.sin_cuota("Api") and "3 de 4 peticiones" in b.eventos()[-1]["texto"], b.eventos()[-3:]
+        b.poner_sin_cuota("Api", 0)
+        sup.cfg["ejecutores"]["api-lmstudio"]["max_peticiones_dia"] = 10
+        sup._revisar_peticiones()
+        assert not b.sin_cuota("Api")
+        b.cerrar()
+    finally:
+        s.cerrar()
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_verificaciones_en_orden_de_llegada():
+    """Tres verificaciones esperan el candado: empiezan en el orden en que lo pidieron y nunca dos a la vez. Una que murió en
+    la fila no estorba."""
+    base = copia()
+    procesos = []
+    try:
+        repo = os.path.join(base, "repo")
+        candado, orden = os.path.join(base, "p.lock"), os.path.join(base, "orden.txt")
+        open(os.path.join(repo, "check.py"), "w").write(
+            f"import time\nf = open({orden!r}, 'a')\nf.write('+')\nf.flush()\ntime.sleep(1.5)\nf.write('-')\nprint('1 passed')\n")
+        config(base, lambda c: (c.update(repo=repo, horario={}),
+                                c["verificacion"].update(candado=candado, pruebas=[sys.executable, "check.py"])))
+        open(candado, "w").write("otro")
+        os.makedirs(candado + ".fila")
+        open(os.path.join(candado + ".fila", f"{1:020d}-999999"), "w").write("muerta")
+        for n in ("a", "b", "c"):
+            procesos.append(subprocess.Popen(py("verificar.py", n), cwd=base, env=ENV, stdout=subprocess.PIPE,
+                                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace"))
+            t0 = time.time()
+            while len(os.listdir(candado + ".fila")) < len(procesos) and time.time() - t0 < 20:
+                time.sleep(0.1)
+            time.sleep(1.5)
+        os.remove(candado)
+        salidas = [p.communicate(timeout=90)[0] for p in procesos]
+        assert all(p.returncode == 0 for p in procesos), salidas
+        assert open(orden).read() == "+-+-+-", open(orden).read()
+        fin = [json.load(open(os.path.join(base, "estado", f"verificacion-{n}.json"), encoding="utf-8"))["pasos"][0]["inicio"]
+               for n in ("a", "b", "c")]
+        assert fin == sorted(fin), (fin, salidas)
+        assert "fila: 2 antes, sigue a" in ANSI.sub("", salidas[2]), salidas[2]
+        assert not os.path.exists(candado) and not os.listdir(candado + ".fila")
+    finally:
+        for p in procesos:
+            if p.poll() is None:
+                p.kill()
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_nace_de_otra_rama_con_lo_publicado():
+    """Una tarea que nace de la rama de otra trae también lo que se publicó después. Si chocan, espera a que la otra se
+    publique en vez de trabajar a ciegas."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        from harness.nucleo.supervisor import Supervisor
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [])
+        remoto = os.path.join(base, "remoto.git")
+
+        def git(*a):
+            r = subprocess.run(["git", "-C", repo, "-c", "user.name=p", "-c", "user.email=p@p", *a], capture_output=True,
+                               text=True, encoding="utf-8")
+            assert r.returncode == 0, r.stderr
+            return r.stdout
+
+        def commit(rama, desde, archivo, texto):
+            git("checkout", "-q", "-B", rama, desde)
+            open(os.path.join(repo, archivo), "w").write(texto)
+            git("add", "-A")
+            git("commit", "-qm", f"{rama}: {archivo}")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remoto], check=True, capture_output=True)
+        git("remote", "add", "origin", remoto)
+        git("push", "-q", "origin", "main")
+        b = dbmod.abrir(base)
+        uno, dos, tres = (b.agregar(x, "x", [f"{x}.dat"]) for x in ("uno", "dos", "tres"))
+        commit(f"tarea/{uno}", "main", "uno.dat", "de uno\n")
+        commit("publicado", "main", "imagen.txt", "la imagen\n")
+        git("push", "-q", "origin", "publicado:main")
+        git("fetch", "-q", "origin")
+        git("checkout", "-q", "main")
+        b.actualizar(uno, estado="por_revisar", rama=f"tarea/{uno}")
+        b.actualizar(dos, depende=[uno])
+        b.actualizar(tres, depende=[uno])
+        cfg = json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))
+        cfg["publicar"] = {"activo": True, "remoto": "origin", "rama": "main"}
+        sup = Supervisor(datos=base, cfg=cfg, base=b)
+        wt, rama = sup._preparar_worktree(sup.slots[0], b.tarea(dos), False)
+        assert {"uno.dat", "imagen.txt"} <= set(os.listdir(wt)), os.listdir(wt)
+        assert sup._avance(wt, dos) == ([], [])  # la unión no pasa por trabajo de la tarea
+        # Lo publicado choca con la rama de la otra.
+        commit("publicado", "origin/main", "uno.dat", "otra cosa\n")
+        git("push", "-q", "origin", "publicado:main")
+        git("fetch", "-q", "origin")
+        git("checkout", "-q", "main")
+        lanzadas = []
+        sup._componer_prompt = lambda *a: lanzadas.append(a) or "x"
+        sup._lanzar(sup.slots[0], b.tarea(tres))
+        assert not lanzadas and b.tarea(tres)["estado"] == "pendiente" and b.tarea(tres)["intentos"] == 0
+        b.actualizar(dos, estado="cancelada")
+        assert f"se publique {uno}" in b.motivo_espera(b.tarea(tres)) and tres in b.detenidas()
+        assert b.siguiente("Falso A", "falso") is None
+        # La otra se publica (con el choque resuelto): ya puede nacer.
+        commit(f"tarea/{uno}", f"tarea/{uno}", "uno.dat", "otra cosa\n")
+        git("merge", "-q", "-m", "unida", "origin/main")
+        git("push", "-q", "origin", f"tarea/{uno}:main")
+        git("fetch", "-q", "origin")
+        git("checkout", "-q", "main")
+        b.actualizar(uno, estado="aceptada")
+        b.poner_meta(f"publicada:{uno}", "publicada")
+        assert b.siguiente("Falso A", "falso")["id"] == tres
+        wt, rama = sup._preparar_worktree(sup.slots[0], b.tarea(tres), False)
+        assert "imagen.txt" in os.listdir(wt) and open(os.path.join(wt, "uno.dat")).read() == "otra cosa\n"
+        b.cerrar()
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_sin_memoria_se_espera_y_no_gasta_intento():
+    """Con poca memoria no se lanza nada, y se dice. Un fallo por falta de memoria se repite sin gastar intento, hasta dos
+    veces; después cuenta como cualquiera."""
+    base = copia()
+    p = None
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.comun import memoria
+        assert memoria.libre_mb() is None or memoria.libre_mb() > 0
+        assert memoria.fue_por_memoria(3221225477, 'ERROR: Parameter "mem" is null.') and memoria.fue_por_memoria(-1073741801, "")
+        assert not memoria.fue_por_memoria(0, "out of memory") and not memoria.fue_por_memoria(1, "FAILED suma")
+        repo = proyecto_con_limites(base, ["Falso A"], {"intentos_sin_avance": 0}, [("Uno", "x", ["falso/"])], max_intentos=1)
+        veces = os.path.join(base, "veces.txt")
+        open(os.path.join(repo, "check.py"), "w").write(
+            f"import os, sys\nn = len(open({veces!r}).read()) if os.path.exists({veces!r}) else 0\nopen({veces!r}, 'a').write('x')\n"
+            "if n < int(open(" + repr(veces + ".cuantas") + ").read()):\n    print('Parameter \"mem\" is null'); sys.exit(1)\n"
+            "print('1 passed')\n")
+        subprocess.run(["git", "-C", repo, "-c", "user.name=p", "-c", "user.email=p@p", "commit", "-qam", "check"], check=True)
+        open(veces + ".cuantas", "w").write("2")
+        libre = os.path.join(base, "libre.txt")
+        open(libre, "w").write("300")
+        p = subprocess.Popen(py("supervisor.py", "correr"), cwd=base, env={**ENV, "FLUJO_MEMORIA_LIBRE_MB": libre},
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert esperar_evento(base, "queda poca memoria virtual (300 MB", 30)
+        time.sleep(2)
+        assert not leer_base(base, "SELECT * FROM intentos")
+        open(libre, "w").write("8000")
+        p.wait(timeout=120)
+        t, it = leer_base(base, "SELECT * FROM tareas")[0], leer_base(base, "SELECT * FROM intentos ORDER BY id")
+        assert t["estado"] == "por_revisar" and len(it) == 3 and [x["total"] or 0 for x in it[1:]] == [0, 0], (t, it)
+        # Si nunca pasa, no se repite para siempre.
+        open(veces + ".cuantas", "w").write("99")
+        open(os.path.join(base, "entrada", "b.md"), "w", encoding="utf-8").write(
+            "# Dos\n- Archivos: b/\n```text\nFALSO: edita b/dos.md\n```\n")
+        correr(base, "supervisor.py", "correr", timeout=120)
+        t = leer_base(base, "SELECT * FROM tareas WHERE id='T002'")[0]
+        assert t["estado"] == "bloqueada" and t["intentos"] == 3, t
+        # Un comando del mecánico: lo mismo.
+        spec = json.dumps({"tarea": "T9", "pasos": [f'"{sys.executable}" -c "raise MemoryError"']})
+        r = subprocess.run([sys.executable, "-m", "harness.mecanico.mecanico_cli"], cwd=base, input=spec, capture_output=True,
+                           text=True, encoding="utf-8", env={**ENV, "FLUJO_DATOS": base}, timeout=60)
+        assert '"status": "SIN_MEMORIA"' in r.stdout, r.stdout + r.stderr
+    finally:
+        if p and p.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_pantalla_congelada_se_recupera():
+    """Si muere el hilo con el que Textual escribe en la terminal, su fila se llena y quien dibuja se bloquea para siempre.
+    Se pone otro hilo, se suelta al bloqueado y se sigue escribiendo."""
+    import threading
+    sys.path.insert(0, RAIZ)
+    from textual.drivers._writer_thread import MAX_QUEUED_WRITES, WriterThread
+    from harness.interfaz.app import anotar_error, revivir_dibujo
+
+    class Terminal:
+        falla, escrito = True, []
+
+        def write(self, t):
+            if self.falla:
+                raise MemoryError("sin memoria")
+            self.escrito.append(t)
+
+        def flush(self):
+            pass
+
+    class Conductor:
+        pass
+    term, c, antes = Terminal(), Conductor(), threading.excepthook
+    errores = []
+    threading.excepthook = lambda x: errores.append(x.exc_type)
+    try:
+        c._writer_thread = WriterThread(term)
+        c._writer_thread.start()
+        assert not revivir_dibujo(c)  # vivo: no se toca
+        c._writer_thread.write("a")
+        c._writer_thread.join(timeout=5)
+        viejo = c._writer_thread
+
+        def dibujar():
+            for _ in range(MAX_QUEUED_WRITES + 5):
+                viejo.write("cuadro")
+        h = threading.Thread(target=dibujar, daemon=True)
+        h.start()
+        h.join(timeout=1)
+        assert h.is_alive() and errores == [MemoryError]  # así quedaba congelada
+        term.falla = False
+        assert revivir_dibujo(c) and c._writer_thread is not viejo
+        h.join(timeout=5)
+        assert not h.is_alive()
+        c._writer_thread.write("de vuelta")
+        c._writer_thread.stop()
+        assert term.escrito == ["de vuelta"], term.escrito
+    finally:
+        threading.excepthook = antes
+    d = tempfile.mkdtemp(prefix="flujo-prueba-errores-")
+    try:
+        anotar_error(d, "al dibujar", MemoryError("x"))
+        assert "al dibujar: MemoryError" in open(os.path.join(d, "logs", "interfaz-errores.log"), encoding="utf-8").read()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def prueba_orquestador_reintenta_tras_su_error():
