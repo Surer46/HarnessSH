@@ -21,6 +21,7 @@ PROVEEDORES = {
 }
 # Modelos que dicen en su nombre que ven imágenes («qwen3-vl-8b», «llama-3.2-11b-vision»).
 RE_VE = re.compile(r"(?:^|[-_/.:])(?:vl|vision)(?:$|[-_/.:])", re.I)
+MAX_CONTEXTO = 80000  # tokens de conversación antes de recortar resultados viejos («max_contexto»; 0 = no recortar)
 LOCALES = ("localhost", "127.0.0.1", "::1")
 
 
@@ -40,7 +41,10 @@ def resolver(conf):
     nombre, protocolo, url, variable, imagenes = PROVEEDORES.get(prov, (prov, "openai", "", "", False))
     r = {"proveedor": prov, "nombre": nombre, "protocolo": conf.get("protocolo") or protocolo,
          "url": (conf.get("url") or url).rstrip("/"), "oficial": url, "variable": variable,
-         "clave": conf.get("clave") or prov, "imagenes": bool(conf.get("imagenes", imagenes))}
+         "clave": conf.get("clave") or prov, "imagenes": bool(conf.get("imagenes", imagenes)),
+         "max_contexto": conf.get("max_contexto", MAX_CONTEXTO)}
+    if isinstance(r["max_contexto"], bool) or not isinstance(r["max_contexto"], int) or r["max_contexto"] < 0:
+        raise ValueError(f"«max_contexto» es un número de tokens (0 = no recortar), no {r['max_contexto']!r}")
     if not r["url"]:
         raise ValueError(f"«{prov}» no es un proveedor conocido ({', '.join(PROVEEDORES)}): falta su «url»")
     if r["protocolo"] not in ("anthropic", "openai"):

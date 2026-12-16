@@ -2617,6 +2617,8 @@ def prueba_contexto_de_una_api_se_recorta_una_vez():
             open(log, "w", encoding="utf-8").write("\n".join(map(json.dumps, vistos)))
             d = medidas.medir(log)
             assert d["peticiones"] == 11 and d["fallos"] == 1 and d["reenviado"] > 8000, d
+        assert proveedores.resolver({"api": "gemini"})["max_contexto"] == 80000  # activo por omisión; 0 lo apaga
+        assert proveedores.resolver({"api": "gemini", "max_contexto": 0})["max_contexto"] == 0
         c = cliente(proveedores.resolver({"api": "anthropic"}), "k", "m", max_contexto=80000)
         assert "context-management" in c._cabeceras()["anthropic-beta"]
         assert "anthropic-beta" not in cliente(proveedores.resolver({"api": "anthropic"}), "k", "m")._cabeceras()
@@ -2640,6 +2642,7 @@ def prueba_nombres_topes_permisos_y_consola_de_una_api():
         cod, out = correr(base, "supervisor.py", "api-agregar", "gemini", "--modelo", "g", "--tope-dia", "600000")
         c = json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))
         assert cod == 0 and "tope diario: 600 000" in out and c["limites"]["tokens_por_dia_ejecutor"]["Gemini API"] == 600000, out
+        assert c["ejecutores"]["api-gemini"]["max_contexto"] == 80000
         assert c["ejecutores"]["api-gemini"]["permitidos"] == ["git diff*"] and c["ejecutores"]["api-gemini"]["prohibidos"] == ["git push*"]
         correr(base, "supervisor.py", "ejecutor-quitar", "Gemini API")
         c = json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))

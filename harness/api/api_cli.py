@@ -95,7 +95,7 @@ def conversar(conf, modelo, esfuerzo, bloque, prompt, raiz, cuenta):
     """Hasta la entrega. Devuelve (estado, respuesta)."""
     p = proveedores.resolver(conf)
     c = cliente(p, claves.obtener(p), modelo, instrucciones(conf), HERRAMIENTAS, esfuerzo=esfuerzo,
-                max_salida=conf.get("max_salida"), max_contexto=conf.get("max_contexto"), avisar=lambda t: e(tipo="aviso", texto=t),
+                max_salida=conf.get("max_salida"), max_contexto=p["max_contexto"], avisar=lambda t: e(tipo="aviso", texto=t),
                 espera=tiempos.tiempo(ui.load_config(), "limites.max_min_respuesta_api") * 60)
     taller = Taller(raiz, conf, bloque, os.path.join(ui.DATOS, "logs"),
                     int(os.environ.get("FLUJO_LIMITE_IMAGENES") or 0), p["imagenes"])

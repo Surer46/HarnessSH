@@ -2,7 +2,7 @@
 
 Solo biblioteca estándar, para que la copia portátil no necesite instalar nada. La historia únicamente crece: cada
 mensaje del modelo se devuelve tal como llegó (sus bloques de razonamiento y firmas valen solo así, y la caché también).
-La excepción es «max_contexto» (opcional): al pasarlo, los resultados viejos de herramientas se cambian por un renglón.
+La excepción es «max_contexto» (80 000 tokens por omisión; 0 la apaga): al pasarlo, los resultados viejos de herramientas se cambian por un renglón.
 Se hace de una vez y pocas veces, porque cada recorte obliga a reenviar todo sin caché.
 """
 import http.client

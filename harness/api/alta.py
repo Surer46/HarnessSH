@@ -76,6 +76,7 @@ def agregar_api(datos, proveedor, modelo, nombre="", url="", esfuerzo="", tope_d
     if previa is None:
         otro = clis.get("opencode") or {}  # sus permisos se escriben igual
         clis[entrada] = {"api": proveedor, "nombre": f"{p['nombre']} (API)", "modelo": modelo,
+                         "max_contexto": proveedores.MAX_CONTEXTO,  # escrito, para que se vea dónde se cambia
                          "permitidos": de_esta_consola(otro.get("permitidos") or []) or PERMITIDOS,
                          "prohibidos": de_esta_consola(otro.get("prohibidos") or []) or PROHIBIDOS}
         if url:

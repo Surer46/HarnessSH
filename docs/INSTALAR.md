@@ -294,8 +294,8 @@ sin gastar intento. El corte llega después de la respuesta que lo pasa. `limite
 Los tokens leídos de la caché se informan aparte y no cuentan para los topes, aunque también se cobran (más baratos).
 
 **Contexto:** cada petición reenvía toda la conversación, casi siempre desde la caché. Una petición que no la encuentra la
-paga entera; la auditoría cuenta cuántas fueron y cuánto reenviaron. Con `"max_contexto": 80000` en su entrada (opcional; sin
-él no se recorta nada), al pasar ese tamaño los resultados viejos de `leer`, `buscar`, `listar` y `comando` se cambian por un
+paga entera; la auditoría cuenta cuántas fueron y cuánto reenviaron. Por omisión, al pasar de 80 000 tokens (`"max_contexto"`
+en su entrada; `0` = no recortar nada) los resultados viejos de `leer`, `buscar`, `listar` y `comando` se cambian por un
 renglón, y el modelo los vuelve a pedir si los necesita. Se conservan el encargo, sus cambios y las últimas respuestas.
 También ayuda a que un modelo local con poco contexto llegue al final. Cada recorte invalida la caché una vez: no lo pongas
 muy bajo.
