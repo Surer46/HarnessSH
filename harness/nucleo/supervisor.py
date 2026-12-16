@@ -54,7 +54,8 @@ config.json -> "limites" (topes en código; los agentes no los pueden cambiar: c
   "tokens_por_dia": null          tope del día para todos los ejecutores juntos: al llegar no se lanza nada nuevo hasta
                                   mañana (lo que corre termina). null = sin tope.
   "tokens_por_dia_ejecutor": {"Gemini": 1500000}   al llegar, ese ejecutor queda fuera hasta mañana y sus tareas pasan
-                                  a otro (como sin cuota).
+                                  a otro (como sin cuota). Con una API (MECAI) corta también a mitad del turno, porque
+                                  se paga: el avance pasa a otro sin gastar intento.
   "intentos_sin_avance": 4        tantos intentos seguidos sin avance verificado (fallan, no cambian nada o no pasan las
                                   pruebas) pausan el harness y lo pasan a «Para ti». Las emergencias no cuentan.
   "imagenes_por_turno": 5         muestra máxima de imágenes por turno (ejecutor.py corta el turno al pasarla; en Claude
@@ -1055,6 +1056,16 @@ class Supervisor:
                     self._ev("limite", f"{s.nombre}: {s.tarea['id']} llegó al {motivo}; se detiene", s.tarea["id"],
                              s.nombre)
                     return
+            tope = self.tope_dia_ejecutor.get(s.nombre)
+            if tope and s.fase != "deteniendo" and self._por_api(s):
+                vivo = self._json(os.path.join(self.estado_dir, f"{s.prefijo}-{s.tarea['id']}.vivo.json"))
+                gasto = self.consumo_hoy().get(s.nombre, 0) + (vivo.get("tokens") or 0)
+                if vivo.get("tokens") and gasto >= tope:
+                    motivo = f"tope diario de {s.nombre} ({gasto:,} de {tope:,} tokens)".replace(",", " ")
+                    self.detener(s, motivo, "tope_dia")
+                    self._ev("limite", f"{s.nombre}: llegó a su tope diario a mitad de {s.tarea['id']}; se detiene y "
+                                       "queda fuera hasta mañana", s.tarea["id"], s.nombre)
+                    return
             if self.max_seg and time.time() - s.inicio > self.max_seg and s.fase != "deteniendo":
                 self.detener(s, f"tiempo máximo de {self.max_seg / 60:g} min", "tiempo")
                 self._ev("limite", f"{s.nombre}: {s.tarea['id']} superó el tiempo máximo; se detiene", s.tarea["id"],
@@ -1076,8 +1087,13 @@ class Supervisor:
         if entrega:
             self.db.poner_entrega(s.intento, entrega)
             self._anotar_leccion(s, entrega)
+        if s.parada and s.parada[0] == "tope_dia" and status == "SUCCESS":
+            s.parada = None  # entregó justo antes del corte: el trabajo está hecho y se verifica
         if s.parada:
             tipo, motivo = s.parada
+            if tipo == "tope_dia":
+                self._fin_tope_dia(s, motivo)
+                return
             if tipo == "tiempo":
                 self._fallo(s, f"detenido por {motivo}")
                 return
@@ -1330,7 +1346,7 @@ class Supervisor:
     def _sin_sesion(self, s, t, nuevo):
         """Cierra la emergencia de una sesión vencida: qué tiene que hacer el usuario y a quién pasa la tarea."""
         entrar = getattr(adaptador(s.cli, self.cfg), "entrar", "")
-        por_api = ((self.cfg.get("ejecutores") or {}).get(s.cli) or {}).get("api")
+        por_api = self._por_api(s)
         que = "guarda una clave válida" if por_api else "inicia sesión"
         pasos = (f"{que} ({'«' + entrar + '»' if entrar else 'en su CLI'}) y corre "
                  f"«flujo.cmd reactivar {s.nombre}»")
@@ -1341,6 +1357,27 @@ class Supervisor:
         self._ev("bloqueo", f"{s.nombre}: {'su clave falta o fue rechazada' if por_api else 'la sesión de su CLI venció'}; {pasos}. "
                  + (f"{t['id']} pasa a {nuevo.nombre}" if nuevo else f"{t['id']} lo espera") + ", sin gastar intento",
                  t["id"], s.nombre)
+        self._liberar(s)
+
+    def _por_api(self, s):
+        return bool(((self.cfg.get("ejecutores") or {}).get(s.cli) or {}).get("api"))
+
+    def _fin_tope_dia(self, s, motivo):
+        """Un ejecutor por API llegó a su tope del día a mitad de la tarea: queda fuera hasta mañana y el avance pasa a
+        otro, o lo espera a él, sin gastar intento."""
+        manana = dbmod.inicio_del_dia() + 86400 + 60
+        self.db.poner_sin_cuota(s.nombre, manana)
+        nuevo, t = self._elegir_respaldo(s), self.db.tarea(s.tarea["id"])
+        if nuevo:
+            self._pasar_a(s, nuevo.nombre, motivo)
+            return
+        self._guardar_avance(s, "antes de llegar a su tope diario")
+        hora = time.strftime("%H:%M", time.localtime(manana))
+        self.db.actualizar(t["id"], estado="pendiente", ejecutor=s.nombre, asignada=None,
+                           max_intentos=(t.get("max_intentos") or self.max_intentos) + 1,
+                           nota=f"espera cuota: {motivo}; sigue sola mañana a las {hora} con su avance")
+        self._ev("emergencia", f"{t['id']}: {motivo} y no hay otro ejecutor; sigue sola mañana a las {hora}", t["id"],
+                 s.nombre)
         self._liberar(s)
 
     def _guardar_avance(self, s, por):

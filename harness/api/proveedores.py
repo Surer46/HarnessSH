@@ -3,6 +3,7 @@
 Hay dos protocolos: «anthropic» (Messages API) y «openai» (chat/completions), que hablan casi todos los demás, también
 Gemini y los servidores locales. Otro proveedor compatible se declara con su dirección, sin escribir código.
 """
+import re
 import urllib.parse
 
 # clave: nombre, protocolo, url, variable de entorno, ¿ve imágenes?
@@ -10,6 +11,7 @@ PROVEEDORES = {
     "anthropic": ("Anthropic", "anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", True),
     "gemini": ("Gemini", "openai", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", True),
     "openai": ("OpenAI", "openai", "https://api.openai.com/v1", "OPENAI_API_KEY", True),
+    "nvidia": ("NVIDIA", "openai", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", False),
     "openrouter": ("OpenRouter", "openai", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", False),
     "deepseek": ("DeepSeek", "openai", "https://api.deepseek.com", "DEEPSEEK_API_KEY", False),
     "groq": ("Groq", "openai", "https://api.groq.com/openai/v1", "GROQ_API_KEY", False),
@@ -17,6 +19,8 @@ PROVEEDORES = {
     "lmstudio": ("LM Studio", "openai", "http://localhost:1234/v1", "LMSTUDIO_API_KEY", False),
     "ollama": ("Ollama", "openai", "http://localhost:11434/v1", "OLLAMA_API_KEY", False),
 }
+# Modelos que dicen en su nombre que ven imágenes («qwen3-vl-8b», «llama-3.2-11b-vision»).
+RE_VE = re.compile(r"(?:^|[-_/.:])(?:vl|vision)(?:$|[-_/.:])", re.I)
 LOCALES = ("localhost", "127.0.0.1", "::1")
 
 

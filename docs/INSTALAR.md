@@ -255,7 +255,7 @@ CLI. No hay que instalar nada.
 | Proveedor | Nombre | Clave |
 |---|---|---|
 | Anthropic, Gemini, OpenAI | `anthropic`, `gemini`, `openai` | Sí |
-| OpenRouter, DeepSeek, Groq, Mistral | `openrouter`, `deepseek`, `groq`, `mistral` | Sí |
+| NVIDIA, OpenRouter, DeepSeek, Groq, Mistral | `nvidia`, `openrouter`, `deepseek`, `groq`, `mistral` | Sí |
 | LM Studio, Ollama | `lmstudio` (puerto 1234), `ollama` (puerto 11434) | No, salvo que la hayas activado |
 | Otro compatible con OpenAI | el nombre que quieras, con `--url` | Según el servidor |
 
@@ -287,8 +287,12 @@ son los de OpenCode; al dar de alta se copian de ahí si el proyecto los tiene. 
 corre con tus permisos.
 
 **Costo:** a diferencia de una suscripción, se cobra por uso. Pon un tope en `limites.tokens_por_dia_ejecutor`; `revisar`
-avisa si falta. `limites.tokens_por_tarea` corta a mitad del turno, porque la API informa el consumo en cada respuesta.
+avisa si falta. En estos ejecutores ese tope corta también a mitad de una tarea: el avance pasa a otro (o espera a mañana)
+sin gastar intento. El corte llega después de la respuesta que lo pasa. `limites.tokens_por_tarea` también corta a mitad del turno, porque la API informa el consumo en cada respuesta.
 Los tokens leídos de la caché se informan aparte y no cuentan para los topes, aunque también se cobran (más baratos).
+
+**Imágenes:** se activan solas al dar de alta Anthropic, Gemini u OpenAI, o un modelo con «vl» o «vision» en su nombre. En
+los demás, `"imagenes": true` en su entrada.
 
 En `config.json` queda así (opcionales: `url`, `protocolo`, `esfuerzo`, `max_salida`, `max_vueltas`, `imagenes`,
 `reglas_sistema` y `clave`, para usar otra guardada con ese nombre):
@@ -309,7 +313,7 @@ Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.
 |---|---|---|
 | Tokens por tarea (suma de sus intentos) | `tokens_por_tarea` (500000 por omisión; 0 = sin tope) | No se lanza otro intento y la tarea pasa a «Para ti». A mitad del turno, se corta si la CLI informa consumo por partes |
 | Tokens por día, todos juntos | `tokens_por_dia` (sin tope por omisión) | No se lanza nada nuevo hasta mañana; lo que corre termina |
-| Tokens por día de un ejecutor | `tokens_por_dia_ejecutor`: `{"Gemini": 1500000}` | Ese ejecutor queda fuera hasta mañana y sus tareas pasan a otro |
+| Tokens por día de un ejecutor | `tokens_por_dia_ejecutor`: `{"Gemini": 1500000}` | Ese ejecutor queda fuera hasta mañana y sus tareas pasan a otro. Con una API (MECAI) corta también a mitad de la tarea; con una CLI, lo que corre termina |
 | Intentos seguidos sin avance verificado | `intentos_sin_avance` (4) | Pausa y aviso en «Para ti»; `p` reanuda. Si la causa fue un error del orquestador, `flujo.cmd reintentar` la levanta |
 | Reintentos del orquestador | `reintentos_orquestador` (2 por tarea) | `flujo.cmd reintentar` se niega y la decisión pasa al usuario (tecla `r`) |
 | Muestra de imágenes por turno | `imagenes_por_turno` (5; 0 = sin límite) | Se corta el turno; en Claude, un hook niega la lectura de más antes de que ocurra |

@@ -27,6 +27,14 @@ def modelos(p, clave=None):
     return cliente(p, claves.obtener(p) if clave is None else clave).modelos()
 
 
+def _lista_publica(p):
+    try:
+        modelos(p, "")
+        return True
+    except ErrorApi:
+        return False
+
+
 def guardar_clave(p, clave):
     """Comprueba la clave con su servidor y la guarda. Si el servidor la rechaza, no la guarda. Devuelve una línea."""
     clave = (clave or "").strip()
@@ -35,6 +43,8 @@ def guardar_clave(p, clave):
     try:
         n = len(modelos(p, clave))
         nota = f"{p['nombre']} responde ({n} modelos)"
+        if not proveedores.es_local(p["url"]) and _lista_publica(p):
+            nota += ", pero da esa lista sin pedir clave: si la clave sirve se sabrá en la primera tarea"
     except ErrorApi as e:
         if e.tipo == "sesion":
             raise ValueError(f"no se guardó: {e}")
@@ -61,6 +71,8 @@ def agregar_api(datos, proveedor, modelo, nombre="", url="", esfuerzo=""):
                          "prohibidos": list(otro.get("prohibidos") or PROHIBIDOS)}
         if url:
             clis[entrada]["url"] = p["url"]
+        if not p["imagenes"] and proveedores.RE_VE.search(modelo):
+            clis[entrada]["imagenes"] = True
         _guardar_config(path, cfg)
     elif url and proveedores.resolver(json.loads(previa))["url"] != p["url"]:
         raise ValueError(f"«{entrada}» ya usa otra dirección: cámbiala en config.json, o usa otro nombre de proveedor")

@@ -2278,6 +2278,7 @@ class ServidorFalso:
                 r = r(cuerpo) if callable(r) else r
                 self.contestar(**r) if "codigo" in r else self.contestar(200, r)
         self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Manejador)
+        self.http.handle_error = lambda *a: None  # un turno cortado cierra la conexión: es lo esperado
         self.url = f"http://127.0.0.1:{self.http.server_port}/v1"
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
@@ -2506,6 +2507,61 @@ def prueba_alta_por_api_y_tarea_completa():
         ENV.pop("FLUJO_CLAVES", None)
         subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_tope_diario_de_una_api_corta_a_mitad():
+    """Un ejecutor por API que llega a su tope del día a mitad de una tarea se detiene: el avance pasa a otro sin gastar
+    intento. Sin otro, lo espera a él. Si entregó antes del corte, se verifica como siempre."""
+    sys.path.insert(0, RAIZ)
+    from harness.api import proveedores
+    assert proveedores.resolver({"api": "nvidia"})["url"] == "https://integrate.api.nvidia.com/v1"
+    assert proveedores.RE_VE.search("nvidia/nemotron-3.5-super-vl-120b-a12b") and not proveedores.RE_VE.search("devlin-7b")
+    for otro in (True, False):
+        base = copia()
+
+        def contesta(cuerpo):
+            hechas = sum(m["role"] == "tool" for m in cuerpo["messages"])
+            if hechas:
+                time.sleep(1.5)  # da tiempo al supervisor a ver el consumo, como una respuesta real
+            return op(None, ("escribir", {"file_path": f"falso/a{hechas}.md", "contenido": "x\n"}), uso=(1000, 100, 1100))
+        s = ServidorFalso(contesta)
+        try:
+            proyecto_con_limites(base, ["Falso A"], {"tokens_por_dia_ejecutor": {"Api": 3000}}, [])
+            cod, out = correr(base, "supervisor.py", "api-agregar", "lmstudio", "--modelo", "qwen-vl", "--nombre", "Api",
+                              "--url", s.url)
+            assert cod == 0, out
+            assert json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))["ejecutores"]["api-lmstudio"]["imagenes"]
+            if not otro:
+                cod, out = correr(base, "supervisor.py", "ejecutor-quitar", "Falso A")
+                assert cod == 0, out
+            open(os.path.join(base, "entrada", "a.md"), "w", encoding="utf-8").write(
+                "# Larga\n- Ejecutor: Api\n- Archivos: falso/\n```text\nhaz\n```\n")
+            p = subprocess.Popen(py("supervisor.py", "correr"), cwd=base, env=ENV, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+            try:
+                t0 = time.time()
+                while time.time() - t0 < 90:
+                    t = (leer_base(base, "SELECT * FROM tareas") if os.path.exists(os.path.join(base, "flujo.db")) else []) or [{}]
+                    if t[0].get("estado") == "por_revisar" or "espera cuota" in (t[0].get("nota") or ""):
+                        break
+                    time.sleep(0.5)
+            finally:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+                out = p.communicate()[0]
+            t, it = leer_base(base, "SELECT * FROM tareas")[0], leer_base(base, "SELECT * FROM intentos ORDER BY id")
+            assert it[0]["ejecutor"] == "Api" and it[0]["estado"] == "DETENIDO" and 3000 <= it[0]["total"] <= 6000, (it, out[-1500:])
+            assert t["max_intentos"] == 4, t
+            if otro:
+                assert t["estado"] == "por_revisar" and it[1]["ejecutor"] == "Falso A", (t, it, out[-1500:])
+            else:
+                assert t["estado"] == "pendiente" and "tope diario de Api" in t["nota"] and len(it) == 1, (t, it, out[-1500:])
+            r = subprocess.run(["git", "-C", os.path.join(base, "repo"), "ls-tree", "-r", "--name-only", "tarea/T001"],
+                               capture_output=True, text=True)
+            assert "falso/a0.md" in r.stdout, r.stdout  # el avance no se pierde
+        finally:
+            s.cerrar()
+            subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+            shutil.rmtree(base, ignore_errors=True)
 
 
 def prueba_alta_por_api_desde_la_interfaz():
