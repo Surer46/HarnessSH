@@ -4,7 +4,9 @@ r"""HiveAI: punto de entrada único del harness. Lo llama el flujo.cmd del proye
   flujo.cmd demo                     la interfaz con ejecutores falsos y un repo de juguete (sin cuota)
   flujo.cmd correr                   el supervisor sin interfaz (imprime eventos; termina sin trabajo)
   flujo.cmd tarea "título" [--desc ...] [--archivos ...] [--ejecutor ...]   agrega una tarea a la cola
-  flujo.cmd cola                     lista la cola
+  flujo.cmd cola [--todas]           las tareas abiertas (o todas)
+  flujo.cmd entregas [tareas...]     las auditorías y los diffs completos de lo que espera veredicto, en un paso
+  flujo.cmd relevo [--notas <archivo>]   escribe RELEVO.md para seguir en una sesión nueva del orquestador
   flujo.cmd respaldar <destino.db>   copia consistente de la base (flujo.db), aunque el harness corra
   flujo.cmd config [ejecutor]        la configuración que rige y de qué archivo sale cada parte
   flujo.cmd ordenar-config           reparte config.json en archivos cortos (ajustes/), uno por ejecutor
@@ -16,6 +18,7 @@ r"""HiveAI: punto de entrada único del harness. Lo llama el flujo.cmd del proye
   flujo.cmd ronda <nombre>           resumen conjunto de las tareas de una ronda («- Ronda:» en la tarea)
   flujo.cmd tira <salida.png> <imágenes...> [--recorte X,Y,AN,AL]       tira comparativa de capturas (sin IA)
   flujo.cmd esperar                  espera (en segundo plano) a que haya trabajo para el orquestador y lo resume
+  flujo.cmd tanda [entregas] [--espera MIN]                             cada cuántas entregas se llama al orquestador
   flujo.cmd orquestador --instalar --carpeta <dir>                      hook que mantiene autónomo al orquestador
   flujo.cmd hook-orquestador         el hook Stop de la sesión del orquestador (lo llama Claude Code)
   flujo.cmd ejecutor [...]           un turno de un ejecutor de IA
@@ -48,7 +51,7 @@ MANTENIMIENTO = ("revisar", "nuevo-proyecto", "uso", "pausa", "reanudar", "exten
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
               "ejecutor-agregar", "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar",
               "leccion-descartar", "leccion-recomendar", "clave", "api-agregar", "ordenar-config", "config", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
-              "nota", "archivos", "al-dia", "retener", "soltar", "dependencias")
+              "nota", "archivos", "al-dia", "retener", "soltar", "dependencias", "tanda", "entregas", "relevo")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan): el punto de entrada y las
 # carpetas del código, la documentación, la configuración para las CLIs y las pruebas. Nunca datos de un proyecto.
 CARPETAS_ZIP = ("harness", "docs", "config", "pruebas")

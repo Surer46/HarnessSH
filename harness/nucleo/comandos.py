@@ -12,7 +12,7 @@ import sys
 import time
 
 from harness.comun import configuracion, ui
-from harness.nucleo import auditoria, publicar, turno_unico
+from harness.nucleo import auditoria, publicar, tanda, turno_unico
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
 from harness.nucleo.lecciones import decidir_leccion, describir, listar_lecciones, recomendar_leccion
@@ -32,13 +32,13 @@ def pendientes(base, cfg, datos):
     bloqueadas = [t for t in base.tareas("bloqueada", "fallida")
                   if not (t["tipo"] == "comando" and t["id"] in alimentan)]  # su error es el dato de otra tarea
     if revisar:
-        out.append(f"POR REVISAR ({len(revisar)}): lee la auditoría y el diff y da tu veredicto ya, sin preguntar al "
-                   "usuario: «flujo.cmd veredicto <tarea> acepta|corrige|descarta \"motivo\"»")
+        juntando = not tanda.por_revisar(base)[1] and not tanda.motivo(base, cfg) and tanda.avance(base, cfg)
+        out.append(f"POR REVISAR ({len(revisar)}): " + (f"tanda a medias ({juntando}); se te llama cuando se complete. Si "
+                   "prefieres adelantarte: " if juntando else "lee la auditoría y el diff y da tu veredicto ya, sin preguntar "
+                   "al usuario: ") + "«flujo.cmd veredicto <tarea...> acepta|corrige|descarta \"motivo\"». "
+                   "«flujo.cmd entregas» da las auditorías y los diffs completos en un paso")
         for t in revisar:
-            aud = os.path.relpath(auditoria.ruta(repo, t["id"]), repo)
-            stat = (auditoria._git(repo, "diff", "--shortstat", f"{rama_base}...{t.get('rama') or 'tarea/' + t['id']}")
-                    or "sin cambios").strip()
-            out.append(f"  {t['id']}  {t['titulo']}  ·  {stat}  ·  {aud}")
+            out += ["  " + x for x in tanda.resumen(base, cfg, t)]
     if bloqueadas:
         out.append(f"BLOQUEADAS ({len(bloqueadas)}): decide. Si el error fue tuyo (prompt, dependencia, configuración): "
                    "«flujo.cmd reintentar <tarea> \"motivo\" [--prompt <archivo>] [--desde-cero]»; si no, reasigna "
@@ -380,6 +380,43 @@ def dar_veredicto(base, cfg, tid, decision, motivo, quien="orquestador", avisar=
     return f"{tid}: {auditoria.DECISIONES[decision].lower()} · {os.path.relpath(path, repo)}{extra}"
 
 
+def _publicacion_vista(base, tid):
+    """Quien dio la orden ya leyó por qué no subió: no se le avisa otra vez."""
+    motivo = base.meta(f"publicar_pendiente:{tid}")
+    if motivo:
+        base.poner_meta(f"visto_publicar:{tid}", motivo)
+
+
+def dar_veredictos(base, cfg, tareas, decision, motivo):
+    """El mismo veredicto para una o varias, en orden (las publicaciones van en fila). Un tropiezo con una no detiene a las
+    demás. Imprime una línea por tarea y devuelve los fallos."""
+    tareas = list(dict.fromkeys(tareas))
+    faltan = [t for t in tareas if not base.tarea(t)]
+    if faltan:  # mal escrita: no se hace nada a medias
+        raise ValueError(f"no existe la tarea {', '.join(faltan)}")
+    fallos = []
+    for tid in tareas:
+        try:
+            print(dar_veredicto(base, cfg, tid, decision, motivo, avisar=lambda t: print(t, flush=True)), flush=True)
+            _publicacion_vista(base, tid)
+        except ValueError as e:
+            fallos.append(str(e))
+    return fallos
+
+
+def poner_tanda(base, datos, entregas=None, espera=None, al_vaciarse=None, urgentes=None):
+    """Cambia lo que se pida de la tanda (rige en segundos, también para el despertador que ya espera) y la describe."""
+    from harness.nucleo import ajustes
+    cambios = {"entregas": entregas, "espera_max_min": espera, "al_vaciarse": al_vaciarse and al_vaciarse == "si",
+               "urgentes": urgentes and urgentes == "si"}
+    cambios = {f"orquestador.tanda.{k}": v for k, v in cambios.items() if v is not None}
+    if cambios:
+        ajustes.poner(datos, cambios)
+    cfg = configuracion.cargar(datos)
+    ahora = tanda.avance(base, cfg)
+    return f"Orquestador: {tanda.describir(cfg)}" + (f"\nAhora: {ahora}" if ahora else "")
+
+
 def motivos_de_espera(base, cfg):
     """{tarea: por qué no arranca} para las pendientes: lo de la cola (dependencias, archivos) y lo de su ejecutor
     (ocupado o sin cuota). Así se ve por qué dos ejecutores libres no corren a la vez."""
@@ -517,6 +554,20 @@ def cambiar_archivos(base, tid, archivos):
     base.actualizar(tid, archivos=archivos)
     base.evento("tarea", f"{tid}: archivos declarados: {', '.join(archivos)}", tid)
     return f"{tid}: {', '.join(archivos)}"
+
+
+def listar_cola(base, cfg, todas=False):
+    """Un renglón por tarea abierta, con el motivo si no arranca. Las cerradas solo se cuentan, salvo con `todas`."""
+    motivos, tareas = motivos_de_espera(base, cfg), base.tareas()
+    subiendo = {m["clave"].split(":", 1)[1] for p in ("publicar_pendiente:", "publicar_fila:") for m in base.metas(p)}
+    abiertas = [t for t in tareas if todas or t["estado"] not in ("aceptada", "cancelada")
+                or (t["estado"] == "aceptada" and t["id"] in subiendo)]
+    out = [f"{x['id']}  {x['estado']:<12} {x['intentos']}/{x['max_intentos']}  {x['titulo']}"
+           + (f"  ·  {motivos[x['id']]}" if x["id"] in motivos else "")
+           + ("  ·  sin terminar de publicar" if x["estado"] == "aceptada" and x["id"] in subiendo else "") for x in abiertas]
+    if len(tareas) > len(abiertas):
+        out.append(f"{len(tareas) - len(abiertas)} cerrada(s) más: «flujo.cmd cola --todas»")
+    return "\n".join(out) or "Cola vacía."
 
 
 def limpiar_remota(base, cfg, tid):
@@ -666,6 +717,7 @@ def correr_sin_interfaz():
                     return recarga.REINICIAR
             time.sleep(0.3)
     except KeyboardInterrupt:
+        base.poner_meta("supervisor_cerrado", time.time())
         sup.detener_todo("Ctrl+C en la terminal", "salida")
         sup.parar()
         while sup.ocupados():
@@ -725,7 +777,7 @@ def main(argv=None):
     au = sub.add_parser("auditoria", help="escribe (o reescribe) la auditoría de una tarea y muestra dónde quedó")
     au.add_argument("tarea")
     v = sub.add_parser("veredicto", help="el veredicto del orquestador, escrito en la auditoría que ya existe")
-    v.add_argument("tarea")
+    v.add_argument("tarea", nargs="+", help="una o varias, si la decisión y el motivo son los mismos")
     v.add_argument("decision", choices=("acepta", "corrige", "descarta"),
                    help="acepta (queda aceptada) · corrige (vuelve a la cola con el motivo como traspaso) · descarta")
     v.add_argument("motivo")
@@ -784,7 +836,18 @@ def main(argv=None):
     aa.add_argument("--url", default="")
     c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
     c.add_argument("ejecutor")
-    sub.add_parser("cola", help="lista las tareas")
+    cq = sub.add_parser("cola", help="lista las tareas abiertas")
+    cq.add_argument("--todas", action="store_true", help="también las aceptadas y las descartadas")
+    en = sub.add_parser("entregas", help="las auditorías y los diffs completos de lo que espera veredicto, en un paso")
+    en.add_argument("tareas", nargs="*", help="solo estas (sin nada: todas las que están por revisar)")
+    rv = sub.add_parser("relevo", help="escribe RELEVO.md para seguir en una sesión nueva del orquestador")
+    rv.add_argument("--notas", help="archivo con lo que solo sabe esta sesión: acuerdos, lo que está a medias, decisiones")
+    rv.add_argument("--deshacer", action="store_true", help="vuelve a llamar a la sesión que había entregado el relevo")
+    td = sub.add_parser("tanda", help="cada cuántas entregas se llama al orquestador (sin nada: la muestra)")
+    td.add_argument("entregas", nargs="?", type=int, help="1 = en cuanto termina cada tarea")
+    td.add_argument("--espera", type=float, help="minutos que puede esperar la más antigua")
+    td.add_argument("--al-vaciarse", choices=("si", "no"), help="entregar lo que haya si nada puede seguir")
+    td.add_argument("--urgentes", choices=("si", "no"), help="lo bloqueado o sin publicar, al momento")
     ro = sub.add_parser("ronda", help="resumen de una ronda («- Ronda: R3» en las tareas): estado, consumo y auditorías")
     ro.add_argument("nombre")
     sub.add_parser("cuota", help="cuota de cada ejecutor: disponible o hasta cuándo no, último corte y consumo de hoy")
@@ -838,6 +901,7 @@ def main(argv=None):
                   else unirse_como_satelite(ui.DATOS, a.valor, a.nombre, a.carpeta))
         elif a.cmd == "publicar":
             print(publicar_tarea(base, cfg, a.tarea, lambda t: print(t, flush=True)))
+            _publicacion_vista(base, a.tarea)
         elif a.cmd == "pendientes":
             print(pendientes(base, cfg, ui.DATOS))
         elif a.cmd == "lecciones":
@@ -848,7 +912,23 @@ def main(argv=None):
             print(decidir_leccion(ui.DATOS, a.n, a.cmd == "leccion-aprobar", getattr(a, "texto", ""),
                                   "flujo.cmd"))
         elif a.cmd == "veredicto":
-            print(dar_veredicto(base, cfg, a.tarea, a.decision, a.motivo, avisar=lambda t: print(t, flush=True)))
+            fallos = dar_veredictos(base, cfg, a.tarea, a.decision, a.motivo)
+            if fallos:
+                raise ValueError("\n".join(fallos))
+        elif a.cmd == "entregas":
+            from harness.nucleo import relevo
+            print(relevo.entregas(base, cfg, ui.DATOS, a.tareas))
+        elif a.cmd == "relevo":
+            from harness.nucleo import relevo
+            notas = None
+            if a.notas:
+                if not os.path.isfile(a.notas):
+                    raise ValueError(f"no existe {a.notas}")
+                with open(a.notas, encoding="utf-8-sig") as f:
+                    notas = f.read()
+            print(relevo.deshacer(base) if a.deshacer else relevo.escribir(base, cfg, ui.DATOS, notas))
+        elif a.cmd == "tanda":
+            print(poner_tanda(base, ui.DATOS, a.entregas, a.espera, a.al_vaciarse, a.urgentes))
         elif a.cmd == "reintentar":
             prompt = None
             if a.prompt:
@@ -924,13 +1004,10 @@ def main(argv=None):
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
                  "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
                  "leccion-recomendar", "clave", "api-agregar", "ordenar-config", "config", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
-                 "nota", "archivos", "al-dia", "retener", "soltar", "dependencias"):
+                 "nota", "archivos", "al-dia", "retener", "soltar", "dependencias", "tanda", "entregas", "relevo"):
         return 0
     elif a.cmd == "cola":
-        motivos = motivos_de_espera(base, cfg)
-        for x in base.tareas():
-            print(f"{x['id']}  {x['estado']:<12} {x['intentos']}/{x['max_intentos']}  {x['titulo']}"
-                  + (f"  ·  {motivos[x['id']]}" if x["id"] in motivos else ""))
+        print(listar_cola(base, cfg, a.todas))
     elif a.cmd == "respaldar":
         print(base.respaldar(a.destino))
     return 0

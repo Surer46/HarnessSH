@@ -192,6 +192,10 @@ def revisar():
     else:
         linea("aviso", "la sesión del orquestador no tiene el hook que la mantiene autónoma (sin él puede detenerse a "
                        "preguntar): «flujo.cmd orquestador --instalar --carpeta <carpeta de su sesión>»")
+    from harness.nucleo import tanda
+    for clave, valor in tanda.malos(cfg):
+        linea("mal", f"{clave}: {json.dumps(valor, ensure_ascii=False)} no sirve; rige el de por omisión")
+    linea("ok", f"se llama al orquestador: {tanda.describir(cfg)}")
     sup = cfg.get("supervisor") or {}
     usa_mecanico = cfg.get("recetas") or any((e.get("cli") or "") == "mecanico" for e in sup.get("ejecutores") or [])
     if usa_mecanico and not (cfg.get("mecanico") or {}).get("permitidos"):

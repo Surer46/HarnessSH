@@ -144,7 +144,9 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 | Emergencia: pasar una tarea a otro ejecutor | `flujo.cmd asignar T003 Claude "motivo"`. Si corre, se detiene limpio y su avance (commit provisional en `tarea/T003`) pasa al otro; no gasta intento. `cualquiera` en lugar del nombre: el que convenga |
 | Ejecutor sin cuota | automático: su avance pasa a otro (`respaldo` en config.json). Queda fuera hasta la hora que dijo la CLI («try again in 2h», «resets at 3pm», «retry-after»); si no la dijo, `espera_cuota_min`. Los ejecutores con el mismo `proveedor` (la misma cuenta) quedan fuera juntos. Si nadie más tiene cuota, la tarea no se bloquea: espera y sigue sola cuando vuelva, desde su rama con el avance (sin prompt de reanudación). `flujo.cmd cuota` muestra cada ejecutor (con cuota o hasta cuándo no, si lo dijo la CLI o es estimado, último corte, consumo de hoy contra su tope); `flujo.cmd reactivar <ejecutor>` lo regresa antes. Una **sesión vencida** se trata igual, pero sin hora de vuelta: inicia sesión en la CLI (el aviso dice el comando) y corre `reactivar`. Antes de lanzar, avisa si la tarea se ve cara para lo que le queda al ejecutor (imágenes de más, o un turno típico suyo que no cabe en su tope del día) |
 | Qué necesita de mí (lo primero en cada sesión) | `flujo.cmd pendientes`: qué revisar (con su auditoría y el tamaño del diff), qué está bloqueado, si hay lecciones esperando y si la cola quedó vacía (hay que planear). Unas líneas: no hace falta leer el tablero ni los registros |
-| Ver la cola | `flujo.cmd cola`: cada tarea en espera dice por qué no arranca (sus dependencias, archivos que pisa con una en curso, una tarea sin `- Archivos:`, su ejecutor ocupado o sin cuota) |
+| Auditorías y diffs de lo que espera veredicto, juntos | `flujo.cmd entregas [T003...]`: completos, sin recortes, en `estado/entregas.md`. Si no caben en una salida, dice qué renglones leer de cada tarea |
+| Seguir en una sesión nueva del orquestador | `flujo.cmd relevo --notas <archivo>`: escribe `RELEVO.md`. Ver «Relevo» en `flujo-autonomo.md` |
+| Ver la cola | `flujo.cmd cola` (las abiertas; `--todas` incluye las cerradas): cada tarea en espera dice por qué no arranca (sus dependencias, archivos que pisa con una en curso, una tarea sin `- Archivos:`, su ejecutor ocupado o sin cuota) |
 | Trabajar en paralelo | Cada tarea declara `- Archivos:` (archivos o carpetas). Las de archivos distintos corren a la vez, una por ejecutor. **Una tarea sin esa línea no corre junto a ninguna otra:** el harness lo avisa al encolarla y `pendientes` la muestra en «EN ESPERA POR ARCHIVOS» |
 | Auditoría de una tarea | automática al quedar «por revisar», «bloqueada» o «aceptada»: `Auditorias/auditoria-<fecha>-<tarea>.md` en el repo del proyecto, con estado y motivo, rama y commit, cada intento (ejecutor, modelo, resultado, duración, tokens o «no reportado», verificación), `git diff --stat`, permisos negados, DECISIÓN/DUDA/PENDIENTE del ejecutor y los prompts enviados. **El orquestador no crea otra auditoría ni la reescribe a mano:** lee la existente y deja su veredicto con el comando de abajo. `flujo.cmd auditoria T003` la regenera y dice dónde está |
 | Reintentar una bloqueada cuyo error fue del orquestador | `flujo.cmd reintentar T003 "motivo" [--prompt <archivo.md>] [--intentos N] [--desde-cero]`: vuelve a la cola con intentos nuevos (por omisión, `max_intentos`). Con `--prompt`, el corregido reemplaza al anterior; con `--desde-cero`, se descarta lo que dejaron los intentos anteriores. Queda en la auditoría. Si el harness estaba pausado por intentos sin avance, la pausa se levanta. Tope: `limites.reintentos_orquestador` (2 por tarea); pasado, decide el usuario con la tecla `r`. El tope de tokens por tarea sigue valiendo |
@@ -152,7 +154,8 @@ ni espera turnos; solo escribe tareas y resuelve lo que llegue a «Para ti». Ca
 | Agregar una nota a una tarea | `flujo.cmd nota T003 "texto"`: va en su próximo intento, solo en esa tarea |
 | Corregir los archivos declarados | `flujo.cmd archivos T003 src/a.py docs/`: en una tarea que no esté corriendo |
 | Poner al día tu rama local | `flujo.cmd al-dia`: la avanza hasta lo publicado (`--ff-only`), sin tocar lo que tengas a medias |
-| Veredicto del orquestador | `flujo.cmd veredicto T003 acepta "motivo"` (o `corrige`: vuelve a la cola con el motivo como traspaso y al menos dos intentos; o `descarta`). Se escribe en la última sección de la auditoría existente; nunca en un archivo nuevo. Desde la interfaz o la terminal: un `corrige` o un `reintentar` despierta al supervisor de la interfaz si se había detenido con la cola vacía; si no hay interfaz ni `correr`, el comando lo avisa |
+| Cada cuántas entregas se llama al orquestador | `flujo.cmd tanda 3 [--espera 45] [--al-vaciarse si\|no] [--urgentes si\|no]`, o `c` en la interfaz. Sin nada, muestra cómo va. Por omisión, 1: una llamada por entrega. Ver «Entregas en tandas» en `flujo-autonomo.md` |
+| Veredicto del orquestador | `flujo.cmd veredicto T003 [T004...] acepta "motivo"` (o `corrige`: vuelve a la cola con el motivo como traspaso y al menos dos intentos; o `descarta`). Se escribe en la última sección de la auditoría existente; nunca en un archivo nuevo. Desde la interfaz o la terminal: un `corrige` o un `reintentar` despierta al supervisor de la interfaz si se había detenido con la cola vacía; si no hay interfaz ni `correr`, el comando lo avisa |
 
 El usuario hace lo mismo en la interfaz: `a` agrega, `e` reasigna (en la pestaña del ejecutor o sobre la tarea en
 Cola), `d` detiene, `p` pausa, `q` sale (las tareas en curso vuelven a la cola).
@@ -377,6 +380,19 @@ Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.
 | Muestra de imágenes por turno | `imagenes_por_turno` (5; 0 = sin límite) | Se corta el turno; en Claude, un hook niega la lectura de más antes de que ocurra |
 | Comando colgado del ejecutor | `max_min_comando` (10; 0 = sin límite) | Un comando de shell del ejecutor que pasa ese tiempo (un Godot que nunca cierra) se corta solo, sin cortar a la CLI: recibe el error y sigue su turno. Queda en la auditoría y en los eventos. Si no se puede cortar solo el comando, se detiene el turno. Incluye los que OpenCode pasa a segundo plano cuando vencen su propio plazo (los da por «completados», pero siguen corriendo); los que aún sigan al terminar el turno también se cortan. No aplica al mecánico ni a lo que Claude lanza a propósito en segundo plano |
 | Tiempo y reintentos | `supervisor.max_min_tarea`, `supervisor.max_intentos` | Se detiene limpio / pasa a «Para ti» |
+
+### Ajustes desde la interfaz (tecla `c`)
+
+`c` abre los ajustes del proyecto: cuándo se llama al orquestador, el modelo, el esfuerzo y el tope diario de cada ejecutor,
+los topes de tokens e intentos, los tiempos límite y el horario nocturno. Enter o un clic cambia el elegido.
+
+- Se guarda al momento en el archivo donde ya está cada cosa (`config.json` o `ajustes/`) y rige al cerrar la pantalla, sin
+  detener a nadie. Editar los archivos a mano sigue funcionando igual.
+- Vacío quita el ajuste: vuelve a regir el de por omisión, que se ve en gris. Un valor que no sirve no se guarda.
+- Para el modelo, pide la lista a su CLI o a su API (no gasta tokens). También se puede escribir.
+- Con la configuración repartida, cada ejecutor tiene además sus propios tiempos límite. Con un solo `config.json`, el
+  contexto de una API lo comparten los ejecutores que usan la misma entrada, y la pantalla lo avisa.
+- No están ahí los permisos de cada ejecutor (se editan en su archivo), la verificación, las claves (`k`) ni la publicación (`g`).
 
 ### Tiempos límite (config.json)
 

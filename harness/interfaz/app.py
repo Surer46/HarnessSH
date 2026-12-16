@@ -12,7 +12,7 @@ Pestañas fijas: 1 Tablero · 2 Ejecutores (todos los del proyecto, en una lista
 Teclas: 1-4 pestañas · tab/shift+tab siguiente/anterior · [ ] ejecutor · n nuevo ejecutor · a agregar tarea
         p pausar/reanudar
         d detener la tarea del ejecutor visible · e reasignar (emergencia: su avance pasa al otro ejecutor)
-        s detener todo · r reintentar una tarea bloqueada · q salir
+        s detener todo · r reintentar una tarea bloqueada · c ajustes · q salir
 """
 import asyncio
 import json
@@ -34,9 +34,9 @@ from textual.widgets import (Button, ContentSwitcher, DataTable, Footer, Input, 
                              TabbedContent, TabPane)
 from textual.widgets.option_list import Option
 
-from harness.comun import estilo, ui
+from harness.comun import configuracion, estilo, ui
 from harness.ejecutores import ejecutor
-from harness.nucleo import auditoria, publicar, recarga
+from harness.nucleo import ajustes, auditoria, publicar, recarga, tanda
 from harness.nucleo.comandos import _guardar_config, _leer_config, agregar_ejecutor, dar_veredicto, reintentar
 from harness.nucleo.lecciones import decidir_leccion, listar_lecciones
 from harness.nucleo.supervisor import Supervisor
@@ -628,6 +628,136 @@ class ModeloApi(ModalScreen):
         self.dismiss(None)
 
 
+class Ajustes(ModalScreen):
+    """Los ajustes del proyecto, por grupos: un clic (o Enter) cambia el elegido. Cada cambio se guarda al momento en su
+    archivo; el harness lo aplica al cerrar esta pantalla, sin detener a nadie."""
+    BINDINGS = [Binding("escape", "cerrar", "Cerrar")]
+
+    def __init__(self, datos):
+        super().__init__()
+        self.datos, self.filas = datos, {}
+
+    def compose(self):
+        with Vertical(id="dialogo"):
+            yield Label("Ajustes", classes="titulo")
+            yield Label("Enter o clic cambia el elegido; Esc cierra. Se guarda al momento y rige en segundos, sin detener a "
+                        "nadie. En gris, lo que está por omisión.")
+            yield OptionList(id="opciones")
+
+    def on_mount(self):
+        self._llenar()
+        self.query_one("#opciones", OptionList).focus()
+
+    def on_resize(self, ev):
+        self._llenar()
+
+    def _llenar(self):
+        lista = self.query_one("#opciones", OptionList)
+        elegido = lista.highlighted
+        cfg = configuracion.cargar(self.datos)
+        ancho = max(30, min(110, self.size.width * 96 // 100) - 12)
+        nombre = max(18, ancho * 6 // 10)
+        opciones, self.filas = [], {}
+        for titulo, xs in ajustes.grupos(self.datos, cfg):
+            opciones.append(Option(Text(("\n" if opciones else "") + titulo, style="bold #93C5FD"), disabled=True))
+            for a in xs:
+                v, escrito = ajustes.valor(cfg, a)
+                t = Text("  " + (a.nombre if len(a.nombre) <= nombre - 4 else a.nombre[:nombre - 5] + "…").ljust(nombre - 2))
+                vale, cabe = a.mostrar(v), ancho - nombre - 2
+                t.append(vale if len(vale) <= cabe else vale[:cabe - 1] + "…", style="bold #FBBF24" if escrito else "#64748B")
+                clave = f"a{len(self.filas)}"
+                self.filas[clave] = a
+                opciones.append(Option(t, id=clave))
+        lista.clear_options()
+        lista.add_options(opciones)
+        lista.highlighted = elegido if elegido is not None and elegido < len(opciones) else 1 if len(opciones) > 1 else None
+
+    def on_option_list_option_selected(self, ev):
+        a = self.filas[ev.option.id]
+        cfg = configuracion.cargar(self.datos)
+        v, escrito = ajustes.valor(cfg, a)
+        if a.tipo == "si_no":
+            self._guardar(a, not v)
+        else:
+            self.app.push_screen(EditarAjuste(a, cfg, v if escrito else None), lambda r: r and self._guardar(a, r["valor"]))
+
+    def _guardar(self, a, v):
+        try:
+            ajustes.guardar(self.datos, a, v)
+        except (OSError, ValueError) as e:
+            self.app.notify(str(e), severity="error", timeout=12, markup=False)
+        self._llenar()
+
+    def action_cerrar(self):
+        self.dismiss(None)
+
+
+class EditarAjuste(ModalScreen):
+    """Un ajuste: su valor y para qué sirve. Si es un modelo, con la lista que ofrece su CLI o su API."""
+    BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
+
+    def __init__(self, ajuste, cfg, actual):
+        super().__init__()
+        self.ajuste, self.cfg, self.actual, self.modelos = ajuste, cfg, actual, []
+
+    def compose(self):
+        a = self.ajuste
+        with Vertical(id="dialogo"):
+            yield Label((f"{a.ejecutor['nombre']} · " if a.ejecutor else "") + a.nombre, classes="titulo", markup=False)
+            notas = [a.ayuda, f"0: {a.cero}." if a.cero else "", f"Por omisión: {a.mostrar(a.omision)}."
+                     if a.omision is not None else ""]
+            yield Label(" ".join(x for x in notas if x) or "Vacío: se quita.", markup=False)
+            yield Input(value="" if self.actual is None else str(self.actual), id="valor",
+                        placeholder="Vacío: por omisión" + (f" ({a.unidad})" if a.unidad else ""))
+            yield Label("", id="error", markup=False)
+            if a.tipo == "modelo":
+                yield OptionList(id="opciones")
+
+    def on_mount(self):
+        self.query_one("#valor", Input).focus()
+        if self.ajuste.tipo != "modelo":
+            return
+        self.query_one("#error", Label).update("Pidiendo la lista de modelos…")
+
+        def trabajo():  # en otro hilo: la CLI o la red pueden tardar
+            try:
+                lista, nota = ajustes.modelos(self.cfg, self.ajuste.ejecutor), ""
+            except Exception as e:
+                lista, nota = [], f"No se pudo leer la lista: {e}"
+            if self.is_attached:
+                self.app.call_from_thread(self._con_modelos, lista, nota or (
+                    "Elige uno, o escribe para filtrar." if lista else "No da una lista: escríbelo."))
+        threading.Thread(target=trabajo, daemon=True).start()
+
+    def _con_modelos(self, lista, nota):
+        if not self.is_attached:
+            return
+        self.modelos = lista
+        self.query_one("#error", Label).update(nota)
+        self._filtrar("")
+
+    def _filtrar(self, filtro):
+        lista = self.query_one("#opciones", OptionList)
+        lista.clear_options()
+        lista.add_options([Option(Text(m), id=f"m{i}") for i, m in enumerate(self.modelos) if filtro.lower() in m.lower()])
+
+    def on_input_changed(self, ev):
+        if self.modelos:
+            self._filtrar("" if ev.value.strip() == (self.actual or "") else ev.value.strip())
+
+    def on_input_submitted(self, ev):
+        try:
+            self.dismiss({"valor": self.ajuste.leer(ev.value)})
+        except ValueError as e:
+            self.query_one("#error", Label).update(str(e))
+
+    def on_option_list_option_selected(self, ev):
+        self.dismiss({"valor": self.modelos[int(ev.option.id[1:])]})
+
+    def action_cancelar(self):
+        self.dismiss(None)
+
+
 class NuevaTarea(ModalScreen):
     BINDINGS = [Binding("escape", "cancelar", "Cancelar")]
 
@@ -708,6 +838,7 @@ AYUDA = """\
 | `n` | sumar un ejecutor (rige en segundos) |
 | `l` | responder las lecciones propuestas (o clic en «Para ti») |
 | `k` | MECAI: sumar un ejecutor por API (Anthropic, Gemini, LM Studio…), con su clave y modelo |
+| `c` | ajustes: modelo y tope de cada ejecutor, cuándo se llama al orquestador, topes, tiempos y horario |
 | `g` | publicar en GitHub: dirección del remoto, rama y si lo aceptado sube solo |
 | `p` | pausar o reanudar (lo que corre termina) |
 | `s` | detener todo |
@@ -842,7 +973,7 @@ class FlujoApp(App):
     #parati { width: 1fr; margin: 0 0 0 1; border-left: tall #F59E0B; }
     #eventos { height: 9; margin: 1 0 1 0; border-left: tall $apagado; }
     DataTable { height: 1fr; margin: 1; background: $panel; }
-    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, PreguntaLeccion, NuevaApi, ModeloApi, Ayuda, Publicar { align: center middle;
+    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, PreguntaLeccion, NuevaApi, ModeloApi, Ayuda, Publicar, Ajustes, EditarAjuste { align: center middle;
         background: #0B1220 70%; }
     Ayuda #dialogo { max-height: 90%; }
     Ayuda Markdown { background: $panel; }
@@ -879,6 +1010,9 @@ class FlujoApp(App):
                 border-left: tall $apagado; }
     #opciones:focus { border-left: tall $acento; background: $panel-foco; }
     #opciones > .option-list--option-highlighted { background: #1D4ED8; color: #FFFFFF; text-style: bold; }
+    Ajustes #dialogo { width: 110; height: 90%; }
+    Ajustes #opciones { height: 1fr; max-height: 100%; }
+    #dialogo #error { color: #FBBF24; margin: 1 0 0 0; }
     .botones { height: auto; margin: 1 0 0 0; align-horizontal: right; }
     .botones Button { margin: 0 0 0 2; min-width: 14; height: 3; border: none; background: $apagado; color: #CBD5E1; }
     .botones Button:focus { background: $panel-foco; text-style: bold; }
@@ -897,6 +1031,7 @@ class FlujoApp(App):
         Binding("n", "nuevo_ejecutor", "ejecutor"),
         Binding("k", "nueva_api", "MECAI"),
         Binding("l", "lecciones", "lecciones"),
+        Binding("c", "ajustes", "ajustes"),
         Binding("g", "publicar", "publicar"),
         Binding("p", "pausa", "pausa"),
         Binding("s", "detener_todo", "detener todo", show=False),
@@ -1052,6 +1187,7 @@ class FlujoApp(App):
             self.ultimo_evento = nuevos[-1]["id"]
             self.eventos = (self.eventos + nuevos)[-60:]
         self._cache["tareas"] = db.tareas()
+        self._cache["tanda"] = tanda.avance(db, self.sup.cfg)
         antes, ahora = self._cache.get("lecciones"), len(listar_lecciones(self.sup.datos))
         self._cache["lecciones"] = ahora
         if antes is not None and ahora > antes:
@@ -1302,7 +1438,8 @@ class FlujoApp(App):
             if len(lista) > cabe and libres >= 0:
                 res.append(estilo.pinta("tenue", f"  … y {len(lista) - cabe} más"))
                 libres -= 1
-        caja.poner(res, f"Cola · {len(tareas)} tarea{'s' if len(tareas) != 1 else ''}")
+        caja.poner(res, f"Cola · {len(tareas)} tarea{'s' if len(tareas) != 1 else ''}"
+                   + (f" · tanda: {self._cache['tanda'].partition(' · ')[0]}" if self._cache.get("tanda") else ""))
         # Para ti: un renglón por tarea; si no caben, «… y N más».
         caja = panel.query_one("#parati", Caja)
         bloq = [x for x in tareas if x["estado"] == "bloqueada"]
@@ -1588,6 +1725,15 @@ class FlujoApp(App):
             self.push_screen(PreguntaLeccion(x, i + 1, len(pendientes)), listo)
         preguntar(0)
 
+    def action_ajustes(self):
+        if isinstance(self.screen, ModalScreen):
+            return
+        mal = ui.errores_de_config(configuracion.cargar(self.sup.datos))
+        if mal:
+            self.notify(mal, severity="error", timeout=12, markup=False)
+            return
+        self.push_screen(Ajustes(self.sup.datos))
+
     def action_publicar(self):
         p = publicar.config_publicar(self.sup.cfg)
         self.push_screen(Publicar(p, publicar.url_remoto(self.sup.repo, p["remoto"])), self._publicar_listo)
@@ -1693,12 +1839,14 @@ class FlujoApp(App):
 
     def action_salir(self):
         if not self.sup.ocupados():
+            self._cerrado_a_proposito()
             self.sup.parar()
             self.exit()
             return
 
         def listo(si):
             if si:
+                self._cerrado_a_proposito()
                 self.sup.detener_todo("cierre de la interfaz", "salida")
                 self.notify("Deteniendo a los ejecutores; las tareas vuelven a la cola…")
                 self.set_interval(0.3, self._esperar_y_salir)
@@ -1706,7 +1854,11 @@ class FlujoApp(App):
         self.push_screen(Confirmar(f"Hay {n} ejecutor(es) trabajando. ¿Detenerlos y salir? Sus tareas vuelven a la cola "
                                    "y se retoman al abrir de nuevo.", "Detener y salir"), listo)
 
+    def _cerrado_a_proposito(self):
+        self.sup.db.poner_meta("supervisor_cerrado", time.time())  # para no avisar al orquestador de una caída
+
     def _esperar_y_salir(self):
+        self._cerrado_a_proposito()
         if not self.sup.ocupados():
             self.sup.db.poner_meta("pausa", "0")
             self.sup.parar()

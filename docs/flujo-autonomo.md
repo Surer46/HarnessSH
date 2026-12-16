@@ -62,7 +62,8 @@ Todo se corre con el lanzador de la carpeta de datos: `& '<datos>\flujo.cmd' <co
    - qué lecciones esperan;
    - si la cola quedó vacía, que es cuando toca planear.
 
-   El orquestador no lee el tablero ni los registros.
+   El orquestador no lee el tablero ni los registros. `flujo.cmd entregas` le da las auditorías y los diffs completos de
+   todo lo que espera veredicto en un solo paso (si no cabe, dice qué renglones leer de cada tarea).
 4. **Decidir.** El orquestador lee la auditoría y el diff y da su veredicto:
    `flujo.cmd veredicto <tarea> acepta|corrige|descarta "motivo"`. **No crea otra auditoría ni la reescribe:** el
    veredicto se escribe en la última sección de la existente. `corrige` devuelve la tarea a la cola con el motivo como
@@ -97,13 +98,59 @@ trabaja, no se le llama. Lo instala una vez por proyecto `flujo.cmd orquestador 
 sesión>` (`harness/hooks/orquestador.py`, lo mismo que hacían `no_parar.py` y `avisar_fin.py` en la 1.4.2):
 
 - **Despertador** (hook en segundo plano, sin gastar tokens): con trabajo en curso, espera. Cuando una tarea queda
-  por revisar o bloqueada, despierta a la sesión del orquestador con el aviso. Sin trabajo en curso no hace nada, y
-  hay uno a la vez.
+  por revisar o bloqueada (o se completa la tanda, si está configurada), despierta a la sesión del orquestador con el
+  aviso. Sin nada que esperar no hace nada, y hay uno a la vez.
 - **Fin de turno:** si al terminar su turno queda algo suyo, no lo deja terminar y le dice qué hacer, sin preguntar
   al usuario. Si no queda nada suyo, termina. Nunca lo retiene con pausa, en el horario de cierre ni en la segunda
   vuelta (lo que queda es del usuario y ya lo dijo). Una bloqueada se le avisa una vez.
+- **El aviso** trae, de cada entrega, quién la hizo, las pruebas, el tamaño del cambio, los permisos negados, la DUDA y el
+  PENDIENTE: sirve para saber cuál mirar primero, no reemplaza leer la auditoría y el diff.
 - **Sin los hooks** (otra herramienta), `flujo.cmd esperar` en segundo plano hace lo del despertador.
 - `flujo.cmd revisar` avisa si la sesión del orquestador no tiene los dos hooks.
+
+### Entregas en tandas (opcional)
+
+Cada llamada vuelve a leer toda la conversación del orquestador. Para gastar menos, se le puede llamar cada varias
+entregas: `flujo.cmd tanda 3`, o la tecla `c` en la interfaz. Por omisión es 1: una llamada por entrega.
+
+```json
+"orquestador": { "tanda": { "entregas": 3, "espera_max_min": 45, "al_vaciarse": true, "urgentes": true } }
+```
+
+Con `entregas` mayor que 1, se le llama con lo primero que pase:
+
+1. Hay `entregas` tareas por revisar.
+2. La más antigua lleva `espera_max_min` esperando (hasta 300).
+3. `al_vaciarse`: nada corre y lo que queda en la cola espera un veredicto.
+4. `urgentes`: una bloqueada, una aceptada que no se pudo publicar o el supervisor caído. Con `false`, las bloqueadas y las
+   que no se publicaron cuentan como una entrega más, y una caída no lo llama.
+5. Faltan 15 minutos o menos para el cierre nocturno.
+
+- Recibe todo lo que haya en ese momento. Lo ya avisado no cuenta para la tanda siguiente, pero sigue siendo suyo: si termina
+  su turno sin dar el veredicto, se le recuerda.
+- El hook de fin de turno sigue la misma regla: con la tanda a medias, lo deja terminar.
+- El cambio rige en segundos, también para el despertador que ya está esperando. `flujo.cmd tanda` muestra cómo va («2 de 3
+  por revisar»), y la interfaz también.
+- `flujo.cmd veredicto T001 T002 T003 acepta "motivo"` decide varias a la vez; se publican en fila. Solo si el motivo de
+  verdad es el mismo: cada una se revisa por separado.
+- **Lo que cuesta:** una tarea por revisar reserva sus archivos, así que las que los tocan esperan más. Si la cola tiene muchas
+  que dependen entre sí, conviene una tanda corta.
+
+### Relevo: seguir en una sesión nueva
+
+Cada paso del orquestador vuelve a leer toda su conversación: una sesión de varios días gasta sobre todo en eso. Lo que
+decide el trabajo está en la base, en las auditorías y en las reglas del repositorio, así que conviene cambiar de sesión al
+cerrar una ronda, o después de una pausa larga.
+
+1. El orquestador escribe en un archivo lo que la base no sabe: lo acordado con el usuario, lo que está a medias y por qué, y
+   lo que ya se probó y no sirvió.
+2. Corre `flujo.cmd relevo --notas <archivo>`. Deja `RELEVO.md` junto a `config.json`, con los pendientes, la cola abierta,
+   los últimos veredictos, los ejecutores y esas notas.
+3. El usuario abre una sesión nueva en la misma carpeta y le pide que lea `RELEVO.md`.
+
+- La sesión que corrió el comando deja de ser llamada; los avisos van a la nueva. `flujo.cmd relevo --deshacer` lo revierte.
+- Sin `--notas` conserva las del relevo anterior, y avisa si no hay ninguna.
+- No lo hagas con una revisión a medias: primero el veredicto.
 
 ## Ordenar la cola
 

@@ -15,6 +15,9 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   │     ├── tareas.py                      leer y encolar tareas (Markdown), ejecutores y sus nombres, la entrega
   │     ├── cuota.py                       reconocer la falta de cuota y cuándo vuelve
   │     ├── lecciones.py                   lecciones propuestas y su decisión
+  │     ├── tanda.py                       cuándo se llama al orquestador: cada entrega o en tandas, y qué trae el aviso
+  │     ├── relevo.py                      entregas juntas y cambio de sesión del orquestador (RELEVO.md)
+  │     ├── ajustes.py                     los ajustes de la tecla c: qué hay, qué vale y en qué archivo se guarda
   │     ├── db.py                          cola, intentos, eventos, valores sueltos (SQLite)
   │     ├── auditoria.py                   la auditoría de cada tarea
   │     ├── turno_unico.py                 un solo supervisor por cola
@@ -65,6 +68,7 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
 | Otro tiempo límite | `harness/comun/tiempos.py` (tabla `TIEMPOS`); `revisar` lo muestra solo |
 | Otro tope o límite | `limites` en `config.json`; se aplica en `supervisor.py` (`_revisar_topes_del_dia`, `_vigilar_turno`) |
 | Otra pestaña o panel | `harness/interfaz/app.py` (lee la base y los registros; no decide nada) |
+| Otro ajuste en la pantalla de la tecla `c` | `harness/nucleo/ajustes.py` (`_generales` o `_de_ejecutor`) |
 | Otra columna en la auditoría | `harness/nucleo/auditoria.py` (`armar`) |
 | Otro comando de `flujo.cmd` | `main()` de `comandos.py` (cola, ejecutores, cuota, rondas), `mantenimiento.py` (diagnóstico, horario) o `SCRIPTS` en `flujo.py` |
 

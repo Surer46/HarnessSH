@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RAIZ = os.path.dirname(HERE)  # carpeta del código del harness (donde está flujo.py)
 # Lo que se copia para cada prueba: el código, nunca los datos del proyecto (estado, registros, base, cola...).
 NO_COPIAR = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "dist", "estado", "logs", "entrada", "flujo.db*",
-                                   "config.json", "uso-*.csv", "LECCIONES.md", "instrucciones.md", "reglas_*.md",
+                                   "config.json", "uso-*.csv", "LECCIONES.md", "RELEVO.md", "instrucciones.md", "reglas_*.md",
                                    "observaciones", "guiones", "esperando.json", "ajustes", "config.json.*")
 # Nombres de script de siempre -> módulo del paquete (las pruebas siguen escribiendo «ejecutor.py», etc.).
 MODULOS = {"ejecutor.py": "harness.ejecutores.ejecutor", "verificar.py": "harness.verificacion.verificar",
@@ -1302,6 +1302,267 @@ def prueba_orquestador_autonomo_hook_y_esperar():
         assert "orquestador autónomo: hook en" in out, out
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_tanda_cuando_se_llama_al_orquestador():
+    """Con «orquestador.tanda», se le llama al juntarse N entregas, al vencer la espera, si nada puede seguir, antes del
+    cierre o por algo urgente. Lo avisado no cuenta para la siguiente. Sin configurarla, una llamada por entrega."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        from harness.nucleo import tanda
+        repo = os.path.join(base, "repo")
+        repo_git(base)
+        config(base, lambda c: c.update(repo=repo, horario={}))
+        b = dbmod.abrir(base)
+        cfg = {"repo": repo, "horario": {}, "orquestador": {"tanda": {"entregas": 3}}}
+        con = lambda **k: {**cfg, "orquestador": {"tanda": {"entregas": 3, **k}}}  # noqa: E731
+        viva = b.agregar("Sigue corriendo", "x", ["z.txt"])
+        b.actualizar(viva, estado="corriendo")
+        ids = [b.agregar(f"Tarea {i}", "x", [f"{i}.txt"]) for i in range(3)]
+        b.actualizar(ids[0], estado="por_revisar")
+        assert tanda.motivo(b, {"repo": repo}) and not tanda.motivo(b, cfg)  # por omisión, cada entrega
+        assert "esperó" in tanda.motivo(b, cfg, ahora=time.time() + 46 * 60)
+        assert not tanda.motivo(b, con(espera_max_min=90), ahora=time.time() + 46 * 60)
+        assert tanda.avance(b, cfg).startswith("1 de 3 por revisar") and not tanda.avance(b, {})
+        # Antes del cierre nocturno, lo que haya; en un satélite ese horario no existe.
+        ya = datetime.datetime.now()
+        h = {"cierre_desde": f"{ya + datetime.timedelta(minutes=10):%H:%M}",
+             "red_seguridad_hasta": f"{ya + datetime.timedelta(hours=3):%H:%M}"}
+        assert "cierre" in tanda.motivo(b, {**cfg, "horario": h})
+        assert not tanda.motivo(b, {**cfg, "horario": h, "rol": "satelite"})
+        # Nada puede seguir: lo que queda en la cola pisa archivos con la que espera el veredicto.
+        b.actualizar(viva, estado="aceptada")
+        for x in ids[1:]:
+            b.actualizar(x, estado="cancelada")
+        frenada = b.agregar("Pisa la 0", "x", ["0.txt"])
+        assert "nada puede seguir" in tanda.motivo(b, cfg) and not tanda.motivo(b, con(al_vaciarse=False))
+        libre = b.agregar("Puede salir", "x", ["otro.txt"])
+        assert not tanda.motivo(b, cfg)
+        # Lo urgente, al momento; sin urgentes, cuenta como una entrega más.
+        b.actualizar(libre, estado="bloqueada", nota="se trabó")
+        sigue = b.agregar("Otra libre", "x", ["otro2.txt"])
+        assert "urgente" in tanda.motivo(b, cfg) and not tanda.motivo(b, con(urgentes=False))
+        assert "completa (2 de 2)" in tanda.motivo(b, con(entregas=2, urgentes=False))
+        b.actualizar(libre, estado="aceptada")
+        b.poner_meta(f"publicar_pendiente:{libre}", "rechazado por el remoto")
+        assert "sin publicar" in tanda.motivo(b, cfg)
+        b.borrar_meta(f"publicar_pendiente:{libre}")
+        # Una caída del supervisor: sin latido y con trabajo que podía seguir; no si lo cerró el usuario o está en pausa.
+        from harness.hooks import orquestador
+        assert not orquestador._supervisor_caido(b, {**cfg, "x": b.poner_meta("supervisor_latido", time.time())})
+        b.poner_meta("supervisor_latido", time.time() - 300)
+        assert orquestador._supervisor_caido(b, cfg)
+        b.poner_meta("pausa", "1")
+        assert not orquestador._supervisor_caido(b, cfg)
+        b.poner_meta("pausa", "0")
+        b.poner_meta("supervisor_cerrado", time.time() - 299)
+        assert not orquestador._supervisor_caido(b, cfg)
+        # Valores que no sirven: rige el de por omisión y «revisar» los marca.
+        mala = con(entregas=0, espera_max_min="mucho", otra=1)
+        assert tanda.leer(mala) == tanda.POR_OMISION and len(tanda.malos(mala)) == 3
+        # El comando la cambia sin perder la carpeta de la sesión, y reinstalar los hooks no pierde la tanda.
+        config(base, lambda c: c.update(orquestador={"carpeta": "C:/sesion"}))
+        cod, out = correr(base, "flujo.py", "tanda", "3", "--espera", "30")
+        assert cod == 0 and "cada 3 entregas" in out and "30 min" in out and "1 de 3 por revisar" in out, out
+        assert json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))["orquestador"] == {
+            "carpeta": "C:/sesion", "tanda": {"entregas": 3, "espera_max_min": 30}}
+        cod, out = correr(base, "flujo.py", "tanda", "0")
+        assert cod != 0 and "mínimo" in out, out
+        ses = os.path.join(base, "sesion")
+        os.makedirs(ses)
+        cod, out = correr(base, "flujo.py", "orquestador", "--instalar", "--carpeta", ses)
+        assert cod == 0 and json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))["orquestador"]["tanda"] == {
+            "entregas": 3, "espera_max_min": 30}, out
+        # Los dos hooks siguen la regla: con una de tres, el de fin de turno lo deja ir y el despertador espera.
+        script = os.path.join(base, "flujo.py")
+
+        def stop():
+            r = subprocess.run(py(script, "hook-orquestador", "--datos", base), cwd=repo, env=ENV, input="{}",
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            assert r.returncode == 0, r.stderr
+            return json.loads(r.stdout)["reason"] if r.stdout.strip() else ""
+        assert stop() == ""
+        cod, out = correr(base, "flujo.py", "pendientes")
+        assert "tanda a medias (1 de 3" in out, out
+        desp = subprocess.Popen(py(script, "hook-orquestador", "--despertar", "--datos", base), cwd=repo, env=ENV,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace")
+        desp.stdin.write("{}")
+        desp.stdin.close()
+        it = b.nuevo_intento(sigue, "Falso", "falso")
+        b.cerrar_intento(it, "OK", verificacion="OK\n- pruebas: código 0 · 12 passed", negados=[{"accion": "npm install"}])
+        b.poner_entrega(it, {"decision": "x", "duda": "¿va en la raíz?", "pendiente": "ninguno"})
+        b.actualizar(sigue, estado="por_revisar")
+        b.agregar("Relleno", "x", ["otro3.txt"])  # sigue habiendo trabajo que puede salir
+        time.sleep(7)
+        assert desp.poll() is None, desp.stderr.read()
+        cod, out = correr(base, "flujo.py", "tanda", "2")  # en caliente: rige para el que ya espera
+        assert cod == 0, out
+        desp.wait(timeout=40)
+        err = desp.stderr.read()
+        assert desp.returncode == 2 and "2 de 2" in err and ids[0] in err and sigue in err, err
+        assert "12 passed" in err and "npm install" in err and "DUDA: ¿va en la raíz?" in err and "PENDIENTE" not in err, err
+        # Avisadas: ya no cuentan para la próxima tanda, pero siguen siendo suyas hasta el veredicto.
+        assert not tanda.motivo(b, con(entregas=1)) and "2 por revisar" in stop()
+        cod, out = correr(base, "flujo.py", "veredicto", ids[0], sigue, "descarta", "ya no hacen falta")
+        assert cod == 0 and [b.tarea(x)["estado"] for x in (ids[0], sigue)] == ["cancelada"] * 2, out
+        cod, out = correr(base, "flujo.py", "veredicto", frenada, "T999", "acepta", "bien")
+        assert cod != 0 and "T999" in out and b.tarea(frenada)["estado"] == "pendiente", out
+        assert stop() == ""
+        b.cerrar()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_entregas_relevo_y_cola_corta():
+    """«entregas» da auditorías y diffs completos en un paso (o el índice si no caben); «relevo» escribe RELEVO.md, conserva
+    las notas y deja de llamar a la sesión que lo pidió, no a la nueva; «cola» lista solo lo abierto."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        repo = repo_git(base)
+        config(base, lambda c: c.update(repo=repo, horario={}))
+        git = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.name=p", "-c", "user.email=p@p", *a],  # noqa: E731
+                                        check=True, capture_output=True)
+        b = dbmod.abrir(base)
+        ids = [b.agregar(f"Tarea {i}", "x", [f"{i}.txt"]) for i in range(4)]
+        for i, n in ((0, 3), (1, 4000)):
+            git("checkout", "-qb", f"tarea/{ids[i]}", "main")
+            open(os.path.join(repo, f"{i}.txt"), "w").write("".join(f"renglon {i}-{k}\n" for k in range(n)))
+            git("add", "-A")
+            git("commit", "-qm", f"cambio {i}")
+        git("checkout", "-q", "main")
+        b.actualizar(ids[0], estado="por_revisar")
+        b.actualizar(ids[3], estado="aceptada")
+        cod, out = correr(base, "flujo.py", "entregas")
+        assert cod == 0 and f"# Auditoría {ids[0]}" in out and "+renglon 0-2" in out and "Veredicto:" in out, out
+        b.actualizar(ids[1], estado="por_revisar")
+        cod, out = correr(base, "flujo.py", "entregas")
+        m = re.search(rf"renglones (\d+) a (\d+)  ·  {ids[1]}", out)
+        assert cod == 0 and m and len(out) < 3000, out[:3000]
+        todo = open(os.path.join(base, "estado", "entregas.md"), encoding="utf-8").read().split("\n")
+        parte = todo[int(m[1]) - 1:int(m[2])]
+        assert parte[0].startswith(f"# Auditoría {ids[1]}") and "+renglon 1-3999" in parte and "+renglon 0-2" not in parte
+        cod, out = correr(base, "flujo.py", "entregas", "T999")
+        assert cod != 0 and "T999" in out, out
+        cod, out = correr(base, "flujo.py", "cola")
+        assert ids[0] in out and ids[3] not in out and "1 cerrada(s) más" in out, out
+        cod, out = correr(base, "flujo.py", "cola", "--todas")
+        assert ids[3] in out and "más:" not in out, out
+        # Relevo
+        script = os.path.join(base, "flujo.py")
+
+        def hook(sesion, *extra, **datos):
+            return subprocess.Popen(py(script, "hook-orquestador", *extra, "--datos", base), cwd=repo, env=ENV,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    encoding="utf-8", errors="replace"), json.dumps({"session_id": sesion, **datos})
+
+        def stop(sesion):
+            p, d = hook(sesion)
+            return p.communicate(d, timeout=60)[0].strip()
+        assert ids[0] in stop("vieja")  # por revisar: es suyo
+        b.actualizar(ids[0], estado="aceptada")
+        b.actualizar(ids[1], estado="aceptada")
+        viejo, d = hook("vieja", "--despertar", tool_input={"command": "ls"})  # queda esperando
+        viejo.stdin.write(d)
+        viejo.stdin.close()
+        time.sleep(3)
+        assert viejo.poll() is None, viejo.stderr.read()
+        cod, out = correr(base, "flujo.py", "relevo")
+        assert cod == 0 and "va sin notas" in out, out
+        notas = os.path.join(base, "n.txt")
+        open(notas, "w", encoding="utf-8").write("El usuario quiere el HUD abajo.\n## A medias\nnada\n")
+        cod, out = correr(base, "flujo.py", "relevo", "--notas", notas)
+        assert cod == 0 and "Toma el relevo" in out and "OJO" not in out, out
+        cod, out = correr(base, "flujo.py", "relevo")  # sin notas: conserva las anteriores
+        texto = open(os.path.join(base, "RELEVO.md"), encoding="utf-8").read()
+        assert "notas del relevo anterior" in out and texto.rstrip().endswith("## A medias\nnada"), texto
+        assert texto.count("HUD abajo") == 1 and ids[2] in texto and "Cola abierta" in texto, texto
+        assert viejo.wait(timeout=30) == 0  # el despertador de la sesión anterior se suelta sin despertarla
+        # El hook que sigue a la orden retira a esa sesión, y solo a esa.
+        p, d = hook("vieja", "--despertar", tool_input={"command": '& "C:/x/flujo.cmd" relevo --notas n.txt'})
+        p.communicate(d, timeout=30)
+        assert p.returncode == 0
+        b.actualizar(ids[2], estado="por_revisar")
+        assert stop("vieja") == "" and ids[2] in stop("nueva")
+        cod, out = correr(base, "flujo.py", "relevo", "--deshacer")
+        assert cod == 0 and ids[2] in stop("vieja"), out
+        b.cerrar()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_ajustes_desde_la_interfaz():
+    """Tecla c: cada ajuste se guarda en el archivo donde ya está, vacío vuelve al de por omisión y un valor que no sirve no
+    se guarda. Con un solo config.json y con la configuración repartida."""
+    for repartida in (False, True):
+        base = copia()
+        config_larga(base)
+        try:
+            if repartida:
+                cod, out = correr(base, "flujo.py", "ordenar-config")
+                assert cod == 0, out
+            open(os.path.join(base, "pilot.py"), "w", encoding="utf-8").write(r"""
+import asyncio, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness.comun import configuracion
+from harness.interfaz.app import FlujoApp
+from harness.nucleo import ajustes
+D = os.path.dirname(os.path.abspath(__file__))
+ajustes.modelos = lambda cfg, e: ["modelo-uno", "modelo-dos"]
+async def main():
+    app = FlujoApp(banner_animado=False, vigilar_codigo=False)
+    async with app.run_test(size=(140, 44)) as pilot:
+        await pilot.pause(0.5)
+        await pilot.press("c"); await pilot.pause(0.4)
+        pant = app.screen
+        assert type(pant).__name__ == "Ajustes"
+        async def elegir(clave, nombre=None):
+            k = next(k for k, a in pant.filas.items() if a.clave == clave and (a.ejecutor or {}).get("nombre") == nombre)
+            lista = pant.query_one("#opciones")
+            lista.highlighted = lista.get_option_index(k); lista.focus()
+            await pilot.press("enter"); await pilot.pause(0.4)
+        async def escribir(v):
+            app.screen.query_one("#valor").value = v
+            await pilot.press("enter"); await pilot.pause(0.4)
+        cfg = lambda: configuracion.cargar(D)
+        await elegir("orquestador.tanda.entregas"); await escribir("muchas")
+        assert type(app.screen).__name__ == "EditarAjuste" and "orquestador" not in cfg()
+        await escribir("3")
+        assert app.screen is pant and cfg()["orquestador"]["tanda"] == {"entregas": 3}
+        await elegir("orquestador.tanda.urgentes")  # sí/no: cambia con Enter, sin preguntar
+        assert cfg()["orquestador"]["tanda"]["urgentes"] is False
+        await elegir("limites.tokens_por_tarea"); await escribir("750 000")
+        assert cfg()["limites"]["tokens_por_tarea"] == 750000
+        await elegir("limites.tokens_por_tarea"); await escribir("")
+        assert "tokens_por_tarea" not in cfg()["limites"]
+        uno, otro = [e["nombre"] for e in ajustes.ejecutores(cfg())][:2]
+        antes = next(e for e in ajustes.ejecutores(cfg()) if e["nombre"] == otro)
+        await elegir("tope_dia", uno); await escribir("123456")
+        assert cfg()["limites"]["tokens_por_dia_ejecutor"][uno] == 123456
+        await elegir("modelo", uno); await pilot.pause(0.4)
+        assert app.screen.query_one("#opciones").option_count == 2
+        app.screen.query_one("#valor").value = "dos"; await pilot.pause(0.2)
+        assert app.screen.query_one("#opciones").option_count == 1
+        app.screen.query_one("#opciones").focus(); app.screen.query_one("#opciones").highlighted = 0
+        await pilot.press("enter"); await pilot.pause(0.4)
+        ahora = {e["nombre"]: e for e in ajustes.ejecutores(cfg())}
+        assert ahora[uno]["modelo"] == "modelo-dos" and ahora[otro] == antes, ahora
+        assert not cfg()["_errores"], cfg()["_errores"]
+        await pilot.press("escape"); await pilot.pause(0.3)
+        assert app.screen is not pant
+        app.sup.parar(esperar=True)
+    print("ajustes ok")
+asyncio.run(main())
+""")
+            cod, out = correr(base, "pilot.py", timeout=120)
+            assert cod == 0 and "ajustes ok" in out, out[-2500:]
+            assert os.path.isdir(os.path.join(base, "ajustes")) == repartida
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
 
 
 def prueba_orquestador_reintenta_tras_su_error():

@@ -39,7 +39,7 @@ sin pasar las pruebas y sin un veredicto.
    & '<proyecto>\flujo\flujo.cmd'
    ```
 
-4. Suma ejecutores con la tecla `n` (por CLI) o `k` (por API, con MECAI). `?` muestra todas las teclas.
+4. Suma ejecutores con la tecla `n` (por CLI) o `k` (por API, con MECAI), y cambia modelos, topes y tiempos con `c`. `?` muestra todas las teclas.
 
 Para verlo funcionar sin gastar cuota, con ejecutores falsos: `flujo.cmd demo`. La guía completa está en
 [docs/INSTALAR.md](docs/INSTALAR.md).
