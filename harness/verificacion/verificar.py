@@ -59,25 +59,51 @@ def ocupado(conf):
         lista = subprocess.run(["tasklist"], capture_output=True, text=True, errors="replace").stdout.lower()
         for proc in conf["ocupado"]:
             if proc.lower() in lista:
+                if conf.get("ocupado_ignora_turnos") and not [x for x in procesos() if proc.lower() in x[2].lower()
+                                                              and not de_un_turno(x[0])]:
+                    continue  # todos los lanzó el turno de algún ejecutor, en su propio worktree
                 return f"corre {proc}"
     return ""
+
+
+_lista = {"cuando": 0.0, "filas": []}
+
+
+def procesos():
+    """[(número, número de su padre, nombre, hora, comando)] de lo que corre en Windows (se guarda 2 segundos)."""
+    if os.name != "nt":
+        return []
+    if time.time() - _lista["cuando"] > 2:
+        ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { "
+              "'{0}|{1}|{2}|{3:HH:mm}|{4}' -f $_.ProcessId,$_.ParentProcessId,$_.Name,$_.CreationDate,$_.CommandLine }")
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=30)
+            _lista["filas"] = [tuple(x.split("|", 4)) for x in r.stdout.splitlines() if x.count("|") >= 4]
+        except (OSError, subprocess.SubprocessError):
+            _lista["filas"] = []
+        _lista["cuando"] = time.time()
+    return _lista["filas"]
+
+
+def de_un_turno(pid):
+    """¿Ese proceso lo lanzó el turno de un ejecutor (y no una verificación, el usuario u otro programa)?"""
+    por_pid, vistos = {x[0]: x for x in procesos()}, set()
+    while pid in por_pid and pid not in vistos:
+        vistos.add(pid)
+        if "harness.ejecutores.ejecutor" in por_pid[pid][4]:
+            return True
+        pid = por_pid[pid][1]
+    return False
 
 
 def quien_ocupa(conf):
     """Los procesos de «ocupado» que corren, con su número, su hora y su comando: para saber a quién se esperó."""
     nombres = [p.lower() for p in conf.get("ocupado") or []]
-    if not nombres or os.name != "nt":
+    if not nombres:
         return ""
-    ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { "
-          "'{0}|{1}|{2:HH:mm}|{3}' -f $_.Name,$_.ProcessId,$_.CreationDate,$_.CommandLine }")
-    try:
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    filas = [x.split("|", 3) for x in r.stdout.splitlines() if x.count("|") >= 3]
     return "; ".join(f"PID {pid} desde las {hora}: {' '.join((orden or nombre).split())[:200]}"
-                     for nombre, pid, hora, orden in filas if any(n in nombre.lower() for n in nombres))[:800]
+                     for pid, _, nombre, hora, orden in procesos() if any(n in nombre.lower() for n in nombres))[:800]
 
 
 def segundos_sin_uso():

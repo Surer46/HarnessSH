@@ -185,6 +185,16 @@ def revisar():
     if usa_mecanico and not (cfg.get("mecanico") or {}).get("permitidos"):
         linea("aviso", "el mecánico corre comandos con tus permisos y solo una lista mínima de prohibidos: define "
                        "«mecanico.permitidos» para negar todo lo que no esté en ella")
+    from harness.nucleo.comandos import nombres_ejecutores, nombres_sin_ejecutor
+    for donde, n in nombres_sin_ejecutor(cfg):
+        linea("mal", f"{donde}: «{n}» no es ningún ejecutor y no se aplica (hay: "
+                     f"{', '.join(x for x, _ in nombres_ejecutores(cfg))})")
+    if os.path.exists(os.path.join(ui.DATOS, "flujo.db")):
+        from harness.nucleo import db as dbmod
+        base = dbmod.abrir(ui.DATOS)
+        for c in base.ciclos():
+            linea("mal", f"{' y '.join(c)} se esperan entre sí: ninguna puede arrancar («flujo.cmd dependencias»)")
+        base.cerrar()
     for clave, valor in tiempos.malos(cfg):
         linea("mal", f"{clave}: {json.dumps(valor, ensure_ascii=False)} no es un tiempo válido; rige el de por omisión")
     linea("ok", "tiempos límite (se cambian en config.json, sin cerrar nada):")

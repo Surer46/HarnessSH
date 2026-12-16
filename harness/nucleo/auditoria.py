@@ -15,6 +15,8 @@ import os
 import re
 import subprocess
 
+from harness.api import medidas
+
 VEREDICTO = "## Veredicto del orquestador"
 SIN_VEREDICTO = "_Pendiente: el orquestador escribe aquí si acepta, pide corrección o descarta, y por qué._"
 MAX_DIFF = 60  # renglones del git diff --stat
@@ -114,6 +116,13 @@ def armar(db, tarea, repo, rama_base="main", publicada=""):
     if not intentos:
         lineas.append("| — | no llegó a correr | | | | | |")
 
+    for i in intentos:
+        m = medidas.medir(i["log"]) if (i.get("cli") or "").startswith("api-") and i.get("log") else None
+        if m:
+            lineas += ["", f"- Intento {i['n']}, por API: {m['peticiones']} peticiones · contexto máximo "
+                           f"{_miles(m['contexto'])} tokens · " + (
+                               f"{m['fallos']} fallo(s) de caché, que reenviaron {_miles(m['reenviado'])} tokens"
+                               if m["fallos"] else "sin fallos de caché")]
     lineas += ["", "## Cambios", ""]
     stat = _git(repo, "diff", "--stat", f"{rama_base}...{rama}")
     if stat:

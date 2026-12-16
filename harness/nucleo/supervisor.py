@@ -274,7 +274,8 @@ class Supervisor:
         «corrige» o un «reintentar» desde la terminal), un .md en entrada/, y sin pausa ni tope del día."""
         if self.pausado or self.tope_dia_alcanzado():
             return False
-        return bool(self.db.tareas("pendiente") or glob.glob(os.path.join(self.entrada, "*.md")))
+        quietas = self.db.detenidas()
+        return bool([t for t in self.db.tareas("pendiente") if t["id"] not in quietas] or glob.glob(os.path.join(self.entrada, "*.md")))
 
     def reanudar(self):
         self.db.poner_meta("pausa", "0")
@@ -483,6 +484,12 @@ class Supervisor:
                     self._auditar()  # la última tarea pudo cerrarse en esta misma vuelta
                     self.terminado = True
                     self.motivo_fin = "No queda trabajo: cola vacía y ningún ejecutor ocupado."
+                    self._ev("supervisor", self.motivo_fin)
+                elif len(self.db.detenidas()) == len(pendientes):
+                    self._auditar()
+                    self.terminado = True
+                    self.motivo_fin = (f"No queda trabajo que pueda salir: {len(pendientes)} tarea(s) retenidas o que se "
+                                       "esperan entre sí (flujo.cmd cola)")
                     self._ev("supervisor", self.motivo_fin)
                 elif self.pausado or self.tope_dia_alcanzado():
                     # Queda trabajo pero no se puede lanzar: el supervisor se detiene con el motivo (la interfaz lo

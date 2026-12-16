@@ -266,7 +266,7 @@ CLI. No hay que instalar nada.
 ```powershell
 flujo.cmd clave poner gemini            # te la pide sin mostrarla; la comprueba y la guarda
 flujo.cmd clave probar gemini           # lista sus modelos (no gasta tokens)
-flujo.cmd api-agregar gemini --modelo <modelo> --nombre "Gemini API"
+flujo.cmd api-agregar gemini --modelo <modelo> --nombre "Gemini API" --tope-dia 600000
 ```
 
 Con LM Studio: carga un modelo que sepa usar herramientas y con bastante contexto, enciende su servidor local y corre
@@ -283,18 +283,27 @@ proyecto, en el ZIP ni en los registros.
 
 **Qué puede hacer el modelo:** leer, listar, buscar, escribir y editar dentro de su worktree (nunca `.git` ni `.env`), y
 los comandos de `permitidos` que no estén en `prohibidos`, uno por llamada, sin tuberías ni redirecciones. Esos patrones
-son los de OpenCode; al dar de alta se copian de ahí si el proyecto los tiene. No es un aislamiento: un comando permitido
+son los de OpenCode; al dar de alta se copian de ahí si el proyecto los tiene, menos las órdenes de PowerShell
+(`Get-Content`...): estos comandos corren en cmd, y `revisar` avisa si hay alguna. No es un aislamiento: un comando permitido
 corre con tus permisos.
 
-**Costo:** a diferencia de una suscripción, se cobra por uso. Pon un tope en `limites.tokens_por_dia_ejecutor`; `revisar`
-avisa si falta. En estos ejecutores ese tope corta también a mitad de una tarea: el avance pasa a otro (o espera a mañana)
+**Costo:** a diferencia de una suscripción, se cobra por uso. El alta pregunta su tope diario y lo escribe en
+`limites.tokens_por_dia_ejecutor` con el nombre exacto del ejecutor; `revisar` avisa si falta, y marca como problema un tope
+con un nombre que no es de nadie (no se aplicaría). En estos ejecutores ese tope corta también a mitad de una tarea: el avance pasa a otro (o espera a mañana)
 sin gastar intento. El corte llega después de la respuesta que lo pasa. `limites.tokens_por_tarea` también corta a mitad del turno, porque la API informa el consumo en cada respuesta.
 Los tokens leídos de la caché se informan aparte y no cuentan para los topes, aunque también se cobran (más baratos).
+
+**Contexto:** cada petición reenvía toda la conversación, casi siempre desde la caché. Una petición que no la encuentra la
+paga entera; la auditoría cuenta cuántas fueron y cuánto reenviaron. Con `"max_contexto": 80000` en su entrada (opcional; sin
+él no se recorta nada), al pasar ese tamaño los resultados viejos de `leer`, `buscar`, `listar` y `comando` se cambian por un
+renglón, y el modelo los vuelve a pedir si los necesita. Se conservan el encargo, sus cambios y las últimas respuestas.
+También ayuda a que un modelo local con poco contexto llegue al final. Cada recorte invalida la caché una vez: no lo pongas
+muy bajo.
 
 **Imágenes:** se activan solas al dar de alta Anthropic, Gemini u OpenAI, o un modelo con «vl» o «vision» en su nombre. En
 los demás, `"imagenes": true` en su entrada.
 
-En `config.json` queda así (opcionales: `url`, `protocolo`, `esfuerzo`, `max_salida`, `max_vueltas`, `imagenes`,
+En `config.json` queda así (opcionales: `url`, `protocolo`, `esfuerzo`, `max_salida`, `max_vueltas`, `max_contexto`, `imagenes`,
 `reglas_sistema` y `clave`, para usar otra guardada con ese nombre):
 
 ```json

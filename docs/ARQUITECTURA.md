@@ -17,6 +17,7 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   │     ├── lecciones.py                   lecciones propuestas y su decisión
   │     ├── db.py                          cola, intentos, eventos, valores sueltos (SQLite)
   │     ├── auditoria.py                   la auditoría de cada tarea
+  │     ├── turno_unico.py                 un solo supervisor por cola
   │     ├── recarga.py                     actualización en caliente
   │     ├── mantenimiento.py               revisar, nuevo-proyecto, uso y el horario (pausa, reanudar, extensión)
   │     ├── publicar.py                    integrar y subir lo aceptado a GitHub

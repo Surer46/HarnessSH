@@ -184,9 +184,37 @@ class Base:
             raise ValueError(f"estado no válido: {campos['estado']}")
         if "archivos" in campos:
             campos["archivos"] = json.dumps(list(campos["archivos"]))
+        if "depende" in campos:
+            d = campos["depende"]
+            d = json.loads(d or "[]") if isinstance(d, str) or d is None else list(d)
+            if id in self._alcanza(d):
+                raise ValueError(f"{id} no puede depender de {', '.join(d)}: se esperarían entre sí")
+            campos["depende"] = json.dumps(d)
         campos["actualizada"] = time.time()
         sets = ", ".join(f"{k}=?" for k in campos)
         self.x(f"UPDATE tareas SET {sets} WHERE id=?", (*campos.values(), id))
+
+    def _alcanza(self, desde):
+        """Todas las tareas a las que se llega siguiendo dependencias."""
+        vistas, pila = set(), list(desde)
+        while pila:
+            x = pila.pop()
+            if x not in vistas:
+                vistas.add(x)
+                pila += (self.tarea(x) or {}).get("depende") or []
+        return vistas
+
+    def ciclos(self):
+        """Grupos de tareas pendientes que se esperan entre sí: [["T011", "T014"]]."""
+        alcance = {t["id"]: self._alcanza(t.get("depende") or []) for t in self.tareas("pendiente") if t.get("depende")}
+        grupos = {tuple(sorted(y for y in a if x in alcance.get(y, ()))) for x, a in alcance.items() if x in a}
+        return sorted(map(list, grupos))
+
+    def detenidas(self):
+        """Las pendientes que no van a salir solas: retenidas, en un ciclo o que dependen de una de ellas."""
+        quietas = {m["clave"].split(":", 1)[1] for m in self.metas("retenida:")} | {x for c in self.ciclos() for x in c}
+        return {t["id"] for t in self.tareas("pendiente")
+                if t["id"] in quietas or quietas & self._alcanza(t.get("depende") or [])}
 
     def dependencias_listas(self, t):
         """¿Terminaron las tareas de las que depende? Una de IA, cuando quedó por revisar o aceptada; una de comando,
@@ -210,6 +238,11 @@ class Base:
     def motivo_espera(self, t):
         """Por qué una tarea pendiente no ha arrancado (o "" si nada la frena en la cola): dependencias o archivos que
         pisa con las que corren. Lo de cada ejecutor (ocupado, sin cuota) lo agrega quien conoce los ejecutores."""
+        if self.meta(f"retenida:{t['id']}"):
+            return f"retenida: {self.meta(f'retenida:{t["id"]}')}"
+        ciclo = next((c for c in self.ciclos() if t["id"] in c), None)
+        if ciclo:
+            return f"{' y '.join(ciclo)} se esperan entre sí: ninguna puede arrancar (flujo.cmd dependencias)"
         if not self.dependencias_listas(t):
             faltan = [d for d in t.get("depende") or [] if (self.tarea(d) or {}).get("estado") not in
                       ("por_revisar", "aceptada", "fallida")]
@@ -241,7 +274,7 @@ class Base:
                     continue
                 if cli == "satelite" and t["ejecutor"] != ejecutor:  # a un satélite solo va lo que se le asignó
                     continue
-                if not self.dependencias_listas(t):
+                if not self.dependencias_listas(t) or self.meta(f"retenida:{t['id']}"):
                     continue
                 if any(conflicto(t["archivos"], a["archivos"], self.compartidos) for a in activas):
                     continue

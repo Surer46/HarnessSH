@@ -105,6 +105,14 @@ sesión>` (`harness/hooks/orquestador.py`, lo mismo que hacían `no_parar.py` y 
 - **Sin los hooks** (otra herramienta), `flujo.cmd esperar` en segundo plano hace lo del despertador.
 - `flujo.cmd revisar` avisa si la sesión del orquestador no tiene los dos hooks.
 
+## Ordenar la cola
+
+- `flujo.cmd retener <tarea> "motivo"` la deja en la cola sin lanzarla, con el motivo a la vista; `flujo.cmd soltar <tarea>`
+  la deja salir.
+- `flujo.cmd dependencias <tarea> [otras...]` cambia de qué depende una pendiente (sin nada, de ninguna). No acepta que dos
+  se esperen entre sí; si ya pasó, `cola`, `pendientes` y `revisar` lo dicen.
+- **Un solo harness por cola:** si ya hay una ventana abierta (o un `correr`), la segunda lo avisa y no arranca.
+
 ## La interfaz
 
 `flujo.cmd` abre cuatro pestañas fijas:
@@ -367,6 +375,8 @@ proyecto (Rust, C#, Java, Python, JavaScript, C++…) y lo escribe en `config.js
 - `resumen` y `fallas` (opcionales): listas de expresiones regulares, si el corredor de pruebas es propio y no se
   reconoce. `resumen`, los renglones con los totales; `fallas`, los que nombran una prueba que falló.
 - `sin_tocar_s`: segundos sin uso de la PC que esperan las pruebas de `--sin-tocar`.
+- `ocupado_ignora_turnos` (opcional, `true`): no espera por un proceso de `ocupado` que lanzó el turno de otro ejecutor en
+  su worktree. Solo si dos a la vez no se estorban (puerto, carpeta de usuario, pantalla).
 - `max_min_espera`: minutos que se espera el turno (`candado` y `ocupado`); 30 por omisión, 0 = sin límite. Al pasar, la
   tarea queda bloqueada diciendo quién lo ocupa, y reintentarla solo la verifica.
 - `max_min_paso`: minutos máximos de cada paso; al pasar, se corta y cuenta como fallo. 0 (por omisión) = sin límite.

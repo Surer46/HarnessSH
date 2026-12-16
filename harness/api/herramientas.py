@@ -97,7 +97,8 @@ class Taller:
         if not cmd:
             raise Fallo("falta el comando")
         if RE_UNION.search(cmd):
-            raise Negado("un solo comando por llamada, sin & | < > ; ` ni saltos de renglón")
+            raise Negado("un solo comando por llamada, sin & | < > ; ` ni saltos de renglón. Su salida te llega "
+                         "aquí, sin redirigirla")
         if RE_GIT_FUERA.search(cmd):
             raise Negado("esa opción de git sale del proyecto o escribe fuera de él")
         if any(_patron(p).fullmatch(cmd) for p in self.prohibidos):

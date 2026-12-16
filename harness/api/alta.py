@@ -1,6 +1,7 @@
 """Dar de alta un ejecutor por API y comprobar que su servidor responde. Lo usan «flujo.cmd», la interfaz y «revisar»."""
 import json
 import os
+import re
 
 from harness.api import claves, proveedores
 from harness.api.clientes import ErrorApi, cliente
@@ -8,6 +9,12 @@ from harness.api.clientes import ErrorApi, cliente
 # Lo mínimo para trabajar; el resto de los comandos los permite cada proyecto.
 PERMITIDOS = ["git status*", "git diff*", "git log*", "git show*"]
 PROHIBIDOS = ["git push*", "git reset*", "git checkout*", "git merge*", "git rebase*"]
+# «Get-Content», «Select-String»...: órdenes de PowerShell. Los comandos de una API corren en cmd, que no las tiene.
+RE_POWERSHELL = re.compile(r"^[A-Z][a-z]+-[A-Z][A-Za-z]+\b")
+
+
+def de_esta_consola(patrones):
+    return [x for x in patrones if not (os.name == "nt" and RE_POWERSHELL.match(x))]
 
 
 def entrada_de(proveedor):
@@ -53,11 +60,13 @@ def guardar_clave(p, clave):
     return f"Clave «{p['clave']}» guardada y cifrada en {claves.ruta()} · {nota}"
 
 
-def agregar_api(datos, proveedor, modelo, nombre="", url="", esfuerzo=""):
+def agregar_api(datos, proveedor, modelo, nombre="", url="", esfuerzo="", tope_dia=0):
     """Suma a config.json un ejecutor que trabaja por API. La clave no va ahí. Rige en segundos, sin detener a nadie."""
     from harness.nucleo.comandos import _guardar_config, _leer_config, agregar_ejecutor
     if not modelo:
         raise ValueError("falta el modelo")
+    if tope_dia < 0:
+        raise ValueError("el tope diario es un número de tokens")
     proveedor = proveedor.lower()
     path, cfg = _leer_config(datos)
     p = conexion(cfg, proveedor, url)
@@ -67,8 +76,8 @@ def agregar_api(datos, proveedor, modelo, nombre="", url="", esfuerzo=""):
     if previa is None:
         otro = clis.get("opencode") or {}  # sus permisos se escriben igual
         clis[entrada] = {"api": proveedor, "nombre": f"{p['nombre']} (API)", "modelo": modelo,
-                         "permitidos": list(otro.get("permitidos") or PERMITIDOS),
-                         "prohibidos": list(otro.get("prohibidos") or PROHIBIDOS)}
+                         "permitidos": de_esta_consola(otro.get("permitidos") or []) or PERMITIDOS,
+                         "prohibidos": de_esta_consola(otro.get("prohibidos") or []) or PROHIBIDOS}
         if url:
             clis[entrada]["url"] = p["url"]
         if not p["imagenes"] and proveedores.RE_VE.search(modelo):
@@ -83,13 +92,18 @@ def agregar_api(datos, proveedor, modelo, nombre="", url="", esfuerzo=""):
             del clis[entrada]
             _guardar_config(path, cfg)
         raise
-    avisos = []
+    if tope_dia:
+        path, cfg = _leer_config(datos)
+        limites = cfg.setdefault("limites", {})
+        limites["tokens_por_dia_ejecutor"] = {**(limites.get("tokens_por_dia_ejecutor") or {}), nombre: tope_dia}
+        _guardar_config(path, cfg)
+    avisos = [f"tope diario: {tope_dia:,} tokens".replace(",", " ")] if tope_dia else []
     try:
         claves.obtener(p)
     except claves.SinClave as e:
         avisos.append(str(e))
-    if not proveedores.es_local(p["url"]):
-        avisos.append("se cobra por uso: pon su tope diario en «limites.tokens_por_dia_ejecutor»")
+    if not tope_dia and not proveedores.es_local(p["url"]):
+        avisos.append(f"se cobra por uso: pon su tope diario en «limites.tokens_por_dia_ejecutor», como «{nombre}»")
     avisos.append(f"sus comandos permitidos están en ejecutores.{entrada}.permitidos")
     return texto + "".join(f"\n· {x}" for x in avisos)
 
@@ -119,6 +133,10 @@ def revisar(cfg):
                 out.append(("aviso", f"el modelo «{m}» de {entrada} no está en la lista del servidor"))
         if not conf.get("permitidos"):
             out.append(("aviso", f"MECAI · {entrada} sin «permitidos»: no podrá correr ningún comando"))
+        ajenos = [x for x in conf.get("permitidos") or [] if x not in de_esta_consola([x])]
+        if ajenos:
+            out.append(("aviso", f"MECAI · {entrada} permite órdenes de PowerShell, pero sus comandos corren en cmd y "
+                                 f"fallarían: {', '.join(ajenos)}"))
         sin_tope = [x["nombre"] for x in usan if not (topes.get("tokens_por_dia_ejecutor") or {}).get(x["nombre"])]
         if sin_tope and not topes.get("tokens_por_dia") and not proveedores.es_local(p["url"]):
             out.append(("aviso", f"{', '.join(sin_tope)} se cobra por uso y no tiene tope diario "
@@ -130,7 +148,7 @@ def pedir_clave(p):
     """La escribe el usuario en su propia terminal, sin verse. Nunca por argumento: quedaría en el historial."""
     import getpass
     import sys
-    if not sys.stdin.isatty():
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
         raise ValueError("la clave la escribe el usuario en su terminal (o en la interfaz, tecla k); no se recibe por "
                          "argumento ni por tubería")
     return getpass.getpass(f"Clave de {p['nombre']} para {proveedores.servidor(p['url'])} (no se ve al escribir): ")

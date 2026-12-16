@@ -65,6 +65,14 @@ def pendientes(base, cfg, datos):
         out.append(f"EN ESPERA POR ARCHIVOS ({len(motivos)}): no corren en paralelo aunque haya ejecutores libres")
         for tid, m in motivos.items():
             out.append(f"  {tid}  ·  {m}")
+    for c in base.ciclos():
+        out.append(f"SE ESPERAN ENTRE SÍ: {' y '.join(c)}; ninguna puede arrancar. Quita una dependencia: «flujo.cmd "
+                   "dependencias <tarea> [otras...]» (sin nada, ninguna)")
+    retenidas = [(t, base.meta(f"retenida:{t['id']}")) for t in base.tareas("pendiente")
+                 if base.meta(f"retenida:{t['id']}")]
+    if retenidas:
+        out.append(f"RETENIDAS ({len(retenidas)}): no salen hasta «flujo.cmd soltar <tarea>»")
+        out += [f"  {t['id']}  {t['titulo']}  ·  {m}" for t, m in retenidas]
     esperan = [t for t in base.tareas("pendiente", "corriendo") if (t.get("nota") or "").startswith("espera cuota")]
     if esperan:
         out.append(f"ESPERAN CUOTA ({len(esperan)}): siguen solas cuando vuelva (flujo.cmd cuota; «reactivar» lo adelanta)")
@@ -125,6 +133,8 @@ def estado_cuota(base, cfg):
         if corte:
             linea += f" · último corte {hora(corte['cuando'])} en {corte.get('tarea', '?')}"
         out.append(linea)
+    hay = ", ".join(n for n, _ in nombres_ejecutores(cfg))
+    out += [f"✖ {donde}: «{n}» no es ningún ejecutor y no se aplica (hay: {hay})" for donde, n in nombres_sin_ejecutor(cfg)]
     return "\n".join(out) or "Sin ejecutores."
 
 
@@ -142,6 +152,17 @@ def _guardar_config(path, cfg):
         json.dump(cfg, f, ensure_ascii=False, indent=2)
         f.write("\n")
     os.replace(tmp, path)
+
+
+def nombres_sin_ejecutor(cfg):
+    """[(dónde, nombre)] de lo que config.json pide para un ejecutor que no existe: se buscan por su nombre exacto, así
+    que un tope o un respaldo mal escrito no se aplica."""
+    hay = {n for n, _ in nombres_ejecutores(cfg)} | {"Mecánico"}
+    topes = (cfg.get("limites") or {}).get("tokens_por_dia_ejecutor") or {}
+    respaldo = (cfg.get("supervisor") or {}).get("respaldo") or {}
+    return ([("limites.tokens_por_dia_ejecutor", n) for n in topes if n not in hay]
+            + [("supervisor.respaldo", n) for n in dict.fromkeys([*respaldo, *(x for v in respaldo.values() for x in v)])
+               if n not in hay])
 
 
 def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo="", proveedor=""):
@@ -179,6 +200,10 @@ def quitar_ejecutor(datos, nombre, base=None):
     if base is not None and base.meta(f"slot:{nombre}"):
         raise ValueError(f"{nombre} está trabajando: se quita cuando quede libre")
     sup["ejecutores"] = resto
+    ido = next(x["nombre"] for x in lista if x not in resto)  # su tope y su lugar como respaldo se van con él
+    ((cfg.get("limites") or {}).get("tokens_por_dia_ejecutor") or {}).pop(ido, None)
+    if sup.get("respaldo"):
+        sup["respaldo"] = {k: [x for x in v if x != ido] for k, v in sup["respaldo"].items() if k != ido}
     _guardar_config(path, cfg)
     return f"{nombre} quitado: quedan {len(resto)} ejecutores"
 
@@ -360,6 +385,28 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
     return f"{tid} vuelve a la cola con {nuevos} intento(s) nuevo(s){levantada}" + aviso_si_no_corre(base)
 
 
+def retener(base, tid, motivo):
+    """La tarea sigue en la cola, pero no se lanza hasta «soltar»."""
+    t = base.tarea(tid)
+    if not t:
+        raise ValueError(f"no existe la tarea {tid}")
+    if t["estado"] != "pendiente":
+        raise ValueError(f"{tid} está {t['estado'].replace('_', ' ')}: solo se retiene una pendiente")
+    if not motivo.strip():
+        raise ValueError("falta el motivo: es lo que se ve en la cola")
+    base.poner_meta(f"retenida:{tid}", motivo.strip())
+    base.evento("tarea", f"{tid}: retenida ({motivo.strip()})", tid)
+    return f"{tid} retenida: no se lanza hasta «flujo.cmd soltar {tid}»"
+
+
+def soltar(base, tid):
+    if not base.meta(f"retenida:{tid}"):
+        raise ValueError(f"{tid} no está retenida")
+    base.borrar_meta(f"retenida:{tid}")
+    base.evento("tarea", f"{tid}: ya no está retenida", tid)
+    return f"{tid} vuelve a su lugar en la cola" + aviso_si_no_corre(base)
+
+
 def agregar_nota(base, tid, texto):
     """Una nota del orquestador para una tarea que sigue abierta: va en el prompt de su próximo intento, solo en esa
     tarea (instrucciones.md va a todas)."""
@@ -450,7 +497,11 @@ def publicar_tarea(base, cfg, tid):
 
 
 def correr_sin_interfaz():
-    from harness.nucleo import recarga
+    from harness.nucleo import recarga, turno_unico
+    otro = turno_unico.tomar(ui.DATOS)
+    if otro:
+        print(turno_unico.aviso(otro))
+        return 4
     base = dbmod.abrir(ui.DATOS)
     ultimo = (base.eventos(0, 1) or [{"id": 0}])[-1]["id"]  # antes de crear el supervisor: se ven sus avisos de arranque
     sup = Supervisor(base=base)
@@ -547,6 +598,14 @@ def main(argv=None):
     ri.add_argument("--prompt", help="archivo con el prompt corregido (un .md de entrada con su bloque text, o texto)")
     ri.add_argument("--intentos", type=int, default=0, help="intentos nuevos (por omisión, supervisor.max_intentos)")
     ri.add_argument("--desde-cero", action="store_true", help="descarta lo que dejaron los intentos anteriores")
+    rt = sub.add_parser("retener", help="deja una tarea en la cola sin lanzarla, con el motivo a la vista")
+    rt.add_argument("tarea")
+    rt.add_argument("motivo")
+    so = sub.add_parser("soltar", help="vuelve a dejar salir una tarea retenida")
+    so.add_argument("tarea")
+    de = sub.add_parser("dependencias", help="cambia de qué tareas depende una pendiente (sin nada: de ninguna)")
+    de.add_argument("tarea")
+    de.add_argument("de", nargs="*")
     nt = sub.add_parser("nota", help="agrega una nota del orquestador a una tarea abierta: va en su próximo intento")
     nt.add_argument("tarea")
     nt.add_argument("texto")
@@ -578,6 +637,7 @@ def main(argv=None):
     aa.add_argument("--modelo", required=True, help="«flujo.cmd clave probar <proveedor>» los lista")
     aa.add_argument("--nombre", default="")
     aa.add_argument("--esfuerzo", default="")
+    aa.add_argument("--tope-dia", type=int, default=0, help="tokens por día: al llegar, queda fuera hasta mañana")
     aa.add_argument("--url", default="")
     c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
     c.add_argument("ejecutor")
@@ -656,6 +716,20 @@ def main(argv=None):
                 prompt = leer_tarea_md(texto).get("descripcion") or texto.strip()
             print(reintentar(base, cfg, a.tarea, a.motivo, prompt=prompt, intentos=a.intentos,
                              desde_cero=a.desde_cero))
+        elif a.cmd == "retener":
+            print(retener(base, a.tarea, a.motivo))
+        elif a.cmd == "soltar":
+            print(soltar(base, a.tarea))
+        elif a.cmd == "dependencias":
+            t = base.tarea(a.tarea)
+            if not t or t["estado"] != "pendiente":
+                raise ValueError(f"{a.tarea} no es una tarea pendiente")
+            faltan = [x for x in a.de if not base.tarea(x)]
+            if faltan:
+                raise ValueError(f"no existe: {', '.join(faltan)}")
+            base.actualizar(a.tarea, depende=a.de)
+            base.evento("tarea", f"{a.tarea}: depende de {', '.join(a.de) or 'ninguna'}", a.tarea)
+            print(f"{a.tarea} depende de {', '.join(a.de) or 'ninguna'}" + aviso_si_no_corre(base))
         elif a.cmd == "nota":
             print(agregar_nota(base, a.tarea, a.texto))
         elif a.cmd == "archivos":
@@ -678,7 +752,7 @@ def main(argv=None):
             print(alta.mandar(cfg, a.accion, a.proveedor, a.url))
         elif a.cmd == "api-agregar":
             from harness.api import alta
-            print(alta.agregar_api(ui.DATOS, a.proveedor, a.modelo, a.nombre, a.url, a.esfuerzo))
+            print(alta.agregar_api(ui.DATOS, a.proveedor, a.modelo, a.nombre, a.url, a.esfuerzo, a.tope_dia))
         elif a.cmd == "reactivar":
             n = resolver_ejecutor(cfg, a.ejecutor)
             confs = (cfg.get("supervisor") or {}).get("ejecutores") or []
@@ -700,7 +774,8 @@ def main(argv=None):
         sys.exit(str(e))
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
                  "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
-                 "leccion-recomendar", "clave", "api-agregar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar", "nota", "archivos", "al-dia"):
+                 "leccion-recomendar", "clave", "api-agregar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
+                 "nota", "archivos", "al-dia", "retener", "soltar", "dependencias"):
         return 0
     elif a.cmd == "cola":
         motivos = motivos_de_espera(base, cfg)

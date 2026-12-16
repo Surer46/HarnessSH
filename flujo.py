@@ -46,7 +46,7 @@ MANTENIMIENTO = ("revisar", "nuevo-proyecto", "uso", "pausa", "reanudar", "exten
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
               "ejecutor-agregar", "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar",
               "leccion-descartar", "leccion-recomendar", "clave", "api-agregar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
-              "nota", "archivos", "al-dia")
+              "nota", "archivos", "al-dia", "retener", "soltar", "dependencias")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan): el punto de entrada y las
 # carpetas del código, la documentación, la configuración para las CLIs y las pruebas. Nunca datos de un proyecto.
 CARPETAS_ZIP = ("harness", "docs", "config", "pruebas")

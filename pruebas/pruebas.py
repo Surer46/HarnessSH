@@ -23,7 +23,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RAIZ = os.path.dirname(HERE)  # carpeta del código del harness (donde está flujo.py)
 # Lo que se copia para cada prueba: el código, nunca los datos del proyecto (estado, registros, base, cola...).
 NO_COPIAR = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "dist", "estado", "logs", "entrada", "flujo.db*",
-                                   "config.json", "uso-*.csv")
+                                   "config.json", "uso-*.csv", "LECCIONES.md", "instrucciones.md", "reglas_*.md",
+                                   "observaciones", "guiones", "esperando.json")
 # Nombres de script de siempre -> módulo del paquete (las pruebas siguen escribiendo «ejecutor.py», etc.).
 MODULOS = {"ejecutor.py": "harness.ejecutores.ejecutor", "verificar.py": "harness.verificacion.verificar",
            "supervisor.py": "harness.nucleo.supervisor", "mantenimiento.py": "harness.nucleo.mantenimiento",
@@ -39,7 +40,17 @@ def copia():
     """Carpeta temporal con el código del harness y la configuración del proyecto (sin registros ni estado)."""
     base = tempfile.mkdtemp(prefix="flujo-prueba-")
     shutil.copytree(RAIZ, base, ignore=NO_COPIAR, dirs_exist_ok=True)
-    shutil.copy(os.path.join(DATOS, "config.json"), base)
+    with open(os.path.join(DATOS, "config.json"), encoding="utf-8") as f:
+        c = json.load(f)
+    # De la configuración del proyecto, solo sus CLIs: con su candado o sus procesos de «ocupado», las pruebas esperarían
+    # a lo que el proyecto esté corriendo de verdad (y se lo frenarían).
+    c = {k: v for k, v in c.items() if k in ("proyecto", "subtitulo", "repo", "cli_por_omision", "horario", "estilo_ejecutores")}
+    c["ejecutores"] = {k: v for k, v in json.load(open(os.path.join(DATOS, "config.json"), encoding="utf-8"))
+                       .get("ejecutores", {}).items() if not v.get("api")}
+    c["verificacion"] = {"path_extra": [], "candado": "", "ocupado": [], "variantes": [], "compilar": [], "pruebas": [],
+                         "interfaz": [], "sin_tocar_s": 210}
+    with open(os.path.join(base, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(c, f, ensure_ascii=False)
     os.makedirs(os.path.join(base, "estado"))
     os.makedirs(os.path.join(base, "repo"))
     return base
@@ -2564,6 +2575,164 @@ def prueba_tope_diario_de_una_api_corta_a_mitad():
             shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_contexto_de_una_api_se_recorta_una_vez():
+    """Con max_contexto, los resultados viejos se cambian por un renglón: una sola vez, sin tocar el encargo, las firmas ni
+    lo último. Sin él no se recorta nada. En Anthropic lo hace el servidor. La auditoría cuenta los fallos de caché."""
+    base = copia()
+    grande = "".join(f"linea {i} con algo de texto\n" for i in range(400))
+
+    def contesta(cuerpo):
+        hechas = sum(m["role"] == "assistant" for m in cuerpo["messages"])
+        largo = len(json.dumps(cuerpo["messages"])) // 4
+        r = op("listo") if hechas == 10 else op(None, ("leer", {"file_path": "grande.txt", "desde": 1 + hechas}))
+        r["usage"] = {"prompt_tokens": largo, "completion_tokens": 5, "total_tokens": largo + 5,
+                      "prompt_tokens_details": {"cached_tokens": 0 if hechas == 6 else largo - 100}}
+        return r
+    s = ServidorFalso(contesta)
+    try:
+        repo = repo_git(base)
+        open(os.path.join(repo, "grande.txt"), "w").write(grande)
+        sys.path.insert(0, RAIZ)
+        from harness.api import api_cli, medidas, proveedores
+        from harness.api.clientes import cliente
+        vistos = []
+        api_cli.e = lambda **x: vistos.append(x)
+        for tope in (0, 18000):
+            s.pedidos.clear()
+            vistos.clear()
+            r = api_cli.correr({"api": "lmstudio", "url": s.url, "max_contexto": tope}, "m", "", "T1", "EL ENCARGO", repo)
+            assert r[0] == "SUCCESS", r
+            avisos = [x["texto"] for x in vistos if x["tipo"] == "aviso"]
+            tamanos = [len(json.dumps(p["messages"])) for p in s.pedidos]
+            if not tope:
+                assert not avisos and tamanos == sorted(tamanos), (avisos, tamanos)
+                continue
+            assert 1 <= len(avisos) <= 2 and "contexto recortado" in avisos[0] and max(tamanos) < 4 * 18000 * 1.4, (avisos, tamanos)
+            m = s.pedidos[-1]["messages"]
+            res = [x for x in m if x["role"] == "tool"]
+            assert m[1]["content"] == "EL ENCARGO" and "recortado" in res[0]["content"] and "grande.txt" in res[0]["content"]
+            assert all("linea 399" in x["content"] for x in res[-4:]), [x["content"][:60] for x in res]
+            assert all(x["tool_calls"][0]["extra_content"] for x in m if x["role"] == "assistant")
+            log = os.path.join(base, "x.jsonl")
+            open(log, "w", encoding="utf-8").write("\n".join(map(json.dumps, vistos)))
+            d = medidas.medir(log)
+            assert d["peticiones"] == 11 and d["fallos"] == 1 and d["reenviado"] > 8000, d
+        c = cliente(proveedores.resolver({"api": "anthropic"}), "k", "m", max_contexto=80000)
+        assert "context-management" in c._cabeceras()["anthropic-beta"]
+        assert "anthropic-beta" not in cliente(proveedores.resolver({"api": "anthropic"}), "k", "m")._cabeceras()
+    finally:
+        s.cerrar()
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_nombres_topes_permisos_y_consola_de_una_api():
+    """Un tope o un respaldo para un nombre que no existe es un problema, no un silencio; el alta escribe el tope con el
+    nombre correcto y no hereda órdenes de PowerShell; al quitar el ejecutor, su tope se va con él."""
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A"], {"tokens_por_dia_ejecutor": {"Hydrogen": 5}}, [])
+        config(base, lambda c: (c["supervisor"].update(respaldo={"Falso A": ["Nadie"]}),
+                                c["ejecutores"].update(opencode={"exe": "opencode", "modelo": "x/y", "permitidos": [
+                                    "Get-Content *", "git diff*"], "prohibidos": ["Select-String*-Path*", "git push*"]})))
+        for cmd in (("flujo.py", "revisar"), ("supervisor.py", "cuota")):
+            cod, out = correr(base, *cmd)
+            assert "«Hydrogen» no es ningún ejecutor" in out and "«Nadie» no es ningún ejecutor" in out and "Falso A" in out, out
+        cod, out = correr(base, "supervisor.py", "api-agregar", "gemini", "--modelo", "g", "--tope-dia", "600000")
+        c = json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))
+        assert cod == 0 and "tope diario: 600 000" in out and c["limites"]["tokens_por_dia_ejecutor"]["Gemini API"] == 600000, out
+        assert c["ejecutores"]["api-gemini"]["permitidos"] == ["git diff*"] and c["ejecutores"]["api-gemini"]["prohibidos"] == ["git push*"]
+        correr(base, "supervisor.py", "ejecutor-quitar", "Gemini API")
+        c = json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))
+        assert c["limites"]["tokens_por_dia_ejecutor"] == {"Hydrogen": 5}, c["limites"]
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_un_solo_supervisor_por_cola():
+    """Con un harness abierto, otro sobre la misma cola avisa y no arranca (ni toca lo que está corriendo); cuando el
+    primero termina o muere, el siguiente entra."""
+    base = copia()
+    p = None
+    try:
+        proyecto_con_dos_falsos(base, "# Larga\n- Ejecutor: Falso A\n- Archivos: falso/T001.md\n```text\nFALSO: lento 25 "
+                                      "Falso A\nhaz\n```\n")
+        p = subprocess.Popen(py("supervisor.py", "correr"), cwd=base, env=ENV, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        esperar_evento(base, "Falso A toma T001", 60)
+        for parte in ("supervisor.py", "app.py"):
+            r = subprocess.run(py(parte, *(["correr"] if parte == "supervisor.py" else [])), cwd=base, env=ENV,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=60)
+            assert r.returncode == 4 and f"proceso {p.pid}" in r.stdout, (parte, r)
+        assert leer_base(base, "SELECT estado FROM tareas")[0]["estado"] == "corriendo"
+        p.kill()  # una caída: el candado no queda puesto
+        p.communicate()
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        assert cod == 0 and "Ya hay un harness" not in out, out[-800:]
+    finally:
+        if p and p.poll() is None:
+            p.kill()
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_retener_soltar_y_dependencias_circulares():
+    """Una retenida no sale y dice por qué; dos que se esperan entre sí se detectan y no se pueden crear; «correr» termina
+    si solo queda eso, y al soltar sigue."""
+    base = copia()
+    try:
+        proyecto_con_limites(base, ["Falso A"], {}, [("Uno", "y", ["falso/T001.md"]), ("Dos", "y", ["falso/T002.md"]),
+                                                     ("Tres", "y", ["falso/T003.md"])])
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        b = dbmod.abrir(base)
+        for i in ("Uno", "Dos", "Tres"):
+            b.agregar(i, "y", [f"falso/{i}.md"])
+        shutil.rmtree(os.path.join(base, "entrada"))
+        os.makedirs(os.path.join(base, "entrada"))
+        cod, out = correr(base, "supervisor.py", "retener", "T001", "falta el sonido")
+        assert cod == 0, out
+        cod, out = correr(base, "supervisor.py", "dependencias", "T002", "T003")
+        assert cod == 0, out
+        cod, out = correr(base, "supervisor.py", "dependencias", "T003", "T002")
+        assert cod != 0 and "se esperarían entre sí" in out, out
+        b.x("UPDATE tareas SET depende=? WHERE id=?", (json.dumps(["T002"]), "T003"))  # a mano, como pasó
+        assert b.ciclos() == [["T002", "T003"]] and b.detenidas() == {"T001", "T002", "T003"}
+        for cmd in (("supervisor.py", "cola"), ("supervisor.py", "pendientes"), ("flujo.py", "revisar")):
+            cod, out = correr(base, *cmd)
+            assert "T002 y T003" in out and (cmd[1] == "revisar" or "falta el sonido" in out), (cmd, out)
+        cod, out = correr(base, "supervisor.py", "correr", timeout=60)
+        assert cod == 0 and "retenidas o que se esperan" in out and not leer_base(base, "SELECT id FROM intentos"), out
+        assert correr(base, "supervisor.py", "dependencias", "T003")[0] == 0
+        assert correr(base, "supervisor.py", "soltar", "T001")[0] == 0
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        assert {t["estado"] for t in b.tareas()} == {"por_revisar"}, out[-1500:]
+        b.cerrar()
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_ocupado_puede_ignorar_los_turnos_de_otros():
+    """«ocupado_ignora_turnos»: un proceso que lanzó el turno de otro ejecutor no frena la verificación; uno suelto, sí."""
+    sys.path.insert(0, RAIZ)
+    from harness.verificacion import verificar
+    verificar._lista.update(cuando=time.time() + 60, filas=[
+        ("10", "1", "python.exe", "10:00", "python -m harness.ejecutores.ejecutor --cli x"), ("11", "10", "cmd.exe", "10:00", "cmd"),
+        ("12", "11", "python.exe", "10:01", "python suite.py"), ("20", "1", "python.exe", "10:02", "python otra.py")])
+    try:
+        assert verificar.de_un_turno("12") and not verificar.de_un_turno("20")
+        conf = {"ocupado": ["python"]}
+        assert verificar.ocupado(conf) == "corre python"  # por omisión, cualquiera cuenta
+        conf["ocupado_ignora_turnos"] = True
+        assert verificar.ocupado(conf) == "corre python"
+        verificar._lista["filas"].pop()
+        assert verificar.ocupado(conf) == ""
+        assert "PID 12 desde las 10:01: python suite.py" in verificar.quien_ocupa(conf)
+    finally:
+        verificar._lista.update(cuando=0.0, filas=[])
+
+
 def prueba_alta_por_api_desde_la_interfaz():
     """Tecla k: proveedor y clave, modelo de la lista del servidor y el ejecutor queda en config.json, sin la clave."""
     base = copia()
@@ -2595,11 +2764,13 @@ async def main():
         assert await abrir(clave)
         app.screen.query_one("#modelo").value = "chi"; await pilot.pause(0.3)
         assert app.screen.query_one("#opciones").option_count == 1
+        app.screen.query_one("#tope").value = "600000"
+        app.screen.query_one("#modelo").focus()
         await pilot.press("tab", "enter"); await pilot.pause(0.5)
         app.sup.parar(esperar=True)
     c = json.load(open("config.json", encoding="utf-8"))
     assert c["supervisor"]["ejecutores"][-1] == {"nombre": "LM Studio API", "cli": "api-lmstudio", "modelo": "chico", "proveedor": "api-lmstudio"}, c["supervisor"]
-    assert clave not in json.dumps(c)
+    assert clave not in json.dumps(c) and c["limites"]["tokens_por_dia_ejecutor"] == {"LM Studio API": 600000}, c["limites"]
     print("api ok")
 asyncio.run(main())
 """)

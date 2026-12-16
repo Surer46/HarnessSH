@@ -2,6 +2,8 @@
 
 Solo biblioteca estándar, para que la copia portátil no necesite instalar nada. La historia únicamente crece: cada
 mensaje del modelo se devuelve tal como llegó (sus bloques de razonamiento y firmas valen solo así, y la caché también).
+La excepción es «max_contexto» (opcional): al pasarlo, los resultados viejos de herramientas se cambian por un renglón.
+Se hace de una vez y pocas veces, porque cada recorte obliga a reenviar todo sin caché.
 """
 import http.client
 import json
@@ -14,6 +16,7 @@ from harness.api import proveedores
 
 VERSION_ANTHROPIC = "2026-10-21"
 ESPERAS = (2, 6, 15, 30)      # segundos entre reintentos de un fallo pasajero
+CONSERVA = 4                  # respuestas recientes cuyos resultados no se recortan
 ESPERA_MAXIMA = 60            # si el proveedor pide más que esto, se suelta el turno como falta de cuota
 PASAJEROS = (408, 409, 429, 500, 502, 503, 504, 529)
 
@@ -41,11 +44,13 @@ class Turno:
 class Cliente:
     ruta_modelos = "/models"
 
-    def __init__(self, p, clave, modelo, sistema, herramientas, esfuerzo="", max_salida=0, espera=600, avisar=None):
+    def __init__(self, p, clave, modelo, sistema, herramientas, esfuerzo="", max_salida=0, espera=600, avisar=None,
+                 max_contexto=0):
         self.p, self.clave, self.modelo, self.sistema = p, clave, modelo, sistema
         self.herramientas, self.esfuerzo, self.max_salida = herramientas, esfuerzo, int(max_salida or 0)
         self.espera, self.avisar = espera or None, avisar or (lambda t: None)
         self.mensajes = []
+        self.max_contexto, self.contexto, self._no_antes = int(max_contexto or 0), 0, 0  # en tokens
         manejadores = [_SinRedirecciones()]
         if proveedores.es_local(p["url"]):
             manejadores.append(urllib.request.ProxyHandler({}))
@@ -146,7 +151,8 @@ class ClienteAnthropic(Cliente):
     ruta_modelos = "/models?limit=1000"
 
     def _cabeceras(self):
-        return {"anthropic-version": VERSION_ANTHROPIC, **({"x-api-key": self.clave} if self.clave else {})}
+        beta = {"anthropic-beta": "context-management-2025-06-27"} if self.max_contexto else {}
+        return {"anthropic-version": VERSION_ANTHROPIC, **beta, **({"x-api-key": self.clave} if self.clave else {})}
 
     def usuario(self, texto):
         self.mensajes.append({"role": "user", "content": texto})
@@ -171,6 +177,11 @@ class ClienteAnthropic(Cliente):
             cuerpo["output_config"] = {"effort": self.esfuerzo}
         if re.search(r"claude-(?:opus|sonnet)-4-[678]", self.modelo):  # los más nuevos ya piensan sin pedirlo
             cuerpo["thinking"] = {"type": "adaptive"}
+        if self.max_contexto:  # lo recorta el servidor: hacerlo aquí invalidaría el razonamiento firmado
+            cuerpo["context_management"] = {"edits": [{
+                "type": "clear_tool_uses_20250919", "trigger": {"type": "input_tokens", "value": self.max_contexto},
+                "keep": {"type": "tool_uses", "value": 8},
+                "clear_at_least": {"type": "input_tokens", "value": self.max_contexto // 4}}]}
         bloques, motivo, uso = self._pedir("/messages", cuerpo, self._leer_flujo)
         t, limpios = Turno(), []
         for b in bloques:
@@ -257,7 +268,41 @@ class ClienteOpenAI(Cliente):
             self.mensajes.append({"role": "user", "content": [
                 {"type": "text", "text": "Las imágenes que pediste, en orden:"}] + imagenes})
 
+    def _compactar(self):
+        """Cambia por un renglón los resultados largos de herramientas, salvo los de las últimas respuestas. Solo si
+        libera al menos la quinta parte: por menos, no compensa perder la caché."""
+        if not self.max_contexto or self.contexto <= max(self.max_contexto, self._no_antes):
+            return
+        respuestas = [i for i, m in enumerate(self.mensajes) if m["role"] == "assistant"]
+        limite = respuestas[-CONSERVA] if len(respuestas) > CONSERVA else 0
+        llamadas = {c["id"]: c["function"] for m in self.mensajes for c in m.get("tool_calls") or []}
+        cambios, libres = [], 0
+        for i, m in enumerate(self.mensajes[:limite]):
+            c = m.get("content")
+            if m["role"] == "tool" and len(c) > 600:
+                f = llamadas.get(m["tool_call_id"]) or {}
+                nuevo = (f"[Resultado recortado para ahorrar contexto: {f.get('name')} {(f.get('arguments') or '')[:300]}. "
+                         "Repite la llamada si lo necesitas.]"
+                         + (f"\n{c[:40].splitlines()[0]}\n[…]\n{c[-300:]}" if f.get("name") == "comando" else ""))
+            elif m["role"] == "user" and isinstance(c, list):
+                nuevo = "[Aquí había imágenes; léelas de nuevo si las necesitas.]"
+            else:
+                continue
+            cambios.append((i, nuevo))
+            libres += len(json.dumps(c, ensure_ascii=False)) - len(nuevo)
+        todo = len(json.dumps(self.mensajes, ensure_ascii=False)) or 1
+        if libres < todo / 5:
+            self._no_antes = self.contexto * 1.25
+            return
+        for i, nuevo in cambios:
+            self.mensajes[i] = {**self.mensajes[i], "content": nuevo}
+        queda = int(self.contexto * (1 - libres / todo))
+        self.avisar(f"contexto recortado: {len(cambios)} resultados viejos, de {self.contexto:,} a unos {queda:,} tokens"
+                    .replace(",", " "))
+        self._no_antes = queda * 1.25
+
     def turno(self):
+        self._compactar()
         cuerpo = {"model": self.modelo, "messages": self.mensajes,
                   "tools": [{"type": "function", "function": h} for h in self.herramientas]}
         if self.esfuerzo:
@@ -291,6 +336,7 @@ class ClienteOpenAI(Cliente):
         u = d.get("usage") or {}
         entrada, total = u.get("prompt_tokens") or 0, u.get("total_tokens") or 0
         cache = min(entrada, (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        self.contexto = entrada
         # Gemini cuenta lo que pensó solo en el total.
         t.uso = {"input": entrada - cache, "output": max(u.get("completion_tokens") or 0, total - entrada),
                  "cache": {"read": cache}} if u else {}

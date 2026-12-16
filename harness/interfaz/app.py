@@ -593,11 +593,13 @@ class ModeloApi(ModalScreen):
             yield Label(f"MECAI · Modelo de {self.nombre}", classes="titulo")
             yield Label(self.nota, markup=False)
             yield Input(value=f"{self.nombre} API", placeholder="Nombre del ejecutor", id="nombre")
+            yield Input(placeholder="Tope de tokens por día, p. ej. 600000 (vacío: sin tope; una API se cobra por uso)",
+                        type="integer", id="tope")
             yield Input(placeholder="Modelo: escribe para filtrar; Enter usa lo escrito", id="modelo")
             yield OptionList(*self._opciones(""), id="opciones")
 
     def on_mount(self):
-        self.query_one("#modelo", Input).focus()
+        self.query_one("#tope", Input).focus()
 
     def _opciones(self, filtro):
         return [Option(Text(m), id=f"m{i}") for i, m in enumerate(self.modelos) if filtro.lower() in m.lower()]
@@ -610,7 +612,7 @@ class ModeloApi(ModalScreen):
             lista.highlighted = 0 if lista.option_count else None  # Enter en la lista elige la primera
 
     def on_input_submitted(self, ev):
-        if ev.input.id == "nombre":
+        if ev.input.id != "modelo":
             self.focus_next()
         elif ev.value.strip():
             self._listo(ev.value.strip())
@@ -619,7 +621,8 @@ class ModeloApi(ModalScreen):
         self._listo(self.modelos[int(ev.option.id[1:])])
 
     def _listo(self, modelo):
-        self.dismiss({"modelo": modelo, "nombre": self.query_one("#nombre", Input).value.strip()})
+        self.dismiss({"modelo": modelo, "nombre": self.query_one("#nombre", Input).value.strip(),
+                      "tope": max(0, int(self.query_one("#tope", Input).value or 0))})
 
     def action_cancelar(self):
         self.dismiss(None)
@@ -1662,8 +1665,8 @@ class FlujoApp(App):
             if not m:
                 return
             try:
-                self.notify(alta.agregar_api(self.sup.datos, r["proveedor"], m["modelo"], m["nombre"], r["url"]),
-                            timeout=15, markup=False)
+                self.notify(alta.agregar_api(self.sup.datos, r["proveedor"], m["modelo"], m["nombre"], r["url"],
+                                             tope_dia=m["tope"]), timeout=15, markup=False)
             except (OSError, ValueError) as e:
                 self.notify(str(e), severity="error")
         self.push_screen(NuevaApi(), con_proveedor)
@@ -1739,6 +1742,16 @@ def main(argv=None):
     ui.load_config()
     if "--autoprueba" in argv:
         sys.exit(autoprueba())
+    from harness.nucleo import turno_unico
+    otro = turno_unico.tomar(ui.DATOS)
+    if otro:
+        print(turno_unico.aviso(otro))
+        if sys.stdin.isatty():  # abierto con doble clic, la ventana se cerraría sin dejar leerlo
+            try:
+                input("Pulsa Enter para cerrar.")
+            except EOFError:
+                pass
+        sys.exit(4)
     app = FlujoApp(salir_al_terminar="--salir-al-terminar" in argv)
     app.run()
     sys.exit(app.return_code or 0)

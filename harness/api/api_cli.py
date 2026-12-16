@@ -26,7 +26,11 @@ Usa las herramientas para leer, cambiar y comprobar. Termina la tarea completa a
 llamadas a herramientas, es la entrega.
 Las rutas son relativas a la raíz del proyecto. El sistema es {sistema}.
 Comandos permitidos (uno por llamada, * es cualquier texto): {permitidos}
-Lo que no está en esa lista se niega: no lo intentes de otra forma, anótalo en la entrega."""
+Lo que no está en esa lista se niega: no lo intentes de otra forma, anótalo en la entrega.
+Para leer, listar y buscar usa leer, listar y buscar, no la consola. Lee solo el tramo que necesites: cada respuesta tuya
+reenvía toda la conversación. Pide juntas las herramientas que no dependan unas de otras.
+Un comando no lleva redirección ni otro detrás, aunque el encargo lo escriba así: recibes su salida y, si es larga, la
+ruta de un archivo con todo, que puedes leer."""
 
 
 def e(**x):
@@ -91,7 +95,7 @@ def conversar(conf, modelo, esfuerzo, bloque, prompt, raiz, cuenta):
     """Hasta la entrega. Devuelve (estado, respuesta)."""
     p = proveedores.resolver(conf)
     c = cliente(p, claves.obtener(p), modelo, instrucciones(conf), HERRAMIENTAS, esfuerzo=esfuerzo,
-                max_salida=conf.get("max_salida"), avisar=lambda t: e(tipo="aviso", texto=t),
+                max_salida=conf.get("max_salida"), max_contexto=conf.get("max_contexto"), avisar=lambda t: e(tipo="aviso", texto=t),
                 espera=tiempos.tiempo(ui.load_config(), "limites.max_min_respuesta_api") * 60)
     taller = Taller(raiz, conf, bloque, os.path.join(ui.DATOS, "logs"),
                     int(os.environ.get("FLUJO_LIMITE_IMAGENES") or 0), p["imagenes"])
