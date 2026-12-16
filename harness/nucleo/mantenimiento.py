@@ -18,7 +18,7 @@ import shutil
 import sys
 import time
 
-from harness.comun import tiempos, ui
+from harness.comun import configuracion, tiempos, ui
 
 VIVO_VIEJO = 60  # segundos sin actualizarse para dar por muerto un progreso en vivo
 
@@ -113,13 +113,25 @@ def revisar():
     print(f"  {ui.c('tenue')}datos  {ui.DATOS}{' (FLUJO_DATOS)' if os.environ.get('FLUJO_DATOS') else ''}{R}")
     if not os.path.isdir(ui.DATOS):
         linea("mal", f"la carpeta de datos no existe: {ui.DATOS}")
-    try:
-        with open(os.path.join(ui.DATOS, "config.json"), encoding="utf-8") as f:
-            json.load(f)
-        linea("ok", "config.json se lee bien")
-    except (OSError, ValueError) as e:
-        linea("mal", f"config.json: {e}")
     cfg = ui.load_config()
+    if not os.path.exists(os.path.join(ui.DATOS, "config.json")):
+        linea("mal", "falta config.json")
+    for ruta in configuracion.archivos(ui.DATOS):  # cada archivo por separado
+        rel = os.path.relpath(ruta, ui.DATOS).replace("\\", "/")
+        suyos = [t for a, t in cfg.get("_errores") or [] if a == rel]
+        for t in suyos:
+            linea("mal", f"{rel}: {t}")
+        for a, t in cfg.get("_avisos") or []:
+            if a == rel:
+                linea("mal" if "también está" in t or "ya no rige" in t else "aviso", f"{rel}: {t}")
+        if not suyos and os.path.exists(ruta):
+            linea("ok", f"{rel} se lee bien")
+    largo = os.path.join(ui.DATOS, "config.json")
+    if not configuracion.repartida(ui.DATOS) and os.path.exists(largo):
+        with open(largo, encoding="utf-8", errors="replace") as f:
+            n = len(f.readlines())
+        if n > 150:
+            linea("ok", f"config.json tiene {n} renglones: «flujo.cmd ordenar-config» lo reparte en archivos cortos (opcional)")
     if (cfg.get("rol") or "").lower() == "satelite":
         linea("ok", f"rol: satélite «{(cfg.get('satelite') or {}).get('nombre', '?')}» (sin horario nocturno)")
 

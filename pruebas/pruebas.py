@@ -24,7 +24,7 @@ RAIZ = os.path.dirname(HERE)  # carpeta del código del harness (donde está flu
 # Lo que se copia para cada prueba: el código, nunca los datos del proyecto (estado, registros, base, cola...).
 NO_COPIAR = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "dist", "estado", "logs", "entrada", "flujo.db*",
                                    "config.json", "uso-*.csv", "LECCIONES.md", "instrucciones.md", "reglas_*.md",
-                                   "observaciones", "guiones", "esperando.json")
+                                   "observaciones", "guiones", "esperando.json", "ajustes", "config.json.*")
 # Nombres de script de siempre -> módulo del paquete (las pruebas siguen escribiendo «ejecutor.py», etc.).
 MODULOS = {"ejecutor.py": "harness.ejecutores.ejecutor", "verificar.py": "harness.verificacion.verificar",
            "supervisor.py": "harness.nucleo.supervisor", "mantenimiento.py": "harness.nucleo.mantenimiento",
@@ -45,8 +45,9 @@ def copia():
     # De la configuración del proyecto, solo sus CLIs: con su candado o sus procesos de «ocupado», las pruebas esperarían
     # a lo que el proyecto esté corriendo de verdad (y se lo frenarían).
     c = {k: v for k, v in c.items() if k in ("proyecto", "subtitulo", "repo", "cli_por_omision", "horario", "estilo_ejecutores")}
-    c["ejecutores"] = {k: v for k, v in json.load(open(os.path.join(DATOS, "config.json"), encoding="utf-8"))
-                       .get("ejecutores", {}).items() if not v.get("api")}
+    sys.path.insert(0, RAIZ)
+    from harness.comun import configuracion
+    c["ejecutores"] = {k: v for k, v in (configuracion.cargar(DATOS).get("ejecutores") or {}).items() if not v.get("api")}
     c["verificacion"] = {"path_extra": [], "candado": "", "ocupado": [], "variantes": [], "compilar": [], "pruebas": [],
                          "interfaz": [], "sin_tocar_s": 210}
     with open(os.path.join(base, "config.json"), "w", encoding="utf-8") as f:
@@ -2836,6 +2837,155 @@ def prueba_ocupado_puede_ignorar_los_turnos_de_otros():
         assert "PID 12 desde las 10:01: python suite.py" in verificar.quien_ocupa(conf)
     finally:
         verificar._lista.update(cuando=0.0, filas=[])
+
+
+def config_larga(base):
+    """Un config.json como el de SXGPC: varias CLIs y API, permisos, topes, respaldo y una CLI declarada que nadie usa."""
+    def cambio(c):
+        c["ejecutores"] = {
+            "gemini": {"exe": "agy", "modelo": "g-medium", "nombre": "Gemini 4"},
+            "claude": {"exe": "claude", "modelo": "sonnet", "esfuerzo": "medium", "nombre": "Claude Code",
+                       "permitidos": ["Bash(git status *)"], "ventana": 1000000},
+            "opencode": {"exe": "opencode", "modelo": "x/y", "permitidos": ["git diff*"], "prohibidos": ["git push*"]},
+            "api-gemini": {"api": "gemini", "nombre": "Gemini (API)", "modelo": "hydrogen", "max_contexto": 80000,
+                           "permitidos": ["git log*"], "prohibidos": ["git push*"]}}
+        c["supervisor"] = {"max_intentos": 2, "respaldo": {"Neon": ["Deep Seek"], "Deep Seek": ["Neon"]}, "ejecutores": [
+            {"nombre": "Neon", "cli": "gemini", "modelo": "neon-medium", "proveedor": "gemini"},
+            {"nombre": "Deep Seek", "cli": "opencode"},
+            {"nombre": "Gemini API", "cli": "api-gemini", "modelo": "hydrogen", "proveedor": "api-gemini"}]}
+        c["limites"] = {"tokens_por_tarea": 9, "max_min_comando": 10, "tokens_por_dia_ejecutor": {"Gemini API": 600000}}
+        c["cli_por_omision"] = "gemini"
+    config(base, cambio)
+
+
+def prueba_ordenar_config_no_cambia_lo_que_rige():
+    """«ordenar-config» reparte config.json en un archivo por ejecutor sin cambiar nada de lo que rige y guarda el
+    original; las altas, bajas y topes van a su archivo, y los permisos son de cada uno."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.comun import configuracion as cf
+        config_larga(base)
+        original = open(os.path.join(base, "config.json"), encoding="utf-8").read()
+        antes = cf.comparable(cf.cargar(base))
+        cod, out = correr(base, "supervisor.py", "ordenar-config")
+        assert cod == 0 and "ajustes/ejecutores/deep-seek.json" in out, out
+        guardado = next(x for x in os.listdir(base) if "antes-de-ordenar" in x)
+        assert open(os.path.join(base, guardado), encoding="utf-8").read() == original
+        assert cf._limpio(cf.comparable(cf.cargar(base))) == cf._limpio(antes)
+        leer = lambda n: json.load(open(os.path.join(base, "ajustes", "ejecutores", n + ".json"), encoding="utf-8"))  # noqa: E731
+        assert leer("gemini-api")["tope_dia"] == 600000 and leer("neon")["respaldo"] == ["deep-seek"]
+        assert leer("claude")["activo"] is False and "ejecutores" not in json.load(open(os.path.join(base, "config.json")))
+        assert correr(base, "supervisor.py", "ordenar-config")[0] != 0  # ya está
+        # Dos del mismo proveedor, cada uno con sus permisos y límites.
+        cod, out = correr(base, "supervisor.py", "api-agregar", "gemini", "--modelo", "chico", "--nombre", "Chico", "--tope-dia", "5")
+        assert cod == 0 and "los mínimos" in out, out
+        cod, out = correr(base, "supervisor.py", "ejecutor-agregar", "Copia", "--cli", "opencode", "--copiar-permisos-de", "gemini-api")
+        assert cod == 0 and leer("copia")["permitidos"] == ["git log*"], out
+        d = leer("chico")
+        d.update(max_min_comando=3, permitidos=["pytest*"])
+        cf.escribir(cf.ruta_ejecutor(base, "chico"), d)
+        cfg = cf.cargar(base)
+        assert not cfg["_errores"], cfg["_errores"]
+        assert cf.conf_de(cfg, "api-gemini", "Chico")["permitidos"] == ["pytest*"]
+        assert cf.conf_de(cfg, "api-gemini", "Gemini API")["permitidos"] == ["git log*"]
+        assert cfg["limites"]["tokens_por_dia_ejecutor"] == {"Gemini API": 600000, "Chico": 5}
+        from harness.comun import tiempos
+        from harness.nucleo.tareas import resolver_ejecutor
+        assert tiempos.tiempo(cfg, "limites.max_min_comando", "Chico") == 3
+        assert tiempos.tiempo(cfg, "limites.max_min_comando", "Neon") == 10
+        assert resolver_ejecutor(cfg, "deep-seek") == "Deep Seek"
+        # Quitar lo aparta (y deja de ser respaldo); agregarlo otra vez lo devuelve con lo suyo.
+        assert correr(base, "supervisor.py", "ejecutor-quitar", "Deep Seek")[0] == 0
+        assert leer("neon")["respaldo"] == [] and leer("deep-seek")["activo"] is False
+        cod, out = correr(base, "supervisor.py", "ejecutor-agregar", "Deep Seek", "--cli", "opencode")
+        assert cod == 0 and "vuelve a estar activo" in out and leer("deep-seek")["permitidos"] == ["git diff*"], out
+        assert correr(base, "supervisor.py", "ejecutor-agregar", "Chico", "--cli", "opencode")[0] != 0  # sin duplicados
+        cod, out = correr(base, "supervisor.py", "config", "chico")
+        assert "ajustes/ejecutores/chico.json" in out and '"max_min_comando": 3' in out, out
+        cod, out = correr(base, "supervisor.py", "config")
+        assert "# limites  ←  ajustes/limites.json" in out and "# proyecto  ←  config.json" in out, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_un_json_mal_escrito_se_dice_cual_y_no_se_arranca():
+    """«revisar» valida cada archivo por separado, con renglón y columna. Con uno mal no se arranca (los topes valdrían lo de
+    por omisión), y lo que ya corre sigue con lo último válido."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.comun import configuracion as cf
+        from harness.nucleo import recarga
+        config_larga(base)
+        assert correr(base, "supervisor.py", "ordenar-config")[0] == 0
+        assert cf.cargar(base)["limites"]["tokens_por_tarea"] == 9  # este proceso ya lo leyó bien una vez
+        limites, neon = (os.path.join(base, "ajustes", x) for x in ("limites.json", "ejecutores/neon.json"))
+        bueno = open(limites, encoding="utf-8").read()
+        open(limites, "w").write('{\n  "tokens_por_tarea": 9\n  "max_min_comando": 10\n}\n')
+        cfg = cf.cargar(base)
+        assert cfg["limites"]["tokens_por_tarea"] == 9 and cfg["_errores"] == [
+            ("ajustes/limites.json", 'renglón 3, columna 3: falta una coma o un cierre antes de aquí · cerca de: "max_min_comando": 10')]
+        cod, out = correr(base, "flujo.py", "revisar")
+        assert cod and "✖ ajustes/limites.json: renglón 3" in out and "✔ ajustes/ejecutores/neon.json se lee bien" in out, out
+        for parte in (("supervisor.py", "correr"), ("app.py",)):
+            cod, out = correr(base, *parte)
+            assert cod == 5 and "ajustes/limites.json: renglón 3" in out and "topes" in out, (parte, cod, out)
+        ok, texto = recarga.validar(base)
+        assert not ok and "ajustes/limites.json" in texto, texto
+        assert correr(base, "supervisor.py", "cli-agregar", "x", "--comando", "x {prompt}")[0] != 0  # no pisa lo mal escrito
+        open(limites, "w", encoding="utf-8").write(bueno)
+
+        def con(cambio):
+            d = json.loads(original)
+            cambio(d)
+            open(neon, "w", encoding="utf-8").write(json.dumps(d))
+            c = cf.cargar(base)
+            return " | ".join(f"{a}: {t}" for a, t in c["_errores"] + c["_avisos"])
+        original = open(neon, encoding="utf-8").read()
+        assert "ya es de" in con(lambda d: d.update(nombre="Deep Seek"))
+        assert "«mdelo»" in con(lambda d: d.update(mdelo="x")) and "lista de textos" in con(lambda d: d.update(permitidos="git*"))
+        assert "«respaldo» nombra a «nadie»" in con(lambda d: d.update(respaldo=["nadie"]))
+        assert "falta «cli»" in con(lambda d: d.pop("cli")) and "número entero" in con(lambda d: d.update(tope_dia="mil"))
+        open(neon, "w", encoding="utf-8").write('{"cli": "gemini", "cli": "claude"}')
+        assert "escrita dos veces" in str(cf.cargar(base)["_errores"])
+        open(neon, "w", encoding="utf-8").write(original)
+        shutil.copy(neon, os.path.join(base, "ajustes", "ejecutores", "Neon 2.json"))
+        assert "minúsculas, números y guiones (neon-2.json)" in str(cf.cargar(base)["_errores"])
+        os.remove(os.path.join(base, "ajustes", "ejecutores", "Neon 2.json"))
+        config(base, lambda c: c.update(limites={"tokens_por_tarea": 1}))
+        cod, out = correr(base, "flujo.py", "revisar")
+        assert "«limites» también está en config.json" in out and cf.cargar(base)["limites"]["tokens_por_tarea"] == 9, out
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_turno_con_la_configuracion_repartida():
+    """De punta a punta con archivos repartidos: cada ejecutor corre con sus propios permisos y su límite por comando."""
+    base = copia()
+    pide = op(None, ("comando", {"command": f"{sys.executable} -c 1"}), ("escribir", {"file_path": "falso/x.md", "contenido": "a"}))
+    s = ServidorFalso(lambda c: op("listo") if any(m["role"] == "tool" for m in c["messages"]) else pide)
+    try:
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [])
+        assert correr(base, "supervisor.py", "api-agregar", "lmstudio", "--modelo", "m", "--nombre", "Uno", "--url", s.url)[0] == 0
+        assert correr(base, "supervisor.py", "ordenar-config")[0] == 0
+        cod, out = correr(base, "supervisor.py", "api-agregar", "lmstudio", "--modelo", "m", "--nombre", "Dos")
+        assert cod == 0, out
+        ruta = os.path.join(base, "ajustes", "ejecutores", "dos.json")
+        d = json.load(open(ruta, encoding="utf-8"))
+        assert d["url"] == s.url and "check.py" in str(d["permitidos"]), d
+        json.dump({**d, "permitidos": [f"{sys.executable}*"]}, open(ruta, "w", encoding="utf-8"))
+        for i, quien in enumerate(("uno", "Dos")):
+            open(os.path.join(base, "entrada", f"{i}.md"), "w", encoding="utf-8").write(
+                f"# {quien}\n- Ejecutor: {quien}\n- Archivos: falso/{i}.md\n```text\nhaz\n```\n")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        it = {x["ejecutor"]: x for x in leer_base(base, "SELECT * FROM intentos")}
+        assert it["Uno"]["negados"] and not it["Dos"]["negados"] and it["Dos"]["estado"] == "SUCCESS", (it, out[-1500:])
+        assert os.path.isdir(os.path.join(base, "wt", "dos")), os.listdir(os.path.join(base, "wt"))
+    finally:
+        s.cerrar()
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def prueba_alta_por_api_desde_la_interfaz():

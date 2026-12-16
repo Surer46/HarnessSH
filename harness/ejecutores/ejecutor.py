@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 
-from harness.comun import estilo, tiempos, ui
+from harness.comun import configuracion, estilo, tiempos, ui
 from harness.ejecutores import adaptadores
 from harness.ejecutores.adaptadores import (  # noqa: F401  (se reexportan: los usan la interfaz y las pruebas)
     ADAPTADORES, IMAGENES, adaptador, clis_disponibles)
@@ -365,12 +365,13 @@ def nuevo_acc(conv=""):
 # ejecutor que pasa ese tiempo (un Godot que nunca cierra, SXGPC 2026-12) se corta solo: la CLI recibe el error y sigue
 # su turno. Si no se puede cortar solo el comando, se detiene el turno entero con el motivo.
 MAX_MIN_COMANDO = 10
+QUIEN = os.environ.get("FLUJO_EJECUTOR", "")  # el ejecutor de este turno: lo suyo va antes que lo general
 
 
 def vigilar_comandos(acc, scr):
     global MAX_MIN_COMANDO
     if acc["comandos"] or acc["en_fondo"]:  # si el usuario lo cambia a mitad del turno, rige también para lo que ya corre
-        MAX_MIN_COMANDO = tiempos.vivo("limites.max_min_comando", MAX_MIN_COMANDO)
+        MAX_MIN_COMANDO = tiempos.vivo("limites.max_min_comando", MAX_MIN_COMANDO, QUIEN)
     if not MAX_MIN_COMANDO or "proc" not in acc:
         return
     ahora = time.time()
@@ -727,7 +728,7 @@ def main():
     adaptadores.LIMITE_IMAGENES = int((cfg.get("limites") or {}).get("imagenes_por_turno",
                                                                       adaptadores.LIMITE_IMAGENES) or 0)
     global MAX_MIN_COMANDO
-    MAX_MIN_COMANDO = tiempos.tiempo(cfg, "limites.max_min_comando")
+    MAX_MIN_COMANDO = tiempos.tiempo(cfg, "limites.max_min_comando", QUIEN)
     repo = os.path.abspath(args.repo) if args.repo else cfg.get("repo", "")
     REPO_PREFIX = repo
     ui.init_terminal()
@@ -740,7 +741,9 @@ def main():
     ad = adaptador(clave, cfg)
     if ad is None:
         ap.error(f"--cli {clave}: no hay adaptador ni «comando» en config.json (hay: {', '.join(clis_disponibles(cfg))})")
-    conf = cfg.get("ejecutores", {}).get(clave, {})
+    if ui.errores_de_config(cfg):
+        sys.exit(ui.errores_de_config(cfg))
+    conf = configuracion.conf_de(cfg, clave, QUIEN)
     exe = resolver_exe(conf.get("exe", clave))
     if args.limpiar:
         limpiar(ad, exe, args.limpiar)

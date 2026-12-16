@@ -14,7 +14,7 @@ HERE = rutas.RAIZ  # carpeta del código del harness (donde está flujo.py), com
 # Datos del proyecto (config.json, flujo.db, estado/, logs/, uso-*.csv). Por omisión, junto al código; para otro
 # proyecto, la carpeta que diga la variable FLUJO_DATOS (la prepara «flujo.cmd nuevo-proyecto»).
 DATOS = os.path.abspath(os.environ.get("FLUJO_DATOS") or HERE)
-VERSION = "4.1.2"
+VERSION = "4.2.0"
 # Copia portátil (extraída de un ZIP): lleva el archivo .portatil y crea su configuración sola al primer uso.
 PORTATIL = os.path.exists(os.path.join(HERE, ".portatil"))
 
@@ -98,7 +98,7 @@ def excluir_de_git(repo, carpeta):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
             f.write(("" if actual.endswith("\n") or not actual else "\n")
-                    + "# harness de flujo autónomo (fuera del repo)\n" + linea + "\n")
+                    + "# HiveAI, harness de flujo autónomo (fuera del repo)\n" + linea + "\n")
         return linea
     except OSError:
         return ""
@@ -150,7 +150,7 @@ PALETA = {
 }
 
 LANZADOR = """@echo off
-rem Harness de flujo autonomo. Datos de este proyecto: esta carpeta. Codigo: {codigo}
+rem HiveAI: harness de flujo autonomo. Datos de este proyecto: esta carpeta. Codigo: {codigo}
 rem Uso: flujo.cmd [comando] [opciones]   (sin nada abre la interfaz; flujo.cmd ayuda lista los comandos)
 setlocal
 set "FLUJO_DATOS=%~dp0."
@@ -159,7 +159,7 @@ python "{codigo}\\flujo.py" %*
 
 
 LANZADOR_PORTATIL = """@echo off
-rem Harness de flujo autonomo (copia portatil). Codigo y datos: esta carpeta.
+rem HiveAI: harness de flujo autonomo (copia portatil). Codigo y datos: esta carpeta.
 rem Uso: flujo.cmd [comando] [opciones]   (sin nada abre la interfaz; flujo.cmd ayuda lista los comandos)
 setlocal
 set "FLUJO_DATOS=%~dp0."
@@ -183,6 +183,9 @@ _avisado = False
 
 
 def load_config():
+    """Toda la configuración unida (configuracion.py). Nunca falla: lo que esté mal escrito queda en «_errores» y rige lo
+    último válido que leyó este proceso. Quien arranca algo mira antes errores_de_config()."""
+    from harness.comun import configuracion
     global _avisado
     cfg = {"proyecto": "Proyecto", "subtitulo": "flujo de trabajo"}
     path = os.path.join(DATOS, "config.json")
@@ -193,13 +196,17 @@ def load_config():
         _avisado = True
         sys.stderr.write(f"Sin datos de proyecto en {DATOS}: usa el flujo.cmd de la carpeta del proyecto "
                          "(o $env:FLUJO_DATOS) o créala con «flujo.py nuevo-proyecto».\n")
-    try:
-        with open(path, encoding="utf-8") as f:
-            cfg.update(json.load(f))
-    except (OSError, ValueError):
-        pass
+    cfg.update(configuracion.cargar(DATOS))
     PALETA.update(cfg.get("paleta", {}))
     return cfg
+
+
+def errores_de_config(cfg):
+    """"" si se puede arrancar; si no, qué archivo está mal y dónde."""
+    if not cfg.get("_errores"):
+        return ""
+    return ("La configuración tiene errores y no se arranca con valores por omisión (se perderían tus topes):\n"
+            + "\n".join(f"  ✖ {a}: {t}" for a, t in cfg["_errores"]))
 
 
 def c(name):

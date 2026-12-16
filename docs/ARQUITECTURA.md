@@ -1,4 +1,4 @@
-# Arquitectura del harness
+# Arquitectura de HiveAI
 
 ## Capas
 
@@ -38,7 +38,7 @@ flujo.py                       punto de entrada: elige el comando y lanza la par
   ├── harness/hooks/limite_lecturas.py     hook de Claude Code: corta la muestra de imágenes
   ├── harness/hooks/orquestador.py         despertador y fin de turno: al orquestador se le llama solo con algo suyo
   │
-  └── harness/comun/                       ui.py (configuración, paleta, horario), estilo.py (dibujo), rutas.py
+  └── harness/comun/                       configuracion.py (une config.json y ajustes/), ui.py (paleta, horario), estilo.py (dibujo), rutas.py
 ```
 
 ## Procesos

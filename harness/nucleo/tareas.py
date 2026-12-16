@@ -169,6 +169,9 @@ def resolver_ejecutor(cfg, nombre):
     """Nombre del ejecutor tal como está en la configuración (acepta el nombre o la CLI, sin importar mayúsculas)."""
     if not nombre:
         return None
+    for e in (cfg.get("supervisor") or {}).get("ejecutores") or []:  # el identificador de su archivo es único
+        if e.get("id") == nombre.strip().lower():
+            return e["nombre"]
     for n, cli in nombres_ejecutores(cfg):
         if nombre.strip().lower() in (n.lower(), cli.lower()) and cli != "satelite":
             return n

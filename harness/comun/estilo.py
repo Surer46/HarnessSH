@@ -228,7 +228,7 @@ GLIFOS = {
 
 # Degradado por agente (izquierda → derecha) y subtítulo. config.json -> "banners" puede cambiarlos.
 BANNERS = {
-    "FLUJO": ("harness", ["#1D4ED8", "#3B82F6", "#38BDF8", "#5EEAD4", "#A5B4FC", "#C4B5FD"]),
+    "HIVEAI": ("harness", ["#1D4ED8", "#3B82F6", "#38BDF8", "#5EEAD4", "#A5B4FC", "#C4B5FD"]),
     "GEMINI": ("Gemini · agy", ["#2563EB", "#3B82F6", "#38BDF8", "#818CF8", "#C4B5FD"]),
     "CLAUDE": ("Claude Code", ["#C2410C", "#EA580C", "#F59E0B", "#FCD34D"]),
     "OPENCODE": ("OpenCode", ["#64748B", "#94A3B8", "#CBD5E1", "#F1F5F9"]),

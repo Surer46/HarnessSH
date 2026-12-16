@@ -4,6 +4,7 @@ import os
 import re
 
 from harness.api import claves, proveedores
+from harness.comun import configuracion
 from harness.api.clientes import ErrorApi, cliente
 
 # Lo mínimo para trabajar; el resto de los comandos los permite cada proyecto.
@@ -60,15 +61,28 @@ def guardar_clave(p, clave):
     return f"Clave «{p['clave']}» guardada y cifrada en {claves.ruta()} · {nota}"
 
 
-def agregar_api(datos, proveedor, modelo, nombre="", url="", esfuerzo="", tope_dia=0):
+def agregar_api(datos, proveedor, modelo, nombre="", url="", esfuerzo="", tope_dia=0, copiar_de=""):
     """Suma a config.json un ejecutor que trabaja por API. La clave no va ahí. Rige en segundos, sin detener a nadie."""
-    from harness.nucleo.comandos import _guardar_config, _leer_config, agregar_ejecutor
+    from harness.nucleo.comandos import _agregar_archivo, _guardar_config, _leer_config, agregar_ejecutor
     if not modelo:
         raise ValueError("falta el modelo")
     if tope_dia < 0:
         raise ValueError("el tope diario es un número de tokens")
     proveedor = proveedor.lower()
     path, cfg = _leer_config(datos)
+    if configuracion.repartida(datos):
+        cfg = configuracion.cargar(datos)
+        p = proveedores.resolver({**({"api": proveedor}), **({"url": url} if url else
+                                 {k: v for k, v in (cfg.get("ejecutores") or {}).get(entrada_de(proveedor), {}).items()
+                                  if k in ("url", "protocolo", "clave")})})
+        conf = {"api": proveedor, "modelo": modelo, "max_contexto": proveedores.MAX_CONTEXTO}
+        conf.update({k: v for k, v in (("url", p["url"] if url else ""), ("esfuerzo", esfuerzo), ("tope_dia", tope_dia),
+                                       ("imagenes", not p["imagenes"] and bool(proveedores.RE_VE.search(modelo)))) if v})
+        texto = _agregar_archivo(datos, nombre or f"{p['nombre']} API", entrada_de(proveedor), conf, copiar_de)
+        return texto + _avisos_de_alta(p, tope_dia, "«tope_dia» en ese archivo")
+    if copiar_de:
+        raise ValueError("con un solo config.json, los permisos son de cada proveedor; «flujo.cmd ordenar-config» los "
+                         "hace de cada ejecutor")
     p = conexion(cfg, proveedor, url)
     entrada, clis = entrada_de(proveedor), cfg.setdefault("ejecutores", {})
     nombre = nombre or f"{p['nombre']} API"
@@ -98,31 +112,40 @@ def agregar_api(datos, proveedor, modelo, nombre="", url="", esfuerzo="", tope_d
         limites = cfg.setdefault("limites", {})
         limites["tokens_por_dia_ejecutor"] = {**(limites.get("tokens_por_dia_ejecutor") or {}), nombre: tope_dia}
         _guardar_config(path, cfg)
+    return (texto + _avisos_de_alta(p, tope_dia, f"«limites.tokens_por_dia_ejecutor», como «{nombre}»")
+            + f"\n· sus comandos permitidos están en ejecutores.{entrada}.permitidos")
+
+
+def _avisos_de_alta(p, tope_dia, donde):
     avisos = [f"tope diario: {tope_dia:,} tokens".replace(",", " ")] if tope_dia else []
     try:
         claves.obtener(p)
     except claves.SinClave as e:
         avisos.append(str(e))
     if not tope_dia and not proveedores.es_local(p["url"]):
-        avisos.append(f"se cobra por uso: pon su tope diario en «limites.tokens_por_dia_ejecutor», como «{nombre}»")
-    avisos.append(f"sus comandos permitidos están en ejecutores.{entrada}.permitidos")
-    return texto + "".join(f"\n· {x}" for x in avisos)
+        avisos.append(f"se cobra por uso: pon su tope diario en {donde}")
+    return "".join(f"\n· {x}" for x in avisos)
 
 
 def revisar(cfg):
     """[(nivel, texto)] para «flujo.cmd revisar»: conexión, clave, modelo, tope y permisos de cada ejecutor por API."""
     out, topes = [], (cfg.get("limites") or {})
     ejecutores = (cfg.get("supervisor") or {}).get("ejecutores") or []
+    grupos, vistas = [], {}
     for entrada, conf in (cfg.get("ejecutores") or {}).items():
-        if not conf.get("api"):
-            continue
         usan = [x for x in ejecutores if x.get("cli") == entrada]
-        if not usan and ejecutores:
-            continue  # declarada, pero nadie la usa
+        if not conf.get("api") or (not usan and ejecutores):
+            continue  # no es por API, o está declarada y nadie la usa
+        if usan and "conf" in usan[0]:  # cada uno con lo suyo
+            grupos += [(x["id"], x["conf"], [x]) for x in usan]
+        else:
+            grupos.append((entrada, conf, usan))
+    for entrada, conf, usan in grupos:
         pedidos = {x.get("modelo") or conf.get("modelo") for x in usan} or {conf.get("modelo")}
         try:
             p = proveedores.resolver(conf)
-            hay = modelos(p)
+            cual = (p["url"], p["clave"])
+            hay = vistas[cual] = vistas[cual] if cual in vistas else modelos(p)
         except (claves.SinClave, ErrorApi, ValueError) as e:
             out.append(("mal", f"MECAI · {entrada}: {e}"))
             continue
@@ -140,8 +163,9 @@ def revisar(cfg):
                                  f"fallarían: {', '.join(ajenos)}"))
         sin_tope = [x["nombre"] for x in usan if not (topes.get("tokens_por_dia_ejecutor") or {}).get(x["nombre"])]
         if sin_tope and not topes.get("tokens_por_dia") and not proveedores.es_local(p["url"]):
-            out.append(("aviso", f"{', '.join(sin_tope)} se cobra por uso y no tiene tope diario "
-                                 "(limites.tokens_por_dia_ejecutor)"))
+            out.append(("aviso", f"{', '.join(sin_tope)} se cobra por uso y no tiene tope diario ("
+                                 + ("«tope_dia» en su archivo" if "conf" in usan[0] else
+                                    "limites.tokens_por_dia_ejecutor") + ")"))
     return out
 
 

@@ -1,6 +1,6 @@
-# Instalar el flujo autónomo
+# Instalar HiveAI
 
-Guía corta para instalar el flujo autónomo en un proyecto, ya sea uno en curso o uno nuevo, y para que lo use
+Guía corta para instalar HiveAI (el harness de flujo autónomo) en un proyecto, ya sea uno en curso o uno nuevo, y para que lo use
 cualquier orquestador: otra IA con acceso a una terminal (Claude, GPT, Gemini…) o la misma en otra PC. El protocolo
 completo está en `flujo-autonomo.md`, en esta misma carpeta.
 
@@ -20,7 +20,7 @@ escribe código de producción.
 
 ## Instalar desde el ZIP
 
-1. **Extraer** `flujo-<versión>.zip` en la carpeta del proyecto. Queda `<proyecto>\flujo\`, con el código, el lanzador
+1. **Extraer** `HiveAI-<versión>.zip` en la carpeta del proyecto. Queda `<proyecto>\flujo\`, con el código, el lanzador
    `flujo.cmd` y esta guía. Si el proyecto es un repo de git, la carpeta puede quedar dentro: el primer uso la agrega a
    `.git\info\exclude`, que es local y no cambia `.gitignore` ni se sube.
 2. **Primer uso:**
@@ -66,6 +66,53 @@ basta con borrarla.
 **Nueva versión del harness:** se arma desde una copia que funcione con `flujo.cmd empaquetar --salida <carpeta>`.
 Corre las pruebas antes y no arma el ZIP si alguna falla. Para actualizar un proyecto, se extrae encima: el ZIP no
 trae `config.json` ni datos, así que no los pisa.
+
+## La configuración: un archivo o varios
+
+Todo cabe en `config.json`. Cuando crece, `flujo.cmd ordenar-config` lo reparte; guarda el original y comprueba que rija
+exactamente lo mismo (si no, lo deja como estaba):
+
+```
+flujo\
+  config.json                proyecto, repo, horario, publicación...
+  ajustes\
+    verificacion.json        cómo se compila y se prueba
+    limites.json             topes generales y tiempos límite
+    ejecutores\
+      neon.json              un ejecutor: CLI o API, modelo, permisos, límites, tope y respaldo
+      nvidia-api.json
+```
+
+- **El nombre del archivo es el identificador del ejecutor.** Sirve en las tareas (`- Ejecutor: nvidia-api`), en los comandos
+  y en `respaldo`. `nombre` es lo que se muestra. Minúsculas, números y guiones.
+- **Los permisos y límites son de cada ejecutor**, aunque dos usen la misma CLI o API.
+- **Cualquier otra sección** puede tener su archivo: `ajustes/publicar.json` es la sección `publicar`.
+- Los cambios rigen en caliente, como en `config.json`.
+
+```json
+{
+  "nombre": "NVIDIA API",
+  "api": "nvidia",
+  "modelo": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "tope_dia": 1000000,
+  "max_contexto": 80000,
+  "max_min_comando": 3,
+  "respaldo": ["deepseek"],
+  "permitidos": ["git diff*"],
+  "prohibidos": ["git push*"]
+}
+```
+
+Con `cli` (`gemini`, `claude`, `opencode`...) en vez de `api`, es una CLI. Los límites propios son `max_min_comando`,
+`max_min_tarea` y `max_min_respuesta_api`; sin ellos rige el general. `"activo": false` lo aparta sin borrarlo, y `orden` es
+su lugar en la lista.
+
+**Al agregar uno** (`n`, `k`, `ejecutor-agregar`, `api-agregar`) empieza con los permisos mínimos: ver el estado de git y
+correr las pruebas. `--copiar-permisos-de <ejecutor>` parte de los de otro, como copia independiente.
+
+**Si un archivo queda mal escrito,** `flujo.cmd revisar` dice cuál, en qué renglón y columna. El harness que ya corre sigue con
+lo último válido, y uno nuevo no arranca: con valores por omisión se perderían tus topes. `flujo.cmd config` muestra lo que
+rige y de qué archivo sale, y `flujo.cmd config <ejecutor>`, uno completo.
 
 ## Comandos del orquestador
 

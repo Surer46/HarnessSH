@@ -1,4 +1,4 @@
-r"""Punto de entrada único del harness. Lo llama el flujo.cmd del proyecto.
+r"""HiveAI: punto de entrada único del harness. Lo llama el flujo.cmd del proyecto.
 
   flujo.cmd                          interfaz: arranca, muestra y detiene a los ejecutores (app.py + supervisor.py)
   flujo.cmd demo                     la interfaz con ejecutores falsos y un repo de juguete (sin cuota)
@@ -6,6 +6,8 @@ r"""Punto de entrada único del harness. Lo llama el flujo.cmd del proyecto.
   flujo.cmd tarea "título" [--desc ...] [--archivos ...] [--ejecutor ...]   agrega una tarea a la cola
   flujo.cmd cola                     lista la cola
   flujo.cmd respaldar <destino.db>   copia consistente de la base (flujo.db), aunque el harness corra
+  flujo.cmd config [ejecutor]        la configuración que rige y de qué archivo sale cada parte
+  flujo.cmd ordenar-config           reparte config.json en archivos cortos (ajustes/), uno por ejecutor
   flujo.cmd revisar                  diagnóstico: configuración, CLI, verificación, restos de turnos y horario
   flujo.cmd nuevo-proyecto <carpeta> --nombre "..." --repo <repo>     datos de otro proyecto
   flujo.cmd uso [--dias 7]           tokens por día, ejecutor y tarea
@@ -20,7 +22,7 @@ r"""Punto de entrada único del harness. Lo llama el flujo.cmd del proyecto.
   flujo.cmd verificar [...]          una batería de verificación
   flujo.cmd pruebas [...]            pruebas del propio harness
   flujo.cmd empaquetar [--salida <carpeta>] [--sin-pruebas]
-                                     arma el ZIP portátil (flujo-<versión>.zip) para extraer en otro proyecto
+                                     arma el ZIP portátil (HiveAI-<versión>.zip) para extraer en otro proyecto
 
 Mapa del código: README.md y docs/ARQUITECTURA.md.
 """
@@ -45,7 +47,7 @@ SCRIPTS = {"ejecutor": "ejecutor", "verificar": "verificar", "app": "app"}
 MANTENIMIENTO = ("revisar", "nuevo-proyecto", "uso", "pausa", "reanudar", "extension", "fin-extension", "tablero")
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
               "ejecutor-agregar", "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar",
-              "leccion-descartar", "leccion-recomendar", "clave", "api-agregar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
+              "leccion-descartar", "leccion-recomendar", "clave", "api-agregar", "ordenar-config", "config", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
               "nota", "archivos", "al-dia", "retener", "soltar", "dependencias")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan): el punto de entrada y las
 # carpetas del código, la documentación, la configuración para las CLIs y las pruebas. Nunca datos de un proyecto.
@@ -78,7 +80,7 @@ def empaquetar(args):
     if faltan:
         sys.exit(f"Faltan archivos para el ZIP: {', '.join(faltan)}")
     os.makedirs(salida, exist_ok=True)
-    zip_path = os.path.join(salida, f"flujo-{ui.VERSION}.zip")
+    zip_path = os.path.join(salida, f"HiveAI-{ui.VERSION}.zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
         for f in contenido:
             z.write(os.path.join(HERE, f), f"flujo/{f}")

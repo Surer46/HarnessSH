@@ -10,3 +10,7 @@ uso-*.csv
 *.db
 *.db-wal
 *.db-shm
+# Configuración repartida y sus respaldos
+ajustes/
+config.json.*
+LECCIONES.md

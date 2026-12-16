@@ -76,7 +76,7 @@ import sys
 import threading
 import time
 
-from harness.comun import rutas, tiempos, ui
+from harness.comun import configuracion, rutas, tiempos, ui
 from harness.ejecutores.adaptadores import adaptador
 from harness.nucleo import auditoria, publicar
 from harness.nucleo import db as dbmod
@@ -166,7 +166,6 @@ class Supervisor:
         self.repo = os.path.abspath(self.cfg.get("repo") or ".")
         sup = self.cfg.get("supervisor") or {}
         self.max_intentos = int(sup.get("max_intentos", 3))
-        self.max_seg = tiempos.tiempo(self.cfg, "supervisor.max_min_tarea") * 60  # 0 = sin límite
         self.rama_base = sup.get("rama_base") or self.cfg.get("rama_principal") or "main"
         self.wt_dir = os.path.abspath(sup.get("worktrees") or (self.repo.rstrip("\\/") + "-wt"))
         self.detener_si_vacio = sup.get("detener_si_vacio", True)
@@ -638,7 +637,7 @@ class Supervisor:
         if n > 1:
             partes.append(self._traspaso(tarea, n, wt))
         texto = "\n\n".join(self._instrucciones() + partes)
-        conf = (self.cfg.get("ejecutores") or {}).get(s.cli, {})
+        conf = configuracion.conf_de(self.cfg, s.cli, s.nombre)
         estilo = ui.texto_estilo(self.cfg, conf) if s.cli != "falso" else ""
         return f"{estilo}\n\n{texto}".strip() if estilo else texto
 
@@ -1099,8 +1098,9 @@ class Supervisor:
                     self._ev("limite", f"{s.nombre}: llegó a su tope diario a mitad de {s.tarea['id']}; se detiene y "
                                        "queda fuera hasta mañana", s.tarea["id"], s.nombre)
                     return
-            if self.max_seg and time.time() - s.inicio > self.max_seg and s.fase != "deteniendo":
-                self.detener(s, f"tiempo máximo de {self.max_seg / 60:g} min", "tiempo")
+            tope_min = tiempos.tiempo(self.cfg, "supervisor.max_min_tarea", s.nombre)
+            if tope_min and time.time() - s.inicio > tope_min * 60 and s.fase != "deteniendo":
+                self.detener(s, f"tiempo máximo de {tope_min:g} min", "tiempo")
                 self._ev("limite", f"{s.nombre}: {s.tarea['id']} superó el tiempo máximo; se detiene", s.tarea["id"],
                          s.nombre)
             return
@@ -1393,7 +1393,7 @@ class Supervisor:
         self._liberar(s)
 
     def _por_api(self, s):
-        return bool(((self.cfg.get("ejecutores") or {}).get(s.cli) or {}).get("api"))
+        return bool(configuracion.conf_de(self.cfg, s.cli, s.nombre).get("api"))
 
     def _fin_tope_dia(self, s, motivo):
         """Un ejecutor por API llegó a su tope del día a mitad de la tarea: queda fuera hasta mañana y el avance pasa a

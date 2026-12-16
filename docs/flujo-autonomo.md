@@ -1,4 +1,4 @@
-# Flujo autónomo de tareas (desde 2026-11-30; con supervisor desde 2026-12-10)
+# HiveAI: flujo autónomo de tareas (desde 2026-11-30; con supervisor desde 2026-12-10)
 
 El orquestador **escribe** tareas y **decide** sobre lo que ya pasó las pruebas. Todo lo demás lo hace el código (el
 supervisor): repartir, lanzar a los ejecutores, vigilarlos, verificar con las pruebas del proyecto, reintentar,

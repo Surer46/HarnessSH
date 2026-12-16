@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(
 from harness.api import claves, proveedores  # noqa: E402
 from harness.api.clientes import ErrorApi, cliente  # noqa: E402
 from harness.api.herramientas import HERRAMIENTAS, Fallo, Negado, Taller  # noqa: E402
-from harness.comun import rutas, tiempos, ui  # noqa: E402
+from harness.comun import configuracion, rutas, tiempos, ui  # noqa: E402
 
 MAX_VUELTAS = 150  # respuestas del modelo por turno («max_vueltas» en su entrada)
 A_LA_VISTA = ("file_path", "pattern", "command", "archivos", "desde", "renglones")
@@ -96,7 +96,8 @@ def conversar(conf, modelo, esfuerzo, bloque, prompt, raiz, cuenta):
     p = proveedores.resolver(conf)
     c = cliente(p, claves.obtener(p), modelo, instrucciones(conf), HERRAMIENTAS, esfuerzo=esfuerzo,
                 max_salida=conf.get("max_salida"), max_contexto=p["max_contexto"], avisar=lambda t: e(tipo="aviso", texto=t),
-                espera=tiempos.tiempo(ui.load_config(), "limites.max_min_respuesta_api") * 60)
+                espera=tiempos.tiempo(ui.load_config(), "limites.max_min_respuesta_api",
+                                      os.environ.get("FLUJO_EJECUTOR", "")) * 60)
     taller = Taller(raiz, conf, bloque, os.path.join(ui.DATOS, "logs"),
                     int(os.environ.get("FLUJO_LIMITE_IMAGENES") or 0), p["imagenes"])
     c.usuario(prompt)
@@ -156,7 +157,7 @@ def main():
     ap.add_argument("--esfuerzo", default="")
     ap.add_argument("--bloque", default="x")
     a = ap.parse_args()
-    conf = (ui.load_config().get("ejecutores") or {}).get(a.entrada) or {}
+    conf = configuracion.conf_de(ui.load_config(), a.entrada, os.environ.get("FLUJO_EJECUTOR", ""))
     prompt, t0 = sys.stdin.read(), time.time()
     e(tipo="init", conv="", modelo=a.modelo)
     estado, texto, uso = correr(conf, a.modelo, a.esfuerzo, a.bloque, prompt, os.getcwd())

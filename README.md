@@ -68,5 +68,5 @@ Para verlo funcionar sin gastar cuota, con ejecutores falsos: `flujo.cmd demo`. 
 | `config/` | Instrucciones base de los ejecutores y el plugin «caveman» |
 | `pruebas/` | Las pruebas del harness, sin IA: `flujo.cmd pruebas` |
 
-Los datos de cada proyecto (`config.json`, `flujo.db`, `estado/`, `logs/`, `entrada/`) van en su carpeta de datos, nunca
+Los datos de cada proyecto (`config.json`, `ajustes/`, `flujo.db`, `estado/`, `logs/`, `entrada/`) van en su carpeta, nunca
 en el código ni en git.

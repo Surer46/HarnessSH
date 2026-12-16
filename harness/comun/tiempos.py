@@ -3,11 +3,9 @@
 Cada clave es «sección.nombre» de config.json. Un valor que no sirve (texto, negativo) no detiene a nadie: rige el de
 por omisión y «flujo.cmd revisar» lo marca. Los cambios rigen sin cerrar nada, también para lo que ya está corriendo.
 """
-import json
 import math
-import os
 
-from harness.comun import ui
+from harness.comun import configuracion, ui
 
 # clave: (por omisión, unidad, ¿0 = sin límite?, para qué)
 TIEMPOS = {
@@ -39,21 +37,28 @@ def valido(clave, valor):
     return valor > 0 or (valor == 0 and TIEMPOS[clave][2])
 
 
-def tiempo(cfg, clave):
-    """El valor que rige, en la unidad de la clave. 0 = sin límite (solo en las que lo admiten)."""
+def _propio(cfg, clave, nombre):
+    """Lo que ese ejecutor dice en su archivo para esa clave, o None."""
+    campo = next((k for k, v in configuracion.LIMITES_PROPIOS.items() if v == clave), None)
+    e = next((x for x in (cfg.get("supervisor") or {}).get("ejecutores") or [] if nombre and x.get("nombre") == nombre), {})
+    return (e.get("conf") or {}).get(campo)
+
+
+def tiempo(cfg, clave, nombre=""):
+    """El valor que rige, en la unidad de la clave; con `nombre`, primero el propio de ese ejecutor. 0 = sin límite (solo
+    en las que lo admiten)."""
+    valor = _propio(cfg, clave, nombre)
+    if valido(clave, valor):
+        return valor
     valor = _crudo(cfg, clave)
     return valor if valido(clave, valor) else TIEMPOS[clave][0]
 
 
-def vivo(clave, anterior):
-    """El valor que dice config.json ahora mismo, para lo que ya está corriendo. Si el archivo no se puede leer (se está
-    guardando), sigue el anterior: un guardado a medias no debe cortar nada."""
-    try:
-        with open(os.path.join(ui.DATOS, "config.json"), encoding="utf-8") as f:
-            cfg = json.load(f)
-    except (OSError, ValueError):
-        return anterior
-    return tiempo(cfg, clave) if isinstance(cfg, dict) else anterior
+def vivo(clave, anterior, nombre=""):
+    """El valor que dice la configuración ahora mismo, para lo que ya está corriendo. Si algún archivo no se puede leer
+    (se está guardando), sigue el anterior: un guardado a medias no debe cortar nada."""
+    cfg = configuracion.cargar(ui.DATOS)
+    return anterior if cfg["_errores"] else tiempo(cfg, clave, nombre)
 
 
 def plazo_satelite(cfg):
@@ -64,7 +69,11 @@ def plazo_satelite(cfg):
 
 def malos(cfg):
     """[(clave, valor)] de los que están escritos en config.json y no sirven."""
-    return [(k, _crudo(cfg, k)) for k in TIEMPOS if _crudo(cfg, k) is not None and not valido(k, _crudo(cfg, k))]
+    out = [(k, _crudo(cfg, k)) for k in TIEMPOS if _crudo(cfg, k) is not None and not valido(k, _crudo(cfg, k))]
+    for e in (cfg.get("supervisor") or {}).get("ejecutores") or []:
+        out += [(f"{e['nombre']}: {campo}", (e.get("conf") or {})[campo]) for campo, k in configuracion.LIMITES_PROPIOS.items()
+                if campo in (e.get("conf") or {}) and not valido(k, e["conf"][campo])]
+    return out
 
 
 def lista(cfg):
@@ -73,4 +82,8 @@ def lista(cfg):
     for clave, (_, unidad, _, para) in TIEMPOS.items():
         v = plazo_satelite(cfg) if clave == "coordinacion.max_min_respuesta" else tiempo(cfg, clave)
         out.append(f"{clave} = {f'{v:g} {unidad}' if v else 'sin límite'} · {para}")
+        for e in (cfg.get("supervisor") or {}).get("ejecutores") or []:
+            p = _propio(cfg, clave, e["nombre"])
+            if valido(clave, p):
+                out.append(f"  {e['nombre']}: {f'{p:g} {unidad}' if p else 'sin límite'}")
     return out

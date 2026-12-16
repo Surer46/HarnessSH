@@ -17,7 +17,7 @@ import os
 import subprocess
 import time
 
-from harness.comun import rutas
+from harness.comun import configuracion, rutas
 
 REINICIAR = 75            # código de salida con el que la interfaz o «correr» piden ser relanzados
 ESTABLE_S = 1.5           # segundos sin cambios antes de validar
@@ -26,10 +26,7 @@ ESTABLE_S = 1.5           # segundos sin cambios antes de validar
 def archivos(datos):
     """Los .py del paquete harness/ (todas sus carpetas) y el config.json del proyecto."""
     out = glob.glob(os.path.join(rutas.PAQUETE, "**", "*.py"), recursive=True)
-    cfg = os.path.join(datos, "config.json")
-    if os.path.exists(cfg):
-        out.append(cfg)
-    return sorted(out)
+    return sorted(out + [x for x in configuracion.archivos(datos) if os.path.exists(x)])
 
 
 def huella(rutas):
@@ -81,11 +78,11 @@ def validar(datos, timeout=90):
                 texto = f.read()
             if p.endswith(".py"):
                 compile(texto, p, "exec")
-            else:
-                import json
-                json.loads(texto)
         except (OSError, SyntaxError, ValueError) as e:
             return False, f"{os.path.basename(p)}: {type(e).__name__}: {e}"
+    errores = configuracion.cargar(datos)["_errores"]
+    if errores:
+        return False, " | ".join(f"{a}: {t}" for a, t in errores)[:600]
     env = dict(os.environ, FLUJO_DATOS=datos, PYTHONIOENCODING="utf-8")
     try:
         r = subprocess.run(rutas.comando("app", "--autoprueba"), cwd=rutas.RAIZ, env=rutas.entorno(env),

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from harness.comun import ui
+from harness.comun import configuracion, ui
 from harness.nucleo import auditoria, publicar, turno_unico
 from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
@@ -144,18 +144,65 @@ def estado_cuota(base, cfg):
 
 # ----------------------------------------------------------------------------------------------- ejecutores y CLIs
 def _leer_config(datos):
-    path = os.path.join(datos, "config.json")
-    with open(path, encoding="utf-8") as f:
-        return path, json.load(f)
+    """(datos, secciones) para cambiar algo y guardarlo con _guardar_config, que lo devuelve al archivo de cada sección.
+    Con un archivo mal escrito no se guarda nada: se perdería lo que tiene."""
+    cfg = configuracion.secciones(datos)
+    if cfg["_errores"]:
+        raise ValueError(ui.errores_de_config(cfg))
+    return datos, cfg
 
 
-def _guardar_config(path, cfg):
-    """Se escribe entero y de una vez: la actualización en caliente lo toma (no hay que reiniciar nada)."""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+def _guardar_config(datos, cfg):
+    """La actualización en caliente lo toma (no hay que reiniciar nada)."""
+    configuracion.guardar_secciones(datos, cfg)
+
+
+# De la CLI en sí: se copia de otro ejecutor que use la misma. Los permisos y límites, no: son de cada uno.
+DE_LA_MISMA_CLI = ("exe", "comando", "prompt_por_stdin", "banner", "ventana", "porcentaje", "sin_hooks", "url", "protocolo",
+                   "clave")
+
+
+def permisos_minimos(cfg, cli):
+    """Para empezar: ver el estado de git y correr las pruebas del proyecto, en el formato de esa CLI."""
+    pruebas = subprocess.list2cmdline(ui.verificacion(cfg).get("pruebas") or [])
+    si = ["git status*", "git diff*", "git log*", "git show*"] + ([pruebas + "*"] if pruebas else [])
+    no = ["git push*", "git reset*", "git checkout*", "git merge*", "git rebase*"]
+    if cli == "claude":
+        en_claude = lambda xs: [f"{t}({x})" for t in ("Bash", "PowerShell") for x in xs]  # noqa: E731
+        return {"permitidos": en_claude(si), "prohibidos": en_claude(no)}
+    return {"permitidos": si, "prohibidos": no} if cli == "opencode" or cli.startswith("api-") else {}
+
+
+def _agregar_archivo(datos, nombre, cli, conf, copiar_de=""):
+    """Configuración repartida: el ejecutor nuevo es un archivo. Devuelve una línea."""
+    cfg = configuracion.cargar(datos)
+    if cfg["_errores"]:
+        raise ValueError(ui.errores_de_config(cfg))
+    id, lista = configuracion.slug(nombre), cfg["supervisor"]["ejecutores"]
+    ruta = configuracion.ruta_ejecutor(datos, id)
+    previo = configuracion.leer_json(ruta)[0] if os.path.exists(ruta) else {}
+    if previo.get("activo") is False and not copiar_de:  # estaba apartado: vuelve con lo suyo
+        configuracion.escribir(ruta, {**{k: v for k, v in previo.items() if k != "activo"}, **conf, "nombre": nombre})
+        return (f"{nombre} ({cli}) vuelve a estar activo: {len(lista) + 1} ejecutores · conserva los permisos y límites de "
+                f"ajustes/ejecutores/{id}.json")
+    if previo or os.path.exists(ruta) or any(x["nombre"].lower() == nombre.lower() for x in lista):
+        raise ValueError(f"ya hay un ejecutor «{nombre}» (ajustes/ejecutores/{id}.json)")
+    igual = (cfg.get("ejecutores") or {}).get(cli) or {}
+    d = {"nombre": nombre, **({} if conf.get("api") else {"cli": cli}), **conf}
+    d.update({k: igual[k] for k in DE_LA_MISMA_CLI if k in igual and k not in d})
+    if copiar_de:
+        otro = resolver_ejecutor(cfg, copiar_de)
+        fila = next(x for x in lista if x["nombre"] == otro)
+        if (fila["cli"] == "claude") != (cli == "claude"):
+            raise ValueError("los permisos de Claude Code se escriben en otro formato: no se pueden copiar entre ellos")
+        permisos = {k: list(v) for k, v in configuracion.conf_de(cfg, fila["cli"], otro).items()
+                    if k in ("permitidos", "prohibidos")}
+    else:
+        permisos = permisos_minimos(cfg, cli)
+    configuracion.escribir(ruta, {**d, **permisos})
+    return (f"{nombre} ({cli}) agregado: {len(lista) + 1} ejecutores · sus permisos"
+            f"{' (copiados de ' + otro + ')' if copiar_de else ' (los mínimos)' if permisos else ''} y límites están en "
+            f"ajustes/ejecutores/{id}.json")
 
 
 def nombres_sin_ejecutor(cfg):
@@ -169,13 +216,25 @@ def nombres_sin_ejecutor(cfg):
                if n not in hay])
 
 
-def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo="", proveedor=""):
+def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo="", proveedor="", copiar_de=""):
     """Suma un ejecutor al proyecto (otra instancia de una CLI conocida). Rige en segundos, sin detener a nadie."""
     from harness.ejecutores import ejecutor
     path, cfg = _leer_config(datos)
+    repartida = configuracion.repartida(datos)
+    if repartida:
+        cfg = configuracion.cargar(datos)
     if ejecutor.adaptador(cli, cfg) is None:
         raise ValueError(f"no conozco la CLI «{cli}» (hay: {', '.join(ejecutor.clis_disponibles(cfg))}); "
                          "una nueva se declara con «flujo.cmd cli-agregar»")
+    if repartida:
+        igual = (cfg.get("ejecutores") or {}).get(cli) or {}
+        conf = {"api": igual["api"]} if igual.get("api") else {}
+        conf.update({k: v for k, v in (("modelo", modelo or igual.get("modelo")), ("esfuerzo", esfuerzo),
+                                       ("proveedor", proveedor)) if v})
+        return _agregar_archivo(datos, nombre, cli, conf, copiar_de)
+    if copiar_de:
+        raise ValueError("con un solo config.json, los permisos son de cada CLI; «flujo.cmd ordenar-config» los hace de "
+                         "cada ejecutor")
     sup = cfg.setdefault("supervisor", {})
     lista = sup.get("ejecutores") or [{"nombre": n, "cli": c} for n, c in nombres_ejecutores(cfg)]
     if any(x["nombre"].lower() == nombre.lower() for x in lista):
@@ -194,6 +253,24 @@ def agregar_ejecutor(datos, nombre, cli, modelo="", esfuerzo="", proveedor=""):
 
 def quitar_ejecutor(datos, nombre, base=None):
     path, cfg = _leer_config(datos)
+    if configuracion.repartida(datos):
+        lista = configuracion.cargar(datos)["supervisor"]["ejecutores"]
+        e = next((x for x in lista if nombre.lower() in (x["nombre"].lower(), x["id"])), None)
+        if not e:
+            raise ValueError(f"no hay un ejecutor «{nombre}»")
+        if len(lista) == 1:
+            raise ValueError("no se puede quitar el último ejecutor")
+        if base is not None and base.meta(f"slot:{e['nombre']}"):
+            raise ValueError(f"{e['nombre']} está trabajando: se quita cuando quede libre")
+        for x in lista:  # deja de ser respaldo de los demás
+            ruta = configuracion.ruta_ejecutor(datos, x["id"])
+            d = configuracion.leer_json(ruta)[0]
+            if e["id"] in (d.get("respaldo") or []):
+                configuracion.escribir(ruta, {**d, "respaldo": [y for y in d["respaldo"] if y != e["id"]]})
+        ruta = configuracion.ruta_ejecutor(datos, e["id"])
+        configuracion.escribir(ruta, {**configuracion.leer_json(ruta)[0], "activo": False})
+        return (f"{e['nombre']} quitado: quedan {len(lista) - 1} ejecutores. Su archivo sigue en "
+                f"ajustes/ejecutores/{e['id']}.json con «activo»: false; bórralo si ya no lo quieres")
     sup = cfg.setdefault("supervisor", {})
     lista = sup.get("ejecutores") or [{"nombre": n, "cli": c} for n, c in nombres_ejecutores(cfg)]
     resto = [x for x in lista if x["nombre"].lower() != nombre.lower()]
@@ -226,7 +303,7 @@ def agregar_cli(datos, clave, comando, nombre="", modelo="", banner="", exe=""):
     if banner:
         conf["banner"] = banner.upper()
     cfg.setdefault("ejecutores", {})[clave] = conf
-    _guardar_config(path, cfg)
+    _guardar_config(path, {**cfg, "ejecutores": cfg["ejecutores"]})
     return f"CLI «{clave}» declarada ({conf['nombre']}); súmala con «flujo.cmd ejecutor-agregar <nombre> --cli {clave}»"
 
 
@@ -559,6 +636,10 @@ def correr_sin_interfaz():
     if otro:
         print(turno_unico.aviso(otro))
         return 4
+    mal = ui.errores_de_config(ui.load_config())
+    if mal:
+        print(mal)
+        return 5
     base = dbmod.abrir(ui.DATOS)
     ultimo = (base.eventos(0, 1) or [{"id": 0}])[-1]["id"]  # antes de crear el supervisor: se ven sus avisos de arranque
     sup = Supervisor(base=base)
@@ -675,6 +756,7 @@ def main(argv=None):
     ea.add_argument("--cli", required=True)
     ea.add_argument("--modelo", default="")
     ea.add_argument("--esfuerzo", default="")
+    ea.add_argument("--copiar-permisos-de", default="", dest="copiar_de", help="parte de los permisos de otro ejecutor (configuración repartida)")
     eq = sub.add_parser("ejecutor-quitar", help="quita un ejecutor que esté libre")
     eq.add_argument("nombre")
     ca = sub.add_parser("cli-agregar", help="declara una CLI de IA nueva con el adaptador genérico")
@@ -685,6 +767,9 @@ def main(argv=None):
     ca.add_argument("--exe", default="")
     ca.add_argument("--modelo", default="")
     ca.add_argument("--banner", default="")
+    sub.add_parser("ordenar-config", help="reparte config.json: un archivo por ejecutor en ajustes/ (guarda el original)")
+    co = sub.add_parser("config", help="la configuración que rige, y de qué archivo sale cada parte")
+    co.add_argument("ejecutor", nargs="?", default="")
     cl = sub.add_parser("clave", help="MECAI: claves de API: poner (la escribes en tu terminal, sin verse), lista, probar, quitar")
     cl.add_argument("accion", choices=("poner", "lista", "probar", "quitar"))
     cl.add_argument("proveedor", nargs="?", default="")
@@ -694,6 +779,7 @@ def main(argv=None):
     aa.add_argument("--modelo", required=True, help="«flujo.cmd clave probar <proveedor>» los lista")
     aa.add_argument("--nombre", default="")
     aa.add_argument("--esfuerzo", default="")
+    aa.add_argument("--copiar-permisos-de", default="", dest="copiar_de", help="parte de los permisos de otro ejecutor")
     aa.add_argument("--tope-dia", type=int, default=0, help="tokens por día: al llegar, queda fuera hasta mañana")
     aa.add_argument("--url", default="")
     c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
@@ -797,19 +883,25 @@ def main(argv=None):
                 raise ValueError(texto)
             print(texto)
         elif a.cmd == "ejecutor-agregar":
-            print(agregar_ejecutor(ui.DATOS, a.nombre, a.cli, a.modelo, a.esfuerzo))
+            print(agregar_ejecutor(ui.DATOS, a.nombre, a.cli, a.modelo, a.esfuerzo, copiar_de=a.copiar_de))
         elif a.cmd == "ejecutor-quitar":
             print(quitar_ejecutor(ui.DATOS, a.nombre, base))
         elif a.cmd == "cli-agregar":
             import shlex
             print(agregar_cli(ui.DATOS, a.clave, shlex.split(a.comando, posix=os.name != "nt"), a.nombre, a.modelo,
                               a.banner, a.exe))
+        elif a.cmd == "ordenar-config":
+            guardado, escritos = configuracion.ordenar(ui.DATOS)
+            print(f"Configuración repartida y comprobada: rige exactamente lo mismo. Original en {os.path.basename(guardado)}")
+            print("\n".join(f"  {x}" for x in escritos))
+        elif a.cmd == "config":
+            print(configuracion.describir(ui.DATOS, a.ejecutor))
         elif a.cmd == "clave":
             from harness.api import alta
             print(alta.mandar(cfg, a.accion, a.proveedor, a.url))
         elif a.cmd == "api-agregar":
             from harness.api import alta
-            print(alta.agregar_api(ui.DATOS, a.proveedor, a.modelo, a.nombre, a.url, a.esfuerzo, a.tope_dia))
+            print(alta.agregar_api(ui.DATOS, a.proveedor, a.modelo, a.nombre, a.url, a.esfuerzo, a.tope_dia, a.copiar_de))
         elif a.cmd == "reactivar":
             n = resolver_ejecutor(cfg, a.ejecutor)
             confs = (cfg.get("supervisor") or {}).get("ejecutores") or []
@@ -831,7 +923,7 @@ def main(argv=None):
         sys.exit(str(e))
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
                  "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
-                 "leccion-recomendar", "clave", "api-agregar", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
+                 "leccion-recomendar", "clave", "api-agregar", "ordenar-config", "config", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
                  "nota", "archivos", "al-dia", "retener", "soltar", "dependencias"):
         return 0
     elif a.cmd == "cola":

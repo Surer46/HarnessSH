@@ -217,12 +217,12 @@ def instalar(carpeta):
             with open(exclude, "a", encoding="utf-8") as f:
                 f.write(("" if actual.endswith("\n") or not actual else "\n") + "/.claude/settings.local.json\n")
             excluido = " y quedó fuera de git (.git/info/exclude)"
-    cfg_path = os.path.join(ui.DATOS, "config.json")
-    with open(cfg_path, encoding="utf-8") as f:
-        cfg = json.load(f)
+    from harness.comun import configuracion
+    cfg = configuracion.secciones(ui.DATOS)
+    if cfg["_errores"]:
+        raise ValueError(ui.errores_de_config(cfg))
     cfg["orquestador"] = {"carpeta": carpeta}
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    configuracion.guardar_secciones(ui.DATOS, cfg)
     return f"Hook del orquestador en {path}{excluido}. Rige desde el próximo turno de esa sesión."
 
 

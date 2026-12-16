@@ -810,7 +810,7 @@ class Confirmar(ModalScreen):
 # ----------------------------------------------------------------------------------------------- aplicación
 
 class FlujoApp(App):
-    TITLE = "flujo"
+    TITLE = "HiveAI"
     CSS = """
     /* Paneles: fondo apenas más claro que la pantalla y una barra de acento a la izquierda; sin recuadros. */
     $fondo: #0B1220;
@@ -1205,7 +1205,7 @@ class FlujoApp(App):
         sube = estilo.pinta("tenue", f"   ↑ publica en {pub['remoto']}/{pub['rama']}") if pub["activo"] else ""
         if sup.rol == "satelite":
             sube = estilo.pinta("tenue", f"   satélite «{sup.mi_nombre}» · revisa GitHub cada {sup.intervalo:.0f} s")
-        izq = (f"{estilo.pinta('marca', '▌')} {estilo.pinta('texto', 'FLUJO')} "
+        izq = (f"{estilo.pinta('marca', '▌')} {estilo.pinta('texto', 'HiveAI')} "
                f"{estilo.pinta('tenue', '· ' + self.sup.cfg.get('proyecto', ''))}   {est}{sube}")
         der = estilo.pinta("tenue", f"{tokens}   {time.strftime('%H:%M:%S')}")
         ancho = max(20, self.size.width - 2)
@@ -1217,12 +1217,12 @@ class FlujoApp(App):
         # Banner con el brillo de entrada (una pasada), después fijo.
         ancho = panel.size.width or self.size.width
         if t < self.banner_hasta or self._cache.get("banner_ancho") != ancho:
-            escala = estilo.escala_banner("FLUJO", ancho)
-            w = estilo.ancho_banner("FLUJO", escala or 1)
+            escala = estilo.escala_banner("HIVEAI", ancho)
+            w = estilo.ancho_banner("HIVEAI", escala or 1)
             k = (t - self.t0) / max(0.01, self.banner_hasta - self.t0)
             banda = -8 + (w + 16) * k if t < self.banner_hasta else None
-            filas = estilo.banner_adaptativo("FLUJO", ancho, banda, self.sup.cfg)
-            sub = estilo.subtitulo_banner("FLUJO", self.sup.cfg)
+            filas = estilo.banner_adaptativo("HIVEAI", ancho, banda, self.sup.cfg)
+            sub = estilo.subtitulo_banner("HIVEAI", self.sup.cfg)
             panel.query_one("#banner", Static).update(
                 ansi("\n".join("  " + x for x in filas) + ("\n\n  " + sub if len(filas) > 1 else "\n  " + sub)))
             self._cache["banner_ancho"] = ancho if t >= self.banner_hasta else None
@@ -1742,6 +1742,10 @@ def main(argv=None):
     ui.load_config()
     if "--autoprueba" in argv:
         sys.exit(autoprueba())
+    mal = ui.errores_de_config(ui.load_config())
+    if mal:
+        print(mal)
+        sys.exit(5)
     from harness.nucleo import turno_unico
     otro = turno_unico.tomar(ui.DATOS)
     if otro:
