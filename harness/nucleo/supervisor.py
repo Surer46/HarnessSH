@@ -664,6 +664,39 @@ class Supervisor:
             raise EsperaPublicacion(dep, detalle)
         self._ev("bloqueo", f"{tarea['id']}: {detalle}; nace sin lo último publicado", tarea["id"])
 
+    def _preparar_commit(self, wt, del_ejecutor):
+        """Prepara (git add) lo que va en el commit de la tarea: lo seguido y lo que creó el ejecutor. Devuelve qué quedaría
+        fuera, o "". Sin `del_ejecutor` (el supervisor se reinició a mitad), todo.
+        «git add -A -- <rutas>» no agrega ninguna si una sola ya no existe: los borrados van con «add -u» y aquí solo lo que
+        está en el disco. Antes se le pasaba todo y se ignoraba su error: una tarea que borraba y creaba archivos quedaba en
+        verde sin los nuevos (SXGPC T065, 2026-12-16)."""
+        r = self._git(wt, "add", "-A" if del_ejecutor is None else "-u", check=False)
+        error = r.stderr.strip() if r.returncode else ""
+        lista = sorted(x for x in del_ejecutor or () if os.path.lexists(os.path.join(wt, x)))
+        for i in range(0, len(lista), 100):
+            r = self._git(wt, "--literal-pathspecs", "add", "-A", "--", *lista[i:i + 100], check=False)
+            error = error or (r.stderr.strip() if r.returncode else "")
+        # La comprobación no depende de que git haya avisado: nada de la tarea puede seguir fuera.
+        fuera = {x for x in self._git(wt, "ls-files", "--others", "--exclude-standard", "-z", check=False).stdout.split("\0") if x}
+        if del_ejecutor is not None:
+            fuera &= del_ejecutor
+        fuera |= {x for x in self._git(wt, "diff", "--name-only", "--ignore-submodules=dirty", "-z", check=False).stdout.split("\0")
+                  if x}
+        if not fuera and not error:
+            return ""
+        nombres = ", ".join(sorted(fuera)[:8]) + (f" y {len(fuera) - 8} más" if len(fuera) > 8 else "")
+        return " · ".join(x for x in (f"fuera: {nombres}" if fuera else "", " ".join(error.split())[:200]) if x)
+
+    def _commit_provisional(self, wt, mensaje):
+        """Todo lo que haya en el worktree, a un commit de su rama. Devuelve el error, o "": quien lo llama no puede limpiar ni
+        soltar el worktree si algo no se guardó."""
+        r = self._git(wt, "add", "-A", check=False)
+        if not r.returncode:
+            if self._git(wt, "diff", "--cached", "--quiet", check=False).returncode == 0:
+                return ""  # no había nada
+            r = self._git(wt, *self._identidad(wt), "commit", "-q", "--no-verify", "-m", mensaje, check=False)
+        return " ".join((r.stderr or r.stdout).split())[:200] or "git falló" if r.returncode else ""
+
     def _guardar_lo_de_otra(self, wt, rama):
         """Antes de limpiar el worktree para otra tarea: si la anterior sigue abierta (falló y espera su reintento) y
         dejó cambios sin commit, van a un commit provisional en su rama. Sin esto, el reintento empezaba de cero."""
@@ -672,11 +705,9 @@ class Supervisor:
         t = self.db.tarea(rama.split("/", 1)[1])
         if not t or t["estado"] not in ("pendiente", "bloqueada", "fallida") or not self._estado_arbol(wt)[0]:
             return
-        self._git(wt, "add", "-A", check=False)
-        r = self._git(wt, *self._identidad(wt), "commit", "-q", "--no-verify", "-m",
-                      f"WIP {t['id']}: avance sin terminar, guardado antes de cambiar de tarea", check=False)
-        if r.returncode:
-            raise RuntimeError(f"no se pudo guardar el avance de {t['id']}: {(r.stderr or r.stdout).strip()[:200]}")
+        error = self._commit_provisional(wt, f"WIP {t['id']}: avance sin terminar, guardado antes de cambiar de tarea")
+        if error:
+            raise RuntimeError(f"no se pudo guardar el avance de {t['id']}: {error}")
         self._ev("avance", f"{t['id']}: su avance sin terminar queda en {rama} (commit provisional)", t["id"])
 
     def _avance(self, wt, tid):
@@ -709,9 +740,10 @@ class Supervisor:
             elif linea.strip() == f"branch refs/heads/{rama}" and actual:
                 if os.path.normcase(os.path.abspath(actual)) == os.path.normcase(os.path.abspath(wt_nuevo)):
                     continue
-                self._git(actual, "add", "-A", check=False)
-                self._git(actual, *self._identidad(actual), "commit", "-q", "-m",
-                          f"WIP {rama.split('/')[-1]}: avance que quedó en {os.path.basename(actual)}", check=False)
+                error = self._commit_provisional(
+                    actual, f"WIP {rama.split('/')[-1]}: avance que quedó en {os.path.basename(actual)}")
+                if error:
+                    raise RuntimeError(f"no se pudo guardar el avance de {rama} que está en {actual}: {error}")
                 self._git(actual, "checkout", "-q", "--detach", check=False)
 
     def _componer_prompt(self, s, tarea, n, wt=""):
@@ -1418,16 +1450,20 @@ class Supervisor:
             _, nuevas = self._estado_arbol(s.worktree)
             sobrantes = sorted(nuevas - del_ejecutor)
             for i in range(0, len(sobrantes), 100):
-                self._git(s.worktree, "clean", "-qfd", "--", *sobrantes[i:i + 100], check=False)
+                self._git(s.worktree, "--literal-pathspecs", "clean", "-qfd", "--", *sobrantes[i:i + 100], check=False)
         if s.verif.returncode == 0 and est.get("ok", True):
             tid = s.tarea["id"]
-            if del_ejecutor is None:  # sin la foto previa (p. ej. el supervisor se reinició a mitad): todo
-                self._git(s.worktree, "add", "-A")
-            else:
-                self._git(s.worktree, "add", "-u", check=False)  # lo seguido, también lo que tocaron los arreglos
-                lista = sorted(del_ejecutor)
-                for i in range(0, len(lista), 100):
-                    self._git(s.worktree, "add", "-A", "--", *lista[i:i + 100], check=False)
+            falta = self._preparar_commit(s.worktree, del_ejecutor)
+            if falta:
+                # Las pruebas pasaron con archivos que no entrarían en la rama: darla por buena sería aceptar otra cosa.
+                t = self.db.tarea(tid)
+                self.db.poner_meta(f"solo_verificar:{tid}", "1")
+                self.db.actualizar(tid, estado="bloqueada", asignada=None, nota=f"commit incompleto, no se hizo: {falta}",
+                                   max_intentos=(t.get("max_intentos") or self.max_intentos) + 1)
+                self._ev("bloqueo", f"{tid}: las pruebas pasaron, pero el commit quedaría incompleto ({falta}). El trabajo sigue en "
+                                    f"{s.worktree}; «flujo.cmd reintentar {tid}» lo vuelve a intentar sin gastar IA", tid, s.nombre)
+                self._liberar(s)
+                return
             nada = not self._git(s.worktree, "status", "--porcelain", check=False).stdout.strip()
             r = subprocess.CompletedProcess([], 0, "", "") if nada else self._git(
                 s.worktree, *self._identidad(s.worktree), "commit", "-q", "-m",
@@ -1563,9 +1599,11 @@ class Supervisor:
     def _guardar_avance(self, s, por):
         """El avance queda en la rama de la tarea (commit provisional) y la rama se suelta de este worktree, para
         que otro ejecutor la tome desde ahí."""
-        self._git(s.worktree, "add", "-A", check=False)
-        self._git(s.worktree, *self._identidad(s.worktree), "commit", "-q", "-m",
-                  f"WIP {s.tarea['id']}: avance de {s.nombre} {por}", check=False)
+        error = self._commit_provisional(s.worktree, f"WIP {s.tarea['id']}: avance de {s.nombre} {por}")
+        if error:  # la rama se queda en este worktree, con los archivos: quien la tome lo intenta de nuevo o lo dice
+            self._ev("error", f"{s.tarea['id']}: no se pudo guardar el avance de {s.nombre} ({error}); sigue en {s.worktree}",
+                     s.tarea["id"], s.nombre)
+            return
         self._git(s.worktree, "checkout", "-q", "--detach", check=False)
 
     def reasignar(self, tid, ejecutor=None, motivo="emergencia"):

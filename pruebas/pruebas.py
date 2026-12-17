@@ -1566,6 +1566,63 @@ asyncio.run(main())
             shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_el_commit_lleva_todo_lo_de_la_tarea():
+    """Una tarea que borra un archivo seguido y crea otro: los dos van en la rama (antes, los nuevos quedaban fuera sin
+    aviso). Si algo no puede entrar, no pasa a «por revisar»: se dice qué falta y, al reintentar, no gasta IA."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        from harness.nucleo.supervisor import Supervisor
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [
+            ("Uno", "FALSO: borra viejo.txt\nFALSO: edita nuevo/a [1] ñ.md", ["nuevo/", "viejo.txt"])])
+        git = lambda *a: subprocess.run(["git", "-C", repo, "-c", "core.quotepath=off", "-c", "user.name=p", "-c",  # noqa: E731
+                                         "user.email=p@p", *a], capture_output=True, text=True, encoding="utf-8")
+        open(os.path.join(repo, "viejo.txt"), "w").write("x\n")
+        git("add", "-A")
+        git("commit", "-qm", "viejo")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        assert leer_base(base, "SELECT * FROM tareas")[0]["estado"] == "por_revisar", out[-1500:]
+        cambios = git("diff", "--name-status", "main...tarea/T001").stdout.split("\n")
+        assert "D\tviejo.txt" in cambios and "A\tnuevo/a [1] ñ.md" in cambios, cambios
+        # Un archivo que git no puede leer (lo tiene tomado otro programa): nada de medias tintas.
+        b = dbmod.abrir(base)
+        sup = Supervisor(datos=base, cfg=json.load(open(os.path.join(base, "config.json"), encoding="utf-8")), base=b)
+        wt = os.path.join(base, "wt", "falso-a")
+        for n in ("bueno.txt", "tomado.txt"):
+            open(os.path.join(wt, n), "w").write("x\n")
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.CreateFileW.restype = ctypes.c_void_p
+        h = k.CreateFileW(os.path.join(wt, "tomado.txt"), 0x80000000, 0, None, 3, 0, None)  # sin compartir
+        try:
+            falta = sup._preparar_commit(wt, {"bueno.txt", "tomado.txt", "borrado-antes.txt"})
+            assert "tomado.txt" in falta, falta
+            assert sup._commit_provisional(wt, "WIP")  # tampoco un avance se da por guardado
+        finally:
+            k.CloseHandle(ctypes.c_void_p(h))
+        assert sup._preparar_commit(wt, {"bueno.txt", "tomado.txt"}) == "" and sup._commit_provisional(wt, "WIP") == ""
+        assert sup._commit_provisional(wt, "WIP") == ""  # sin nada que guardar no es un error
+        # El mismo caso en el ciclo: bloqueada con el motivo, y el reintento solo verifica.
+        b.cerrar()
+        open(os.path.join(base, "romper.py"), "w", encoding="utf-8").write(
+            "import sys\nsys.path.insert(0, '.')\nfrom harness.nucleo import supervisor as s\n"
+            "s.Supervisor._preparar_commit = lambda *a: 'fuera: b/dos.md'\ns.main(['correr'])\n")
+        open(os.path.join(base, "entrada", "b.md"), "w", encoding="utf-8").write(
+            "# Dos\n- Archivos: b/\n```text\nFALSO: edita b/dos.md\n```\n")
+        cod, out = correr(base, "romper.py", timeout=120)
+        t = leer_base(base, "SELECT * FROM tareas WHERE id='T002'")[0]
+        assert t["estado"] == "bloqueada" and "fuera: b/dos.md" in t["nota"], (t, out[-1500:])
+        correr(base, "supervisor.py", "reintentar", "T002", "ya está libre")
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        it = leer_base(base, "SELECT * FROM intentos WHERE tarea='T002' ORDER BY id")
+        assert leer_base(base, "SELECT * FROM tareas WHERE id='T002'")[0]["estado"] == "por_revisar", out[-1500:]
+        assert len(it) == 2 and not it[1]["log"] and "b/dos.md" in git("ls-tree", "-r", "--name-only", "tarea/T002").stdout, it
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def prueba_comandos_colgados_repetidos_pasan_a_otro():
     """Un límite corto para los comandos que coinciden con un patrón, y al segundo cuelgue el turno termina: la tarea pasa a
     otro con el avance y sabiendo qué se colgó. Con un solo cuelgue, el turno sigue."""

@@ -18,6 +18,7 @@ Instrucciones dentro del prompt (un renglón cada una, opcionales):
   FALSO: no-arranca       falla al instante, sin consumo ni cambios (como un modelo que ya no existe)
   FALSO: imagenes <n>     lee n imágenes (para probar la muestra máxima)
   FALSO: leccion <texto>  propone esa lección en su entrega
+  FALSO: borra <ruta>     borra ese archivo, además de editar
   FALSO: cuelga <n> [nombre]   lanza n comandos que no terminan, uno tras otro (para el guardián)
   FALSO: lento <n> [nombre]   tras la primera edición espera n segundos de verdad (aunque FLUJO_FALSO_VEL sea 0);
                           con nombre, solo ese ejecutor
@@ -88,6 +89,8 @@ def main():
 
     destino = ins.get("edita") or os.path.join("falso", f"{tarea}.md")
     roto = ins.get("rompe")
+    if ins.get("borra"):
+        os.remove(ins["borra"])
     quieto = "no-edita" in ins and (ins["no-edita"] or os.environ.get("FLUJO_EJECUTOR", "")).lower() \
         == os.environ.get("FLUJO_EJECUTOR", "").lower()
     for i, ruta in enumerate([] if quieto else [destino] + ([roto] if roto else [])):
