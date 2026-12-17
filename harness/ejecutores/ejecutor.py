@@ -358,32 +358,61 @@ def footer(ok, status, code, duration, tools, usage, resp_rel, diff=None, negado
 def nuevo_acc(conv=""):
     return {"conv_id": conv, "status": "SIN_RESULTADO", "response": "", "usage": {}, "duration": 0.0, "tools": 0,
             "diff": {}, "snap": {}, "edits": {}, "descs": {}, "negados": [], "base": {}, "fondo": {},
-            "comandos": {}, "en_fondo": {}, "cortados": []}
+            "comandos": {}, "en_fondo": {}, "cortados": [], "colgados": []}
 
 
-# Guardián de comandos colgados («limites.max_min_comando» de config.json; 0 = sin límite). Un comando de shell del
-# ejecutor que pasa ese tiempo (un Godot que nunca cierra, SXGPC 2026-12) se corta solo: la CLI recibe el error y sigue
-# su turno. Si no se puede cortar solo el comando, se detiene el turno entero con el motivo.
-MAX_MIN_COMANDO = 10
+# Guardián de comandos colgados («limites.max_min_comando» de config.json y sus patrones; 0 = sin límite). Un comando de
+# shell del ejecutor que pasa ese tiempo (un Godot que nunca cierra, SXGPC 2026-12) se corta solo: la CLI recibe el error y
+# sigue su turno. Si no se puede cortar solo el comando, se detiene el turno entero con el motivo. Al segundo
+# («limites.max_cuelgues») también: quien repite un guion que se cuelga gasta el turno esperando (SXGPC 2026-12-16: cinco
+# cortes, 50 minutos).
 QUIEN = os.environ.get("FLUJO_EJECUTOR", "")  # el ejecutor de este turno: lo suyo va antes que lo general
+MAX_CUELGUES = 2
+_cfg_viva = {}
+
+
+def _configuracion_viva():
+    """Si el usuario cambia un límite a mitad del turno, rige también para lo que ya corre. A medio guardar, la anterior."""
+    global _cfg_viva
+    cfg = configuracion.cargar(ui.DATOS)
+    if not cfg["_errores"] or not _cfg_viva:
+        _cfg_viva = cfg
+    return _cfg_viva
+
+
+def max_cuelgues(cfg):
+    v = (cfg.get("limites") or {}).get("max_cuelgues")
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else MAX_CUELGUES
+
+
+def _otro_cuelgue(acc, scr, cfg, motivo):
+    """Anota un comando colgado. True si ya son demasiados y se detiene el turno."""
+    acc["colgados"].append(motivo)
+    tope = max_cuelgues(cfg)
+    if not tope or len(acc["colgados"]) < tope:
+        return False
+    acc["detener"] = acc["por_cuelgues"] = f"{len(acc['colgados'])} comandos colgados en el mismo turno"
+    scr.set("comando", f"Deteniendo: {acc['detener']}")
+    ui.matar_arbol(acc["proc"])
+    return True
 
 
 def vigilar_comandos(acc, scr):
-    global MAX_MIN_COMANDO
-    if acc["comandos"] or acc["en_fondo"]:  # si el usuario lo cambia a mitad del turno, rige también para lo que ya corre
-        MAX_MIN_COMANDO = tiempos.vivo("limites.max_min_comando", MAX_MIN_COMANDO, QUIEN)
-    if not MAX_MIN_COMANDO or "proc" not in acc:
+    if "proc" not in acc or not (acc["comandos"] or acc["en_fondo"]):
         return
-    ahora = time.time()
+    cfg, ahora = _configuracion_viva(), time.time()
     for cid, (inicio, desc) in list(acc["comandos"].items()):
-        if ahora - inicio < MAX_MIN_COMANDO * 60:
+        limite = tiempos.limite_comando(cfg, QUIEN, desc)
+        if not limite or ahora - inicio < limite * 60:
             continue
         acc["comandos"].pop(cid, None)
-        motivo = f"comando colgado más de {MAX_MIN_COMANDO:g} min: {fit(desc, 80)}"
+        motivo = f"comando colgado más de {limite:g} min: {fit(desc, 200)}"
         acc["cortados"].append(motivo)
         # Desde 2 s antes del anuncio (algunas CLIs lanzan el comando antes de anunciarlo), pero nunca antes del primer
         # evento de la CLI: la CLI ya existía entonces, así que no se corta a sí misma.
         desde = max(inicio - 2, acc.get("t_primer_evento") or inicio)
+        if _otro_cuelgue(acc, scr, cfg, motivo):
+            return
         if ui.matar_lanzados_desde(acc["proc"], desde):
             scr.line(f"  {ui.c('aviso')}⏹ Cortado{R}  {ui.c('texto')}{motivo}{R}")
         else:
@@ -392,8 +421,11 @@ def vigilar_comandos(acc, scr):
             ui.matar_arbol(acc["proc"])
             return
     for cid, (inicio, desc, pid) in list(acc["en_fondo"].items()):
-        if ahora - inicio >= MAX_MIN_COMANDO * 60:
-            cortar_en_fondo(acc, scr, cid, f"comando en segundo plano más de {MAX_MIN_COMANDO:g} min: {fit(desc, 80)}")
+        limite = tiempos.limite_comando(cfg, QUIEN, desc)
+        if limite and ahora - inicio >= limite * 60:
+            motivo = f"comando en segundo plano más de {limite:g} min: {fit(desc, 200)}"
+            if cortar_en_fondo(acc, scr, cid, motivo) and _otro_cuelgue(acc, scr, cfg, motivo):
+                return
 
 
 def cortar_en_fondo(acc, scr, cid, motivo):
@@ -403,6 +435,8 @@ def cortar_en_fondo(acc, scr, cid, motivo):
     if ui.matar_pid(pid, inicio):
         acc["cortados"].append(motivo)
         scr.line(f"  {ui.c('aviso')}⏹ Cortado{R}  {ui.c('texto')}{motivo}{R}")
+        return True
+    return False
 
 
 # ----------------------------------------------------------------------------------------------- medición de cambios
@@ -727,8 +761,6 @@ def main():
     args = ap.parse_args()
     adaptadores.LIMITE_IMAGENES = int((cfg.get("limites") or {}).get("imagenes_por_turno",
                                                                       adaptadores.LIMITE_IMAGENES) or 0)
-    global MAX_MIN_COMANDO
-    MAX_MIN_COMANDO = tiempos.tiempo(cfg, "limites.max_min_comando", QUIEN)
     repo = os.path.abspath(args.repo) if args.repo else cfg.get("repo", "")
     REPO_PREFIX = repo
     ui.init_terminal()
@@ -879,7 +911,7 @@ def main():
                    "exit_code": proc.returncode, "respuesta": resp_path, "log": raw_path,
                    "cambios": cambios if cambios is not None else
                    {k: {"añadidas": v[0], "quitadas": v[1]} for k, v in acc["diff"].items()},
-                   "negados": acc["negados"], "comandos_cortados": acc["cortados"], "uso_reportado": bool(usage),
+                   "negados": acc["negados"], "comandos_cortados": acc["cortados"], "por_cuelgues": acc.get("por_cuelgues", ""), "uso_reportado": bool(usage),
                    "fin": datetime.datetime.now().isoformat(timespec="seconds")}, f, ensure_ascii=False, indent=2)
     # El latido se borra recién con el resultado escrito: quien siga este turno por archivos (un supervisor que se
     # reinició) nunca ve un momento sin latido ni resultado (antes lo daba por muerto mientras se medían los cambios).

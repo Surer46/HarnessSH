@@ -3,6 +3,7 @@
 Cada clave es «sección.nombre» de config.json. Un valor que no sirve (texto, negativo) no detiene a nadie: rige el de
 por omisión y «flujo.cmd revisar» lo marca. Los cambios rigen sin cerrar nada, también para lo que ya está corriendo.
 """
+import fnmatch
 import math
 
 from harness.comun import configuracion, ui
@@ -61,6 +62,34 @@ def vivo(clave, anterior, nombre=""):
     return anterior if cfg["_errores"] else tiempo(cfg, clave, nombre)
 
 
+# ----------------------------------------------------------------------------------------------- por comando
+# «limites.max_min_comando_patron»: {"*correr_pruebas*": 10, "*godot*": 2}. Un guion suelto que no cierra no merece la misma
+# espera que la batería completa. Rige el primero que coincide; si ninguno, max_min_comando. Un ejecutor puede tener los suyos
+# en su archivo, y van antes que los generales.
+PATRONES = "max_min_comando_patron"
+
+
+def _patron_valido(p, v):
+    return bool(str(p).strip()) and valido("limites.max_min_comando", v)
+
+
+def _patrones(cfg, nombre):
+    e = next((x for x in (cfg.get("supervisor") or {}).get("ejecutores") or [] if nombre and x.get("nombre") == nombre), {})
+    out = []
+    for d in ((e.get("conf") or {}).get(PATRONES), (cfg.get("limites") or {}).get(PATRONES)):
+        out += [(p, v) for p, v in d.items() if _patron_valido(p, v)] if isinstance(d, dict) else []
+    return out
+
+
+def limite_comando(cfg, nombre, comando):
+    """Minutos que puede durar ese comando de ese ejecutor; 0 = sin límite."""
+    texto = " ".join(str(comando).split()).lower()
+    for p, v in _patrones(cfg, nombre):
+        if fnmatch.fnmatchcase(texto, " ".join(p.split()).lower().replace("[", "[[]")):
+            return v
+    return tiempo(cfg, "limites.max_min_comando", nombre)
+
+
 def plazo_satelite(cfg):
     """Minutos que se espera la respuesta de un satélite; 0 = sin límite."""
     propio = tiempo(cfg, "coordinacion.max_min_respuesta")
@@ -73,6 +102,12 @@ def malos(cfg):
     for e in (cfg.get("supervisor") or {}).get("ejecutores") or []:
         out += [(f"{e['nombre']}: {campo}", (e.get("conf") or {})[campo]) for campo, k in configuracion.LIMITES_PROPIOS.items()
                 if campo in (e.get("conf") or {}) and not valido(k, e["conf"][campo])]
+    for donde, d in [("limites", (cfg.get("limites") or {}).get(PATRONES))] + [
+            (e["nombre"], (e.get("conf") or {}).get(PATRONES)) for e in (cfg.get("supervisor") or {}).get("ejecutores") or []]:
+        if d is not None and not isinstance(d, dict):
+            out.append((f"{donde}.{PATRONES}", d))
+        out += [(f"{donde}.{PATRONES} «{p}»", v) for p, v in (d.items() if isinstance(d, dict) else ())
+                if not _patron_valido(p, v)]
     return out
 
 
@@ -86,4 +121,6 @@ def lista(cfg):
             p = _propio(cfg, clave, e["nombre"])
             if valido(clave, p):
                 out.append(f"  {e['nombre']}: {f'{p:g} {unidad}' if p else 'sin límite'}")
+        if clave == "limites.max_min_comando":
+            out += [f"  si coincide con «{p}»: {f'{v:g} min' if v else 'sin límite'}" for p, v in _patrones(cfg, "")]
     return out

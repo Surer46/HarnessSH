@@ -18,7 +18,8 @@ from harness.nucleo import db as dbmod
 from harness.nucleo import satelites as sat
 from harness.nucleo.lecciones import decidir_leccion, describir, listar_lecciones, recomendar_leccion
 from harness.nucleo.supervisor import DUDA, SIN_TURNO, Supervisor
-from harness.nucleo.tareas import encolar, leer_tarea_md, nombres_ejecutores, resolver_ejecutor
+from harness.nucleo.tareas import (aviso_de_tope, encolar, gasto_de_tarea, leer_tarea_md, nombres_ejecutores, pasada_de_tope,
+                                   resolver_ejecutor, tope_de_tarea)
 
 
 # ----------------------------------------------------------------------------------------------- pendientes
@@ -47,6 +48,9 @@ def pendientes(base, cfg, datos):
                    "<tarea> \"respuesta\"»")
         for t in bloqueadas:
             out.append(f"  {t['id']}  {t['titulo']}  ·  {(t.get('nota') or '').splitlines()[0][:400] if t.get('nota') else ''}")
+    for t, _, tope in tanda.cerca_del_tope(base, cfg):
+        que = f"al llegar a {tope:,} tokens se detiene".replace(",", " ")
+        out.append(f"CERCA DE SU TOPE: {t['id']} ({t.get('asignada') or t.get('ejecutor') or 'sin ejecutor'}); {que}")
     fila = fila_de_publicacion(base)
     if fila:
         out.append("PUBLICÁNDOSE: " + ", ".join(f"{t} (desde {time.strftime('%H:%M', time.localtime(d))})"
@@ -463,7 +467,8 @@ def aviso_si_no_corre(base):
     return " · el supervisor no está corriendo: ábrelo («flujo.cmd») o «flujo.cmd correr» en segundo plano"
 
 
-def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intentos=0, desde_cero=False):
+def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intentos=0, desde_cero=False,
+               ampliar=0, permiso=""):
     """Devuelve a la cola una tarea bloqueada o fallida con intentos nuevos: el error fue del orquestador (un prompt
     equivocado, una dependencia, la configuración), no del ejecutor. Con `prompt`, el corregido reemplaza al anterior;
     con `desde_cero`, se descarta lo que dejaron los intentos anteriores. El orquestador tiene un tope por tarea
@@ -478,6 +483,10 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
                          "(una por revisar se corrige con «veredicto <tarea> corrige»)")
     if not motivo.strip():
         raise ValueError("el reintento necesita el motivo: qué estaba mal y qué se corrigió")
+    if ampliar and (ampliar < 0 or not permiso.strip()):
+        raise ValueError("ampliar el tope de una tarea lo decide el usuario: agrega --permiso \"lo que dijo\" (queda en la auditoría)")
+    if pasada_de_tope(base, cfg, tid) and not ampliar:
+        raise ValueError(aviso_de_tope(base, cfg, tid))
     limites = cfg.get("limites") or {}
     hechos = int(base.meta(f"reintentos:{tid}") or 0)
     tope = int(limites.get("reintentos_orquestador", 2) or 0)
@@ -486,6 +495,11 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
     if quien == "orquestador" and tope and hechos >= tope and not respuesta:
         raise ValueError(f"{tid} ya se reintentó {hechos} veces por el orquestador (tope "
                          "limites.reintentos_orquestador): ahora decide el usuario (tecla r en la interfaz)")
+    ampliada = ""
+    if ampliar and tope_de_tarea(base, cfg, tid):
+        nuevo_tope = max(gasto_de_tarea(base, tid), tope_de_tarea(base, cfg, tid)) + ampliar
+        base.poner_meta(f"tope_tarea:{tid}", nuevo_tope)
+        ampliada = f" · tope de esta tarea ampliado a {nuevo_tope:,} tokens ({permiso.strip()})".replace(",", " ")
     sup_cfg = cfg.get("supervisor") or {}
     nuevos = intentos or int(sup_cfg.get("max_intentos", 3))
     repo = os.path.abspath(cfg.get("repo") or ".")
@@ -519,11 +533,19 @@ def reintentar(base, cfg, tid, motivo, quien="orquestador", prompt=None, intento
     if not os.path.exists(path):
         path = auditoria.escribir(base, t, repo, rama_base)
     detalle = motivo + (" · prompt corregido" if prompt else "") + (" · desde cero" if desde_cero else "") \
-        + f" · {nuevos} intento(s) nuevo(s)"
+        + f" · {nuevos} intento(s) nuevo(s)" + ampliada
     auditoria.poner_veredicto(path, "reintenta", detalle, quien)
     auditoria.escribir(base, base.tarea(tid), repo, rama_base)
     base.evento("tarea", f"{tid}: vuelve a la cola ({quien}): {detalle}{levantada}", tid)
-    return f"{tid} vuelve a la cola con {nuevos} intento(s) nuevo(s) · motivo: {_medida(motivo)}{levantada}" + aviso_si_no_corre(base)
+    return f"{tid} vuelve a la cola con {nuevos} intento(s) nuevo(s) · motivo: {_medida(motivo)}{levantada}" + ampliada \
+        + _margen(base, cfg, tid) + aviso_si_no_corre(base)
+
+
+def _margen(base, cfg, tid):
+    """« · le quedan 120 000 tokens de su tope», si ya gastó más de la mitad."""
+    tope = tope_de_tarea(base, cfg, tid)
+    queda = tope - gasto_de_tarea(base, tid) if tope else 0
+    return f" · OJO: le quedan {queda:,} tokens de su tope de {tope:,}".replace(",", " ") if tope and queda < tope / 2 else ""
 
 
 def retener(base, tid, motivo):
@@ -842,6 +864,9 @@ def main(argv=None):
     ri.add_argument("motivo", nargs="?", help="qué estaba mal y qué se corrigió (queda en la auditoría)")
     ri.add_argument("--prompt", help="archivo con el prompt corregido (un .md de entrada con su bloque text, o texto)")
     ri.add_argument("--intentos", type=int, default=0, help="intentos nuevos (por omisión, supervisor.max_intentos)")
+    ri.add_argument("--ampliar-tope", type=int, default=0, metavar="TOKENS",
+                    help="más tokens para ESTA tarea; solo si el usuario lo permitió")
+    ri.add_argument("--permiso", default="", help="con --ampliar-tope: lo que dijo el usuario (queda en la auditoría)")
     ri.add_argument("--desde-cero", action="store_true", help="descarta lo que dejaron los intentos anteriores")
     rt = sub.add_parser("retener", help="deja una tarea en la cola sin lanzarla, con el motivo a la vista")
     rt.add_argument("tarea")
@@ -944,6 +969,8 @@ def main(argv=None):
             else:
                 if t["estado"] in ("por_revisar", "aceptada", "cancelada"):
                     raise ValueError(f"{a.tarea} ya está {t['estado'].replace('_', ' ')}")
+                if t["tipo"] == "ia" and pasada_de_tope(base, cfg, a.tarea):
+                    raise ValueError(aviso_de_tope(base, cfg, a.tarea))
                 base.actualizar(a.tarea, ejecutor=nuevo,
                                 **({"estado": "pendiente"} if t["estado"] in ("bloqueada", "fallida") else {}))
                 base.evento("emergencia", f"{a.tarea} reasignada a {nuevo or 'cualquier ejecutor'} ({a.motivo})",
@@ -1002,7 +1029,7 @@ def main(argv=None):
                     texto = f.read()
                 prompt = leer_tarea_md(texto).get("descripcion") or texto.strip()
             print(reintentar(base, cfg, a.tarea, a.motivo, prompt=prompt, intentos=a.intentos,
-                             desde_cero=a.desde_cero))
+                             desde_cero=a.desde_cero, ampliar=a.ampliar_tope, permiso=a.permiso))
         elif a.cmd == "retener":
             print(retener(base, a.tarea, a.motivo))
         elif a.cmd == "soltar":

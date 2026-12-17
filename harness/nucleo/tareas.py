@@ -151,6 +151,32 @@ def encolar(base, cfg, t, max_intentos=3, id=None):
                         esfuerzo=t.get("esfuerzo"), depende=depende, ronda=t.get("ronda"))
 
 
+def tope_de_tarea(base, cfg, tid):
+    """El tope de tokens de esa tarea: el suyo si el usuario se lo amplió, o el general. 0 = sin tope."""
+    general = (cfg.get("limites") or {}).get("tokens_por_tarea", 500000) or 0
+    propio = int(base.meta(f"tope_tarea:{tid}") or 0)
+    return max(general, propio) if general else 0
+
+
+def gasto_de_tarea(base, tid):
+    return sum(i["total"] or 0 for i in base.intentos(tid))
+
+
+def pasada_de_tope(base, cfg, tid):
+    """Por qué esa tarea ya no puede tener otro turno de IA, o "". Una que solo espera sus pruebas no gasta."""
+    tope = tope_de_tarea(base, cfg, tid)
+    gasto = gasto_de_tarea(base, tid) if tope else 0
+    if not tope or gasto < tope or base.meta(f"solo_verificar:{tid}"):
+        return ""
+    return f"{tid} ya gastó {gasto:,} de los {tope:,} tokens de su tope".replace(",", " ")
+
+
+def aviso_de_tope(base, cfg, tid):
+    return (f"{pasada_de_tope(base, cfg, tid)}: volver a lanzarla la bloquearía otra vez. Opciones: descartarla y abrir una más "
+            f"corta, o ampliar el tope de ESTA tarea si el usuario lo permite: «flujo.cmd reintentar {tid} \"motivo\" "
+            "--ampliar-tope <tokens> --permiso \"lo que dijo el usuario\"» (el usuario también puede: tecla r en Cola)")
+
+
 def nombres_ejecutores(cfg):
     sup = cfg.get("supervisor") or {}
     confs = sup.get("ejecutores") or [{"nombre": c.get("nombre", k), "cli": k}

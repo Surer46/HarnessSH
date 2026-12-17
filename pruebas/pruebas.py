@@ -1566,6 +1566,134 @@ asyncio.run(main())
             shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_comandos_colgados_repetidos_pasan_a_otro():
+    """Un límite corto para los comandos que coinciden con un patrón, y al segundo cuelgue el turno termina: la tarea pasa a
+    otro con el avance y sabiendo qué se colgó. Con un solo cuelgue, el turno sigue."""
+    sys.path.insert(0, RAIZ)
+    from harness.comun import tiempos
+    cfg = {"limites": {"max_min_comando": 10, "max_min_comando_patron": {"*correr_pruebas*": 12, "*godot*": 2, "mal": -1}},
+           "supervisor": {"ejecutores": [{"nombre": "X", "cli": "c", "conf": {"max_min_comando_patron": {"*godot*": 5}}}]}}
+    lim = lambda c, n="": tiempos.limite_comando(cfg, n, c)  # noqa: E731
+    assert lim("C:/Godot/Godot_v4.exe --headless") == 2 and lim("powershell -File correr_pruebas.ps1 -godot x") == 12
+    assert lim("git status") == 10 and lim("godot x", "X") == 5 and lim("mal") == 10
+    assert [k for k, _ in tiempos.malos(cfg)] == ["limites.max_min_comando_patron «mal»"], tiempos.malos(cfg)
+    # Un modelo por API recibe el motivo del corte, no solo un código de error.
+    from harness.api import herramientas
+    from harness.comun import ui
+    antes, d = ui.load_config, tempfile.mkdtemp(prefix="flujo-prueba-taller-")
+    ui.load_config = lambda: {"limites": {"max_min_comando_patron": {"*falla*": 0.02}}}
+    try:
+        taller = herramientas.Taller(d, {"permitidos": ["*"]}, "x", d)
+        open(os.path.join(d, "falla.py"), "w").write("import sys, time\ntime.sleep(0.5)\nsys.exit(1)\n")
+        assert "No lances otro parecido" in taller._comando(f'"{sys.executable}" falla.py')
+        assert "No lances" not in taller._comando("git --version")
+    finally:
+        ui.load_config = antes
+        shutil.rmtree(d, ignore_errors=True)
+    for veces, otro in ((5, True), (1, True), (5, False)):
+        base = copia()
+        try:
+            repo = proyecto_con_limites(base, ["Falso A"] + (["Falso B"] if otro else []),
+                                        {"intentos_sin_avance": 0, "max_min_comando_patron": {"*godot*": 0.03}},
+                                        [("Uno", f"FALSO: cuelga {veces} Falso A", ["falso/"])], max_intentos=2 if otro else 1)
+            entrada = os.path.join(base, "entrada", "00.md")
+            texto = open(entrada, encoding="utf-8").read().replace("- Archivos", "- Ejecutor: Falso A\n- Archivos")
+            open(entrada, "w", encoding="utf-8").write(texto)
+            t0 = time.time()
+            cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+            t, it = leer_base(base, "SELECT * FROM tareas")[0], leer_base(base, "SELECT * FROM intentos ORDER BY id")
+            assert time.time() - t0 < 60, out[-1500:]
+            if veces == 1:
+                assert t["estado"] == "por_revisar" and len(it) == 1 and it[0]["estado"] == "SUCCESS", (t, it, out[-1500:])
+                continue
+            assert it[0]["estado"] == "DETENIDO" and it[0]["negados"].count("godot") == 2, it[0]
+            if not otro:
+                assert t["estado"] == "bloqueada" and "comandos colgados" in t["nota"], t
+                continue
+            assert [x["ejecutor"] for x in it] == ["Falso A", "Falso B"] and t["estado"] == "por_revisar", (t, it, out[-1500:])
+            assert t["max_intentos"] == 2, t  # gasta el intento
+            archivo = next(x for x in os.listdir(os.path.join(repo, "Prompts")) if x.endswith("T001-2.md"))
+            texto = open(os.path.join(repo, "Prompts", archivo), encoding="utf-8").read()
+            assert "2 comandos colgados" in texto and "--script s1.gd" in texto and "WIP T001" in texto, texto
+        finally:
+            subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+            shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_tope_de_una_tarea_se_avisa_y_se_amplia():
+    """Al 70 % del tope se avisa, una vez. Pasado el tope, «reintentar» y «asignar» lo dicen en vez de prometer intentos, y
+    solo se amplía para esa tarea y con el permiso del usuario."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        from harness.nucleo import tanda
+        proyecto_con_limites(base, ["Falso A", "Falso B"], {"tokens_por_tarea": 900, "intentos_sin_avance": 0},
+                             [("Uno", "FALSO: lento 4\nFALSO: rompe falso/roto.md", ["falso/"])])
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        b = dbmod.abrir(base)
+        t = b.tarea("T001")
+        assert t["estado"] == "bloqueada" and t["intentos"] == 1, (t, out[-1500:])  # gastó 1540: no se lanza otro
+        avisos = [e["texto"] for e in b.eventos() if "de su tope (77 %)" in e["texto"]]
+        assert len(avisos) == 1 and "700 de 900" in avisos[0], out[-2000:]
+        for orden in (("reintentar", "T001", "ya está"), ("asignar", "T001", "Falso B")):
+            cod, out = correr(base, "flujo.py", *orden)
+            assert cod != 0 and "ya gastó 1 540 de los 900" in out and "--ampliar-tope" in out, out
+        assert b.tarea("T001")["estado"] == "bloqueada" and not b.encargos("T001")
+        # En la interfaz, la tecla r lo pregunta: es el usuario quien lo amplía.
+        open(os.path.join(base, "pilot.py"), "w", encoding="utf-8").write(r"""
+import asyncio, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness.interfaz.app import FlujoApp
+async def main():
+    app = FlujoApp(banner_animado=False, vigilar_codigo=False)
+    async with app.run_test(size=(140, 44)) as pilot:
+        await pilot.pause(0.8)
+        app.sup.parar(esperar=True)
+        await pilot.press("3"); await pilot.pause(0.8)
+        await pilot.press("r"); await pilot.pause(0.4)
+        assert type(app.screen).__name__ == "Confirmar" and "450" in app.screen.pregunta, app.screen
+        await pilot.press("escape"); await pilot.pause(0.3)
+        assert app.sup.db.tarea("T001")["estado"] == "bloqueada"
+        await pilot.press("r"); await pilot.pause(0.4)
+        app.sup.iniciar = lambda *a: None
+        await pilot.click("#si"); await pilot.pause(0.5)
+        assert app.sup.db.tarea("T001")["estado"] == "pendiente" and app.sup.db.meta("tope_tarea:T001") == "1990"
+    print("tope ok")
+asyncio.run(main())
+""")
+        cod, out = correr(base, "pilot.py", timeout=90)
+        assert cod == 0 and "tope ok" in out, out[-2500:]
+        b.borrar_meta("tope_tarea:T001")
+        b.actualizar("T001", estado="bloqueada")
+        cod, out = correr(base, "flujo.py", "reintentar", "T001", "ya está", "--ampliar-tope", "5000")
+        assert cod != 0 and "--permiso" in out, out
+        cod, out = correr(base, "flujo.py", "reintentar", "T001", "ya está", "--ampliar-tope", "5000", "--permiso", "Zuy: dale")
+        assert cod == 0 and "ampliado a 6 540" in out, out
+        assert "Zuy: dale" in open(os.path.join(base, "repo", "Auditorias", os.listdir(os.path.join(
+            base, "repo", "Auditorias"))[0]), encoding="utf-8").read()
+        cfg = json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))
+        from harness.nucleo.tareas import tope_de_tarea
+        assert tope_de_tarea(b, cfg, "T001") == 6540 and tope_de_tarea(b, cfg, "T999") == 900  # solo esa
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        assert b.tarea("T001")["intentos"] > 1, out[-1500:]
+        # El aviso es urgente para el orquestador si recibe tandas, una vez; con una llamada por entrega no lo despierta.
+        t2 = b.agregar("Dos", "x", ["dos/"])
+        b.actualizar(t2, estado="corriendo")
+        b.poner_meta(f"aviso_tope:{t2}", 900)
+        b.actualizar("T001", estado="cancelada")
+        tandas = {**cfg, "horario": {}, "orquestador": {"tanda": {"entregas": 3}}}
+        assert "cerca de su tope" in tanda.motivo(b, tandas) and not tanda.motivo(b, {**cfg, "horario": {}})
+        tanda.marcar(b, topes=tanda.cerca_del_tope(b, cfg, nuevas=True))
+        assert not tanda.motivo(b, tandas)
+        cod, out = correr(base, "flujo.py", "pendientes")
+        assert f"CERCA DE SU TOPE: {t2}" in out, out
+        b.cerrar()
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def prueba_correccion_no_se_pierde_al_reasignar():
     """«corrige» y enseguida «asignar» (o un corte de cuota): el prompt lleva la corrección completa, hasta que la tarea
     vuelve a pasar las pruebas. «corrige --ejecutor» hace las dos cosas en una orden."""

@@ -60,6 +60,9 @@ config.json -> "limites" (topes en código; los agentes no los pueden cambiar: c
                                   pruebas) pausan el harness y lo pasan a «Para ti». Las emergencias no cuentan.
   "imagenes_por_turno": 5         muestra máxima de imágenes por turno (ejecutor.py corta el turno al pasarla; en Claude
                                   un hook la niega antes). 0 = sin límite.
+  "aviso_tope_pct": 70            aviso al pasar ese porcentaje del tope de una tarea (0 = sin aviso).
+  "max_cuelgues": 2               tantos comandos colgados en un mismo turno lo terminan y la tarea pasa a otro (0 = nunca).
+  "max_min_comando_patron": {}    {"*godot*": 2}: otro límite para los comandos que coinciden; rige el primero.
   "max_min_comando": 10           un comando de shell del ejecutor que pasa este tiempo se corta solo (la CLI sigue su
                                   turno); 0 = sin límite.
 Todos los tiempos límite, con su valor por omisión: harness/comun/tiempos.py.
@@ -85,7 +88,8 @@ from harness.nucleo import satelites as sat
 from harness.nucleo.cuota import RE_IMAGEN, SIN_SESION_S, es_sin_cuota, es_sin_sesion, hasta_de_cuota
 from harness.nucleo.lecciones import anotar_leccion, aprobadas
 from harness.nucleo.tareas import (INSTRUCCION_ENTREGA, NADA, duda_de, encolar, entrega_de, entrega_del_registro,
-                                   leer_tarea_md, recortar_texto, resolver_ejecutor, satelites_de, slug)
+                                   leer_tarea_md, pasada_de_tope, recortar_texto, resolver_ejecutor, satelites_de,
+                                   slug, tope_de_tarea, aviso_de_tope)
 
 PREFIJOS = {"gemini": "gemini", "claude": "claude", "opencode": "opencode", "falso": "falso"}
 
@@ -186,8 +190,9 @@ class Supervisor:
         self._medidas, self._ult_memoria, self.falta_memoria = {}, 0.0, ""
         self.entrada = os.path.join(self.datos, "entrada")
         lim = self.cfg.get("limites") or {}
-        self.tope_tarea = lim.get("tokens_por_tarea", 500000) or None
         self.tope_dia = lim.get("tokens_por_dia") or None
+        pct = lim.get("aviso_tope_pct", 70)
+        self.aviso_tope_pct = pct if isinstance(pct, (int, float)) and not isinstance(pct, bool) and 0 <= pct < 100 else 70
         self.tope_dia_ejecutor = lim.get("tokens_por_dia_ejecutor") or {}
         self.racha_max = int(lim.get("intentos_sin_avance", 4) or 0)
         confs = sup.get("ejecutores") or [{"nombre": c.get("nombre", k), "cli": k}
@@ -549,11 +554,10 @@ class Supervisor:
                 for s in self.slots:
                     if not s.ocupado and not self.db.sin_cuota(s.nombre) and not self._sin_memoria():
                         t = self.db.siguiente(s.nombre, s.cli, self._archivos_externos)
-                        if t and self.tope_tarea and self.consumo_tarea(t["id"]) >= self.tope_tarea:
-                            gasto = self.consumo_tarea(t["id"])
+                        if t and t["tipo"] == "ia" and pasada_de_tope(self.db, self.cfg, t["id"]):
+                            gasto, tope = self.consumo_tarea(t["id"]), tope_de_tarea(self.db, self.cfg, t["id"])
                             self.db.actualizar(t["id"], estado="bloqueada",
-                                               nota=f"tope de tokens por tarea ({gasto:,} de {self.tope_tarea:,})"
-                                               .replace(",", " "))
+                                               nota=f"tope de tokens por tarea ({gasto:,} de {tope:,})".replace(",", " "))
                             self._ev("limite", f"{t['id']}: llegó al tope de tokens por tarea; pasa a «Para ti»",
                                      t["id"])
                         elif t and t["tipo"] == "comando" and self._desde_cache(s, t):
@@ -1145,8 +1149,8 @@ class Supervisor:
         s.tarea, s.log, s.inicio, s.worktree = self.db.tarea(tarea["id"]), log, time.time(), wt
         s.fase, s.detalle, s.parada = "trabajando", f"{tarea['id']} · intento {n}", None
         self._guardar_slot(s)
-        self._ev("lanzado", f"{s.nombre} toma {tarea['id']} (intento {n}/{self.max_intentos}): {tarea['titulo']}",
-                 tarea["id"], s.nombre)
+        self._ev("lanzado", f"{s.nombre} toma {tarea['id']} (intento {n}/{tarea.get('max_intentos') or self.max_intentos}): "
+                             f"{tarea['titulo']}", tarea["id"], s.nombre)
 
     def _lanzar_verificacion(self, s, tarea, wt, rama):
         """La tarea ya está hecha y solo le faltaban las pruebas (no hubo turno): se verifica, sin llamar a la IA."""
@@ -1183,13 +1187,44 @@ class Supervisor:
             self._ev("aviso", f"{tarea['id']}: {a}", tarea["id"], s.nombre)
 
     # ------------------------------------------------------------------------------------------- vigilar
+    def _avisar_tope(self, s, gasto, tope):
+        """Al pasar «limites.aviso_tope_pct» (70 %) del tope de una tarea, una vez por tope: todavía hay margen para decidir."""
+        pct, tid = self.aviso_tope_pct, s.tarea["id"]
+        if not pct or gasto < tope * pct / 100 or self.db.meta(f"aviso_tope:{tid}") == str(tope):
+            return
+        self.db.poner_meta(f"aviso_tope:{tid}", tope)
+        self._ev("limite", f"{tid}: lleva {gasto:,} de {tope:,} tokens de su tope ({gasto * 100 // tope} %) con {s.nombre}"
+                 .replace(",", " "), tid, s.nombre)
+
+    def _fin_por_cuelgues(self, s, motivo, cortados):
+        """Repitió un comando que no termina: otro turno suyo haría lo mismo. Sigue otro ejecutor, sabiendo qué se colgó.
+        Gasta el intento; sin otro a quien pasarla, es un fallo como cualquiera."""
+        t = self.db.tarea(s.tarea["id"])
+        ya = set(json.loads(self.db.meta(f"cuelgues:{t['id']}") or "[]")) | {s.nombre}
+        self.db.poner_meta(f"cuelgues:{t['id']}", json.dumps(sorted(ya), ensure_ascii=False))
+        nuevo = self._elegir_respaldo(s, ya)
+        if not nuevo or (t.get("intentos") or 0) >= (t.get("max_intentos") or self.max_intentos):
+            self._fallo(s, motivo)
+            return
+        self._sin_avance(False)
+        self._guardar_avance(s, "antes de pasarla (comandos colgados)")
+        que = "; ".join(dict.fromkeys(c["accion"] for c in cortados))[:1500]
+        self.db.actualizar(t["id"], estado="pendiente", ejecutor=nuevo.nombre, asignada=None,
+                           nota=f"{s.nombre} se detuvo: {motivo}. Se colgó esto, no lo repitas ({que}). Todo lo que lances tiene "
+                                f"que cerrarse solo. Su avance está en la rama {t.get('rama')} (commit provisional)")
+        self._ev("emergencia", f"{t['id']}: {motivo} con {s.nombre}; pasa a {nuevo.nombre} con su avance", t["id"], s.nombre)
+        self._liberar(s)
+
     def _vigilar_turno(self, s):
         if s.proc.poll() is None:
-            if self.tope_tarea and s.fase != "deteniendo":
+            tope = tope_de_tarea(self.db, self.cfg, s.tarea["id"])
+            if tope and s.fase != "deteniendo":
                 vivo = self._json(os.path.join(self.estado_dir, f"{s.prefijo}-{s.tarea['id']}.vivo.json"))
                 gasto = self.consumo_tarea(s.tarea["id"]) + (vivo.get("tokens") or 0)
-                if vivo.get("tokens") and gasto >= self.tope_tarea:
-                    motivo = f"tope de tokens por tarea ({gasto:,} de {self.tope_tarea:,})".replace(",", " ")
+                if gasto < tope:
+                    self._avisar_tope(s, gasto, tope)
+                if vivo.get("tokens") and gasto >= tope:
+                    motivo = f"tope de tokens por tarea ({gasto:,} de {tope:,})".replace(",", " ")
                     self.detener(s, motivo, "tope")
                     self._ev("limite", f"{s.nombre}: {s.tarea['id']} llegó al {motivo}; se detiene", s.tarea["id"],
                              s.nombre)
@@ -1250,6 +1285,9 @@ class Supervisor:
             self._ev("detenido", f"{s.nombre}: {tid} detenido ({motivo})"
                      + ("; vuelve a la cola" if tipo == "salida" else "; queda para que decidas"), tid, s.nombre)
             self._liberar(s)
+            return
+        if est.get("por_cuelgues"):
+            self._fin_por_cuelgues(s, est["por_cuelgues"], cortados)
             return
         texto_fin = " ".join(str(x) for x in (est.get("error"), self._leer(est.get("respuesta"))) if x)
         uso_total = (est.get("uso") or {}).get("total_tokens") or 0
@@ -1434,10 +1472,10 @@ class Supervisor:
             except OSError:
                 pass  # se está escribiendo todavía: se intenta en la siguiente vuelta
 
-    def _elegir_respaldo(self, s):
+    def _elegir_respaldo(self, s, fuera=()):
         """Otro ejecutor con cuota: primero los de «respaldo» de config.json, después cualquiera (libre primero)."""
         orden = [n for n in self.respaldo.get(s.nombre, []) if n != s.nombre]
-        candidatos = [x for x in self.slots if x is not s and not self.db.sin_cuota(x.nombre)
+        candidatos = [x for x in self.slots if x is not s and x.nombre not in fuera and not self.db.sin_cuota(x.nombre)
                       and (x.cli == "mecanico") == (s.cli == "mecanico")]  # IA con IA; el mecánico no toma tareas de IA
         por_nombre = {x.nombre: x for x in candidatos}
         for n in orden:
@@ -1545,6 +1583,8 @@ class Supervisor:
                 raise ValueError("el mecánico no hace tareas de IA: elige un ejecutor de IA")
             s = next((x for x in self.slots if x.tarea and x.tarea["id"] == tid), None)
             if s is None:  # no corre: solo cambia de ejecutor
+                if t.get("tipo", "ia") == "ia" and pasada_de_tope(self.db, self.cfg, tid):
+                    raise ValueError(aviso_de_tope(self.db, self.cfg, tid))
                 destino = nombre  # sin nombre: la toma el primer ejecutor libre
                 self.db.actualizar(tid, ejecutor=destino,
                                    **({"estado": "pendiente"} if t["estado"] in ("bloqueada", "fallida") else {}))

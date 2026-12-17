@@ -58,7 +58,8 @@ def para_el_orquestador(base, cfg, entregar=False, ignorar=()):
         return []
     revisar, bloq = avisadas + nuevas, tanda.bloqueadas(base)
     pub = tanda.sin_publicar(base) if tanda.leer(cfg)["entregas"] > 1 else []
-    tanda.marcar(base, nuevas, bloq, pub)
+    topes = tanda.cerca_del_tope(base, cfg, nuevas=True) if tanda.leer(cfg)["entregas"] > 1 else []
+    tanda.marcar(base, nuevas, bloq, pub, topes)
     out = []
     if por and tanda.leer(cfg)["entregas"] > 1:
         out.append(f"Motivo: {por}")
@@ -75,6 +76,9 @@ def para_el_orquestador(base, cfg, entregar=False, ignorar=()):
                    "\"motivo\" [--prompt <archivo>] [--desde-cero]»; si no, reasigna o descarta. Solo si de verdad la "
                    "decisión es del usuario, déjalo en «Para ti»")
         out += [f"  {t['id']}  {t['titulo']}  ·  {tanda._corto(t.get('nota') or 'sin nota', tanda.MAX_TEXTO)}" for t in bloq]
+    for t, _, tope in topes:
+        out.append(f"{t['id']} está cerca de su tope de {f'{tope:,}'.replace(',', ' ')} tokens y al llegar se detiene. Si va por "
+                   "mal camino, «flujo.cmd asignar» la pasa a otro con su avance; si va bien, no hagas nada")
     if pub:
         out.append(f"{len(pub)} aceptada(s) sin publicar: corrige la causa y «flujo.cmd publicar <tarea>»")
         out += [f"  {t['id']}  {t['titulo']}  ·  {tanda._corto(m, tanda.MAX_TEXTO)}" for t, m in pub]

@@ -40,6 +40,7 @@ from harness.ejecutores import ejecutor
 from harness.nucleo import ajustes, auditoria, publicar, recarga, tanda
 from harness.nucleo.comandos import _guardar_config, _leer_config, agregar_ejecutor, dar_veredicto, reintentar
 from harness.nucleo.lecciones import decidir_leccion, listar_lecciones
+from harness.nucleo.tareas import pasada_de_tope, tope_de_tarea
 from harness.nucleo.supervisor import Supervisor
 from harness.nucleo.tareas import resolver_ejecutor
 
@@ -1888,8 +1889,21 @@ class FlujoApp(App):
         if t["estado"] not in ("bloqueada", "fallida"):
             self.notify(f"{tid} no está bloqueada", severity="warning")
             return
+        if t["tipo"] == "ia" and pasada_de_tope(self.sup.db, self.sup.cfg, tid):
+            mas = tope_de_tarea(self.sup.db, self.sup.cfg, tid) // 2
+
+            def ampliar(si):
+                if si:
+                    self._reintentar(tid, mas)
+            self.push_screen(Confirmar(f"{pasada_de_tope(self.sup.db, self.sup.cfg, tid)}. ¿Darle {mas:,} más y reintentarla?"
+                                       .replace(",", " "), "Ampliar y reintentar"), ampliar)
+            return
+        self._reintentar(tid)
+
+    def _reintentar(self, tid, ampliar=0):
         try:  # lo mismo que «flujo.cmd reintentar», sin el tope del orquestador: lo decide el usuario
-            reintentar(self.sup.db, self.sup.cfg, tid, "el usuario la devuelve a la cola", quien="usuario", intentos=1)
+            reintentar(self.sup.db, self.sup.cfg, tid, "el usuario la devuelve a la cola", quien="usuario", intentos=1,
+                       ampliar=ampliar, permiso="desde la interfaz" if ampliar else "")
         except ValueError as e:
             self.notify(str(e), severity="warning")
             return

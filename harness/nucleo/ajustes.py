@@ -87,6 +87,9 @@ def _generales(cfg):
               "«Para ti».", "tokens", tope),
             A("limites.tokens_por_dia", "Tokens por día, todos juntos", "entero", 0, "Al llegar no se lanza nada nuevo hasta "
               "mañana; lo que corre termina.", "tokens", tope),
+            A("limites.aviso_tope_pct", "Avisar al pasar este % del tope de la tarea", "entero", 70, "", "%", "sin aviso", maximo=99),
+            A("limites.max_cuelgues", "Comandos colgados que terminan un turno", "entero", 2, "Al llegar, la tarea pasa a otro "
+              "ejecutor.", "", "nunca"),
             A("limites.imagenes_por_turno", "Imágenes por turno", "entero", 5, "Al pasarlas, se corta el turno.", "", "sin límite"),
             A("supervisor.max_intentos", "Intentos por tarea", "entero", 3, "Rige para las tareas nuevas."),
             A("limites.intentos_sin_avance", "Intentos seguidos sin avance", "entero", 4, "Al llegar, el harness se pausa y te "

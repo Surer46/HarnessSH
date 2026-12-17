@@ -6,7 +6,7 @@ la usan los dos hooks, «esperar», «pendientes» y la interfaz.
   "entregas": 1          tareas por revisar que hacen falta para llamarlo. 1 = en cuanto termina cada una.
   "espera_max_min": 45   o lo que haya, si la más antigua ya esperó esto.
   "al_vaciarse": true    o lo que haya, si nada puede seguir sin un veredicto.
-  "urgentes": true       una bloqueada, una publicación fallida o el supervisor caído lo llaman al momento. Con false, las
+  "urgentes": true       una bloqueada, una publicación fallida, una que pasó el 70 % de su tope de tokens o el supervisor caído lo llaman al momento. Con false, las
                          bloqueadas y las publicaciones fallidas cuentan como una entrega más.
 
 - Antes del cierre nocturno se entrega lo que haya.
@@ -21,7 +21,7 @@ import time
 
 from harness.comun import ui
 from harness.nucleo import auditoria
-from harness.nucleo.tareas import duda_de
+from harness.nucleo.tareas import duda_de, gasto_de_tarea, tope_de_tarea
 
 POR_OMISION = {"entregas": 1, "espera_max_min": 45, "al_vaciarse": True, "urgentes": True}
 MAX_ENTREGAS, MAX_ESPERA = 50, 300  # el despertador vive 6 horas: una espera más larga no llegaría a cumplirse
@@ -97,7 +97,22 @@ def sin_publicar(base):
     return out
 
 
-def marcar(base, revisar=(), bloq=(), publicar=()):
+def cerca_del_tope(base, cfg, nuevas=False):
+    """[(tarea, gasto de los turnos cerrados, tope)] de las que corren y pasaron el aviso de su tope. `nuevas`: solo las que
+    no se le avisaron."""
+    out = []
+    for m in base.metas("aviso_tope:"):
+        tid = m["clave"].split(":", 1)[1]
+        t = base.tarea(tid)
+        if t and t["estado"] in ("corriendo", "verificando", "pendiente") and str(tope_de_tarea(base, cfg, tid)) == m["valor"] \
+                and not (nuevas and base.meta(f"visto_tope:{tid}") == m["valor"]):
+            out.append((t, gasto_de_tarea(base, tid), int(m["valor"])))
+    return out
+
+
+def marcar(base, revisar=(), bloq=(), publicar=(), topes=()):
+    for t, _, tope in topes:
+        base.poner_meta(f"visto_tope:{t['id']}", tope)
     for t in revisar:
         base.poner_meta(f"visto_entrega:{t['id']}", _marca(t))
     for t in bloq:
@@ -135,6 +150,9 @@ def motivo(base, cfg, ahora=None, ignorar=()):
             return f"urgente: {', '.join(t['id'] for t in bloq)} bloqueada"
         if pub:
             return f"urgente: {', '.join(t['id'] for t in pub)} aceptada, pero sin publicar"
+        topes = [t["id"] for t, _, _ in cerca_del_tope(base, cfg, nuevas=True)]
+        if topes:
+            return f"urgente: {', '.join(topes)} está cerca de su tope de tokens"
     else:
         juntas += bloq + pub
     if not juntas:

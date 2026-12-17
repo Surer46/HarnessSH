@@ -124,7 +124,7 @@ Con `entregas` mayor que 1, se le llama con lo primero que pase:
 1. Hay `entregas` tareas por revisar.
 2. La más antigua lleva `espera_max_min` esperando (hasta 300).
 3. `al_vaciarse`: nada corre y lo que queda en la cola espera un veredicto.
-4. `urgentes`: una bloqueada, una aceptada que no se pudo publicar o el supervisor caído. Con `false`, las bloqueadas y las
+4. `urgentes`: una bloqueada, una aceptada que no se pudo publicar, una que pasó el 70 % de su tope de tokens o el supervisor caído. Con `false`, las bloqueadas y las
    que no se publicaron cuentan como una entrega más, y una caída no lo llama.
 5. Faltan 15 minutos o menos para el cierre nocturno.
 
@@ -200,6 +200,10 @@ Están en `config.json` → `limites`. Los ejecutores no los pueden cambiar:
 - **Racha sin avance:** pausa tras varios intentos seguidos sin avance verificado.
 - **Imágenes por turno:** una muestra máxima. Para comparar capturas, `flujo.cmd tira` arma una sola imagen chica con la
   misma zona de cada una, y el prompt apunta a ella.
+- **Tope de tokens de una tarea:** pasado, no se lanza otro turno aunque se reasigne. Ampliarlo lo decide el usuario, para esa
+  tarea y con sus palabras en `--permiso`; si no, se descarta y se abre una más corta.
+- **Comandos colgados repetidos:** al segundo en un mismo turno, la tarea pasa a otro ejecutor. Si los guiones sueltos se
+  cuelgan seguido, dales un límite corto con `limites.max_min_comando_patron`, y una forma de correr una sola prueba.
 - **Comando colgado:** un comando de shell del ejecutor que pasa `max_min_comando` (10 min) se corta solo; la CLI sigue
   su turno.
 - **Tiempo y reintentos:** tiempo máximo por intento y 2 reintentos. Todos los tiempos límite se cambian en

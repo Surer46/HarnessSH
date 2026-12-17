@@ -8,8 +8,10 @@ import fnmatch
 import os
 import re
 import subprocess
+import time
 
 from harness.api import claves
+from harness.comun import tiempos, ui
 
 MAX_SALIDA = 30000    # caracteres de un comando que recibe el modelo; completa, queda en un archivo que puede leer
 MAX_LECTURA = 60000   # caracteres por lectura; lo demás se pide con «desde»
@@ -260,6 +262,7 @@ class Taller:
         return f"Editado {file_path} ({n} cambio{'s' if n > 1 else ''})"
 
     def _comando(self, command):
+        t0 = time.time()
         r = subprocess.run(self.revisar_comando(command), shell=True, cwd=self.raiz, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=claves.limpiar_entorno(os.environ))
         salida = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n").strip()
@@ -273,4 +276,9 @@ class Taller:
             medio = MAX_SALIDA // 2
             salida = (f"{salida[:medio]}\n[… {len(salida) - 2 * medio} caracteres omitidos; completa, en {ruta} "
                       f"(se puede leer)]\n{salida[-medio:]}")
+        # Lo corta ejecutor.py desde fuera: sin decirlo, el modelo solo vería un código de error y lo repetiría.
+        limite = tiempos.limite_comando(ui.load_config(), os.environ.get("FLUJO_EJECUTOR", ""), command)
+        if r.returncode and limite and time.time() - t0 >= limite * 60 - 1:
+            salida += (f"\n[El harness cortó este comando: pasó de {limite:g} min sin terminar. No lances otro parecido: si vuelve a "
+                       "pasar, termina tu turno. Haz que se cierre solo, o comprueba de otra forma.]")
         return f"Código {r.returncode}\n{salida}".strip()

@@ -18,6 +18,7 @@ Instrucciones dentro del prompt (un renglón cada una, opcionales):
   FALSO: no-arranca       falla al instante, sin consumo ni cambios (como un modelo que ya no existe)
   FALSO: imagenes <n>     lee n imágenes (para probar la muestra máxima)
   FALSO: leccion <texto>  propone esa lección en su entrega
+  FALSO: cuelga <n> [nombre]   lanza n comandos que no terminan, uno tras otro (para el guardián)
   FALSO: lento <n> [nombre]   tras la primera edición espera n segundos de verdad (aunque FLUJO_FALSO_VEL sea 0);
                           con nombre, solo ese ejecutor
   TAREA: <id>             nombre de la tarea (lo pone el supervisor)
@@ -26,6 +27,7 @@ Variable FLUJO_FALSO_VEL: multiplica las esperas (0 = sin esperas, para las prue
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -100,6 +102,13 @@ def main():
             e(tipo="tool", id="lento", nombre="Bash", params={"command": "proceso largo"})
             time.sleep(float(lento[0]))
             e(tipo="tool_fin", id="lento")
+        cuelga = (ins.get("cuelga") or "").split(None, 1)
+        if i == 0 and cuelga and (len(cuelga) == 1 or cuelga[1].lower() == os.environ.get("FLUJO_EJECUTOR", "").lower()):
+            for k in range(int(cuelga[0])):
+                e(tipo="tool", id=f"g{k}", nombre="Bash", params={"command": f"C:/Godot/godot.exe --headless --script s{k}.gd"})
+                time.sleep(1)
+                subprocess.run([sys.executable, "-c", "import time; time.sleep(120)"])
+                e(tipo="tool_fin", id=f"g{k}")
         cuota = ins.get("sin-cuota")
         if "sin-cuota" in ins and (not cuota or cuota.lower() == os.environ.get("FLUJO_EJECUTOR", "").lower()):
             e(tipo="texto", texto="Error: Quota exceeded for this model (429 RESOURCE_EXHAUSTED).")
