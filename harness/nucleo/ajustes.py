@@ -99,6 +99,15 @@ def _generales(cfg):
             A("supervisor.min_memoria_mb", "Memoria libre mínima para lanzar", "entero", memoria.MINIMO_MB, "Memoria virtual. Por "
               "debajo no se lanza nada nuevo hasta que se libere.", "MB", "no se mira"),
             A("supervisor.duda_detiene", "Parar si el ejecutor dejó una duda", "si_no", True)]),
+        ("Publicación (tecla g para el remoto)", [
+            A("publicar.avanzar_local", "Avanzar tu rama local al publicar", "si_no", False),
+            A("publicar.limpiar_ramas", "Borrar la rama de la tarea al publicarla", "si_no", False, "Solo si quedó entera en lo "
+              "publicado. Las viejas: «flujo.cmd ramas --limpiar».")]),
+        ("Actualizaciones (tecla u)", [
+            A("harness.releases", "Repositorio de versiones", "texto", None, "Donde se publican las versiones de HiveAI, como "
+              "dueño/HiveAI. Vacío: no se busca."),
+            A("harness.buscar", "Avisar una vez al día si hay una nueva", "si_no", True),
+            A("harness.prerelease", "Incluir versiones de prueba", "si_no", False)]),
         ("Tiempos límite", [
             A(k, para[0].upper() + para[1:], "numero", tiempos.plazo_satelite({**cfg, "coordinacion": {}})
               if k == "coordinacion.max_min_respuesta" else valor, f"En la configuración: {k}", unidad,

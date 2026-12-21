@@ -391,6 +391,7 @@ class Base:
             r["cambios"] = json.loads(r["cambios"]) if r.get("cambios") else {}
             r["entrega"] = json.loads(r["entrega"]) if r.get("entrega") else {}
             r["negados"] = json.loads(r["negados"]) if r.get("negados") else []
+            r["alertas"] = json.loads(self.meta(f"alertas:{r['id']}") or "[]")
         return rs
 
     def consumo(self, desde=None):

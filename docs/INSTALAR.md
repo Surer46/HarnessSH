@@ -67,6 +67,34 @@ basta con borrarla.
 Corre las pruebas antes y no arma el ZIP si alguna falla. Para actualizar un proyecto, se extrae encima: el ZIP no
 trae `config.json` ni datos, así que no los pisa.
 
+### El comando `hiveai` (opcional)
+
+```powershell
+& '<proyecto>\flujo\flujo.cmd' instalar-cli
+```
+
+Deja `hiveai.cmd` en `%USERPROFILE%\.hiveai\bin` y agrega esa carpeta a tu PATH (el de tu usuario; no pide administrador). Rige
+en las terminales que abras después. Desde la carpeta de un proyecto, o cualquiera de sus subcarpetas, `hiveai <comando>` es lo
+mismo que su `flujo.cmd <comando>`, y `hiveai` solo abre su interfaz. Cada proyecto corre con su propia copia del harness.
+Para otro: `hiveai --proyecto <carpeta> <comando>`. `flujo.cmd instalar-cli --quitar` lo deshace.
+
+### Actualizaciones desde GitHub (opcional)
+
+Con el repositorio donde se publican las versiones de HiveAI en `config.json` (o en los ajustes, tecla `c`):
+
+```json
+"harness": { "releases": "dueño/HiveAI" }
+```
+
+- La interfaz mira una vez al día si hay una versión nueva, la anuncia arriba a la derecha y la tecla `u` muestra qué trae, con un
+  botón para instalarla. Desde la terminal: `flujo.cmd actualizar` (y `--instalar`).
+- Instalar no toca los datos del proyecto. Antes comprueba la huella de la descarga (la que publica GitHub), que el ZIP sea el
+  harness de esa versión y que arranque con tu proyecto, en una carpeta aparte. Lo que corre sigue: la actualización en caliente.
+- Lo reemplazado queda en `flujo\respaldos-harness\`; `flujo.cmd actualizar --volver` repone la versión anterior.
+- Una copia que es un clon de git se actualiza con git. `"prerelease": true` incluye las versiones de prueba; `"buscar": false`
+  apaga el aviso diario.
+- Quien publica HiveAI: `flujo.cmd empaquetar` y después `flujo.cmd publicar-version [--notas <archivo>]` (con la CLI `gh` y su sesión).
+
 ## La configuración: un archivo o varios
 
 Todo cabe en `config.json`. Cuando crece, `flujo.cmd ordenar-config` lo reparte; guarda el original y comprueba que rija
@@ -264,6 +292,13 @@ la publicación une lo que cada una agregó. Si las dos cambian el mismo rengló
 
 Con la publicación activa, las tareas nuevas parten de lo último publicado (`origin/main`).
 
+### Ramas viejas
+
+Cada tarea deja su rama `tarea/<id>`. `flujo.cmd ramas` dice cuáles ya se pueden borrar y `flujo.cmd ramas --limpiar` las borra:
+solo las de tareas aceptadas cuya rama está entera en lo publicado (o en la rama base, sin publicación). Con `--descartadas`, también
+las de tareas descartadas, cuyo trabajo sí se pierde. Nunca una de una tarea abierta ni una con cambios sin guardar en su worktree.
+Con `"limpiar_ramas": true` en `publicar`, la rama se borra sola al publicarse.
+
 ### Instrucciones y lecciones
 
 - **Base, igual para todos los proyectos:** `config/instrucciones/base.md`. Trae las reglas del harness, el formato de
@@ -389,6 +424,7 @@ Los aplica el código, no el prompt. Los agentes no los pueden cambiar: `config.
 | Aviso antes del tope de una tarea | `aviso_tope_pct` (70; 0 = sin aviso) | Queda en los eventos y en `pendientes`. Si el orquestador recibe tandas con `urgentes`, se le avisa al momento |
 | Comandos colgados en un turno | `max_cuelgues` (2; 0 = nunca) | El turno termina y la tarea pasa a otro ejecutor con el avance y lo que se colgó. Gasta el intento. Sin otro que no se haya colgado ya con ella, cuenta como un fallo |
 | Comandos con otro límite | `max_min_comando_patron`: `{"*correr_pruebas*": 10, "*godot*": 2}` | Minutos para los comandos que coinciden (`*` es cualquier texto, sin distinguir mayúsculas); rige el primero de la lista y, si ninguno coincide, `max_min_comando`. También va en el archivo de un ejecutor |
+| Código que abre otros programas | `alertas`: expresiones regulares (por omisión, `OS.execute`, `subprocess.run`, `Start-Process`…; `[]` = ninguna) | Si el ejecutor escribe o lanza algo así, queda en la auditoría, en los eventos y en el aviso al orquestador. Es como se rodea una negativa de permisos. Solo avisa |
 | Memoria de la PC | `supervisor.min_memoria_mb` (1024; 0 = no se mira) | Con menos memoria virtual libre no se lanza otro ejecutor ni otra verificación, y se avisa. Un fallo por falta de memoria se repite cuando haya, sin gastar intento (dos veces; después cuenta como fallo) |
 | Comando colgado del ejecutor | `max_min_comando` (10; 0 = sin límite) | Un comando de shell del ejecutor que pasa ese tiempo (un Godot que nunca cierra) se corta solo, sin cortar a la CLI: recibe el error y sigue su turno. Queda en la auditoría y en los eventos. Si no se puede cortar solo el comando, se detiene el turno. Incluye los que OpenCode pasa a segundo plano cuando vencen su propio plazo (los da por «completados», pero siguen corriendo); los que aún sigan al terminar el turno también se cortan. No aplica al mecánico ni a lo que Claude lanza a propósito en segundo plano |
 | Tiempo y reintentos | `supervisor.max_min_tarea`, `supervisor.max_intentos` | Se detiene limpio / pasa a «Para ti» |

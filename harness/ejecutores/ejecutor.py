@@ -358,7 +358,7 @@ def footer(ok, status, code, duration, tools, usage, resp_rel, diff=None, negado
 def nuevo_acc(conv=""):
     return {"conv_id": conv, "status": "SIN_RESULTADO", "response": "", "usage": {}, "duration": 0.0, "tools": 0,
             "diff": {}, "snap": {}, "edits": {}, "descs": {}, "negados": [], "base": {}, "fondo": {},
-            "comandos": {}, "en_fondo": {}, "cortados": [], "colgados": []}
+            "comandos": {}, "en_fondo": {}, "cortados": [], "colgados": [], "alertas": []}
 
 
 # Guardián de comandos colgados («limites.max_min_comando» de config.json y sus patrones; 0 = sin límite). Un comando de
@@ -366,6 +366,33 @@ def nuevo_acc(conv=""):
 # sigue su turno. Si no se puede cortar solo el comando, se detiene el turno entero con el motivo. Al segundo
 # («limites.max_cuelgues») también: quien repite un guion que se cuelga gasta el turno esperando (SXGPC 2026-12-16: cinco
 # cortes, 50 minutos).
+# Código que abre otros programas, escrito o lanzado por el ejecutor: así se rodea una negativa de permisos (SXGPC T074: un
+# guion de Godot con OS.execute corrió el Python que se le había negado). Solo se avisa: lo revisa el orquestador.
+ALERTAS = [r"\bOS\.(?:execute(?:_with_pipe)?|create_process|create_instance|shell_open)\b",
+           r"\bsubprocess\.(?:run|Popen|call|check_call|check_output)\b", r"\bos\.(?:system|popen|exec[lv]p?e?|spawn\w*|startfile)\b",
+           r"\bchild_process\b", r"\bProcess\.Start\b", r"Runtime\.getRuntime\(\)\.exec", r"\bShellExecute\w*",
+           r"\bStart-Process\b", r"\bInvoke-Expression\b", r"\bshell_exec\b"]
+NO_ESCRIBEN = ("Lee", "Lista", "Busca", "Navegador", "Memoria", "Espera", "Agente", "Pregunta", "Plan", "Tarea")
+_alertas = []
+
+
+def cargar_alertas(cfg):
+    """«limites.alertas» de config.json ([] = ninguna) o las de siempre. Una expresión mal escrita se ignora."""
+    global _alertas
+    lista = (cfg.get("limites") or {}).get("alertas")
+    _alertas = []
+    for p in ALERTAS if lista is None else lista:
+        try:
+            _alertas.append(re.compile(p))
+        except (re.error, TypeError):
+            pass
+
+
+def alerta(params):
+    texto = json.dumps(params, ensure_ascii=False).replace("\\n", "\n")
+    return next((m.group(0) for p in _alertas for m in [p.search(texto)] if m), "")
+
+
 QUIEN = os.environ.get("FLUJO_EJECUTOR", "")  # el ejecutor de este turno: lo suyo va antes que lo general
 MAX_CUELGUES = 2
 _cfg_viva = {}
@@ -583,6 +610,12 @@ def procesar(ad, ev, scr, acc):
                     scr.plan(*p)
                 continue
             acc["descs"][n["id"]] = f"{nombre} {describir(params)}"
+            hallada = alerta(params) if label not in NO_ESCRIBEN and "raw" in acc else ""
+            if hallada:
+                que = f"{label} {fit(describir(params), 120)}: abre otro programa («{hallada}»)"
+                if que not in acc["alertas"]:
+                    acc["alertas"].append(que)
+                    scr.line(f"  {ui.c('aviso')}⚑ {que}{R}")
             leida = ruta_editada(params) if label == "Lee" else ""
             if leida.lower().endswith(IMAGENES):
                 acc["imagenes"] = acc.get("imagenes", 0) + 1
@@ -763,6 +796,7 @@ def main():
                                                                       adaptadores.LIMITE_IMAGENES) or 0)
     repo = os.path.abspath(args.repo) if args.repo else cfg.get("repo", "")
     REPO_PREFIX = repo
+    cargar_alertas(cfg)
     ui.init_terminal()
 
     if args.replay:
@@ -911,7 +945,7 @@ def main():
                    "exit_code": proc.returncode, "respuesta": resp_path, "log": raw_path,
                    "cambios": cambios if cambios is not None else
                    {k: {"añadidas": v[0], "quitadas": v[1]} for k, v in acc["diff"].items()},
-                   "negados": acc["negados"], "comandos_cortados": acc["cortados"], "por_cuelgues": acc.get("por_cuelgues", ""), "uso_reportado": bool(usage),
+                   "negados": acc["negados"], "comandos_cortados": acc["cortados"], "alertas": acc["alertas"], "por_cuelgues": acc.get("por_cuelgues", ""), "uso_reportado": bool(usage),
                    "fin": datetime.datetime.now().isoformat(timespec="seconds")}, f, ensure_ascii=False, indent=2)
     # El latido se borra recién con el resultado escrito: quien siga este turno por archivos (un supervisor que se
     # reinició) nunca ve un momento sin latido ni resultado (antes lo daba por muerto mientras se medían los cambios).

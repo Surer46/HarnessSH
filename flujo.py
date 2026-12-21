@@ -5,6 +5,7 @@ r"""HiveAI: punto de entrada único del harness. Lo llama el flujo.cmd del proye
   flujo.cmd correr                   el supervisor sin interfaz (imprime eventos; termina sin trabajo)
   flujo.cmd tarea "título" [--desc ...] [--archivos ...] [--ejecutor ...]   agrega una tarea a la cola
   flujo.cmd cola [--todas]           las tareas abiertas (o todas)
+  flujo.cmd ramas [--limpiar]        las ramas de tareas ya publicadas, que se pueden borrar
   flujo.cmd entregas [tareas...]     las auditorías y los diffs completos de lo que espera veredicto, en un paso
   flujo.cmd relevo [--notas <archivo>]   escribe RELEVO.md para seguir en una sesión nueva del orquestador
   flujo.cmd respaldar <destino.db>   copia consistente de la base (flujo.db), aunque el harness corra
@@ -24,6 +25,10 @@ r"""HiveAI: punto de entrada único del harness. Lo llama el flujo.cmd del proye
   flujo.cmd ejecutor [...]           un turno de un ejecutor de IA
   flujo.cmd verificar [...]          una batería de verificación
   flujo.cmd pruebas [...]            pruebas del propio harness
+  flujo.cmd version                  la versión del harness y sus carpetas
+  flujo.cmd instalar-cli [--quitar]  el comando «hiveai» en tu PATH: «hiveai <comando>» desde la carpeta de cualquier proyecto
+  flujo.cmd actualizar [--instalar | --volver]   la última versión publicada en GitHub («harness.releases»)
+  flujo.cmd publicar-version [<zip>] [--notas <archivo>]   sube el ZIP como versión de GitHub (con «gh»)
   flujo.cmd empaquetar [--salida <carpeta>] [--sin-pruebas]
                                      arma el ZIP portátil (HiveAI-<versión>.zip) para extraer en otro proyecto
 
@@ -51,7 +56,7 @@ MANTENIMIENTO = ("revisar", "nuevo-proyecto", "uso", "pausa", "reanudar", "exten
 SUPERVISOR = ("correr", "tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "cola", "respaldar",
               "ejecutor-agregar", "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar",
               "leccion-descartar", "leccion-recomendar", "clave", "api-agregar", "ordenar-config", "config", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
-              "nota", "archivos", "al-dia", "retener", "soltar", "dependencias", "tanda", "entregas", "relevo")
+              "nota", "archivos", "al-dia", "retener", "soltar", "dependencias", "tanda", "entregas", "relevo", "ramas")
 # Lo que lleva el ZIP (además del flujo.cmd portátil y la marca .portatil, que se generan): el punto de entrada y las
 # carpetas del código, la documentación, la configuración para las CLIs y las pruebas. Nunca datos de un proyecto.
 CARPETAS_ZIP = ("harness", "docs", "config", "pruebas")
@@ -170,6 +175,36 @@ def main():
     nombre = args[0].lower() if args else "app"
     if nombre in ("-h", "--help", "ayuda"):
         print(__doc__)
+        return
+    if nombre in ("hiveai", "instalar-cli", "version", "--version"):
+        from harness.comun import cli, ui
+        if nombre == "hiveai":
+            sys.exit(cli.correr(args[1:]))
+        if nombre == "instalar-cli":
+            try:
+                print(cli.instalar(HERE, quitar="--quitar" in args))
+            except (OSError, ValueError) as e:
+                sys.exit(f"No se pudo: {e}")
+            return
+        print(f"HiveAI {ui.VERSION} · código {HERE} · datos {ui.DATOS}")
+        return
+    if nombre in ("actualizar", "publicar-version"):
+        from harness.comun import releases, ui
+        cfg = ui.load_config()
+        try:
+            if nombre == "publicar-version":
+                ruta = next((x for x in args[1:] if x.endswith(".zip")),
+                            os.path.join(HERE, "dist", f"HiveAI-{ui.VERSION}.zip"))
+                notas = args[args.index("--notas") + 1] if "--notas" in args[:-1] else ""
+                print(releases.publicar_version(cfg, ruta, notas))
+            elif "--volver" in args:
+                print(releases.volver(ui.DATOS))
+            elif "--instalar" in args:
+                print(releases.instalar(cfg, ui.DATOS))
+            else:
+                print(releases.describir(cfg))
+        except (OSError, ValueError) as e:
+            sys.exit(f"No se pudo: {e}")
         return
     if nombre == "empaquetar":
         empaquetar(args[1:])

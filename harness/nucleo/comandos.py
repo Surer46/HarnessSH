@@ -722,6 +722,8 @@ def publicar_tarea(base, cfg, tid, avisar=None):
         limpiar_remota(base, cfg, tid)
         if p.get("avanzar_local"):
             texto += " · " + publicar.avanzar_local(cfg, repo)[1]
+        from harness.nucleo import ramas
+        texto += ramas.tras_publicar(base, cfg, repo, tid)
     else:
         base.poner_meta(f"publicar_pendiente:{tid}", texto)
         base.evento("bloqueo", f"{tid}: aceptada pero sin publicar ({texto}); «flujo.cmd publicar {tid}» la reintenta",
@@ -920,6 +922,9 @@ def main(argv=None):
     aa.add_argument("--url", default="")
     c = sub.add_parser("reactivar", help="vuelve a usar un ejecutor que estaba fuera por falta de cuota")
     c.add_argument("ejecutor")
+    rm = sub.add_parser("ramas", help="las ramas de tareas que ya se pueden borrar (con --limpiar, las borra)")
+    rm.add_argument("--limpiar", action="store_true", help="borra las aceptadas que ya están enteras en lo publicado")
+    rm.add_argument("--descartadas", action="store_true", help="también las de tareas descartadas (su trabajo se pierde)")
     cq = sub.add_parser("cola", help="lista las tareas abiertas")
     cq.add_argument("--todas", action="store_true", help="también las aceptadas y las descartadas")
     en = sub.add_parser("entregas", help="las auditorías y los diffs completos de lo que espera veredicto, en un paso")
@@ -1006,6 +1011,9 @@ def main(argv=None):
                                     resolver_ejecutor(cfg, a.ejecutor) if a.ejecutor else None)
             if fallos:
                 raise ValueError("\n".join(fallos))
+        elif a.cmd == "ramas":
+            from harness.nucleo import ramas
+            print(ramas.limpiar(base, cfg, os.path.abspath(cfg.get("repo") or "."), a.limpiar, a.descartadas))
         elif a.cmd == "entregas":
             from harness.nucleo import relevo
             print(relevo.entregas(base, cfg, ui.DATOS, a.tareas))
@@ -1095,7 +1103,7 @@ def main(argv=None):
     if a.cmd in ("tarea", "entrada", "asignar", "reactivar", "auditoria", "veredicto", "ejecutor-agregar",
                  "ejecutor-quitar", "cli-agregar", "pendientes", "lecciones", "leccion-aprobar", "leccion-descartar",
                  "leccion-recomendar", "clave", "api-agregar", "ordenar-config", "config", "receta", "publicar", "satelite", "cuota", "ronda", "reintentar",
-                 "nota", "archivos", "al-dia", "retener", "soltar", "dependencias", "tanda", "entregas", "relevo"):
+                 "nota", "archivos", "al-dia", "retener", "soltar", "dependencias", "tanda", "entregas", "relevo", "ramas"):
         return 0
     elif a.cmd == "cola":
         print(listar_cola(base, cfg, a.todas))

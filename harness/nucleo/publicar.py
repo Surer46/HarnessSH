@@ -30,7 +30,7 @@ import subprocess
 from harness.comun import rutas, tiempos, ui
 
 POR_OMISION = {"activo": False, "remoto": "origin", "rama": "main", "incluir_registros": True,
-               "verificar_integracion": True, "union": ["*.md", "*.txt"], "avanzar_local": False}
+               "verificar_integracion": True, "union": ["*.md", "*.txt"], "avanzar_local": False, "limpiar_ramas": False}
 
 
 def unir_agregados(texto):

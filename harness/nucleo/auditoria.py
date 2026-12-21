@@ -142,6 +142,12 @@ def armar(db, tarea, repo, rama_base="main", publicada=""):
     lineas += [f"- Intento {n}: `{_celda(x.get('accion'))}` — {_celda(x.get('motivo'))}" for n, x in negados] \
         or ["Ninguno."]
 
+    alertas = [(i["n"], x) for i in intentos for x in i.get("alertas") or []]
+    if alertas:  # sin esta sección cuando no hay nada: las auditorías anteriores no cambian
+        lineas += ["", "## Código que abre otros programas (revísalo)", "",
+                   "_Así se rodea una negativa de permisos. Si la tarea no lo necesitaba, no se acepta así._", ""]
+        lineas += [f"- Intento {n}: {_celda(x)}" for n, x in alertas]
+
     entrega = next((i["entrega"] for i in reversed(intentos) if i.get("entrega")), {})
     lineas += ["", "## Entrega del ejecutor", ""]
     if entrega:

@@ -14,6 +14,7 @@ import datetime
 import glob
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -225,6 +226,9 @@ def revisar():
         linea("aviso" if viejo else "ok", f"{os.path.basename(path)}: "
               + ("resto de un turno que ya no corre (se puede borrar)" if viejo else "turno en curso"))
     for path in glob.glob(os.path.join(est, "*.detener")) + glob.glob(os.path.join(est, "*.ajustes.json")):
+        vivo = re.sub(r"\.(detener|ajustes\.json)$", ".vivo.json", path)
+        if os.path.exists(vivo) and time.time() - os.path.getmtime(vivo) <= VIVO_VIEJO:
+            continue  # es del turno que está corriendo
         linea("aviso", f"{os.path.basename(path)}: resto de un turno anterior (se puede borrar)")
 
     if os.path.exists(ui.PAUSA):

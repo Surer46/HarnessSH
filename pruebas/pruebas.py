@@ -1566,6 +1566,176 @@ asyncio.run(main())
             shutil.rmtree(base, ignore_errors=True)
 
 
+def prueba_ramas_publicadas_se_limpian():
+    """«ramas» borra solo las de tareas aceptadas que ya están enteras en lo publicado (con --descartadas, también esas), y
+    nunca una abierta en un worktree con cambios ni una de una tarea abierta."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [])
+        git = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.name=p", "-c", "user.email=p@p", *a],  # noqa: E731
+                                        capture_output=True, text=True, encoding="utf-8")
+        b = dbmod.abrir(base)
+        ids = [b.agregar(f"t{i}", "x") for i in range(5)]
+        for i, tid in enumerate(ids):
+            git("checkout", "-q", "-b", f"tarea/{tid}", "main")
+            open(os.path.join(repo, f"{i}.txt"), "w").write("x\n")
+            git("add", "-A")
+            git("commit", "-qm", tid)
+            git("checkout", "-q", "main")
+        git("merge", "-q", "--no-ff", "-m", "una", f"tarea/{ids[0]}")
+        git("merge", "-q", "--no-ff", "-m", "otra", f"tarea/{ids[3]}")
+        for tid, estado in zip(ids, ("aceptada", "aceptada", "cancelada", "aceptada", "pendiente")):
+            b.actualizar(tid, estado=estado, rama=f"tarea/{tid}")
+        sucio = os.path.join(base, "wt", "otro")
+        git("worktree", "add", "-q", sucio, f"tarea/{ids[3]}")
+        open(os.path.join(sucio, "a medias.txt"), "w").write("x\n")
+        cod, out = correr(base, "flujo.py", "ramas")
+        assert cod == 0 and "1 rama(s) se pueden borrar" in out and f"borrar  tarea/{ids[0]}" in out, out
+        assert f"tarea/{ids[1]}  ·  aceptada, pero no está entera" in out and "cambios sin guardar" in out, out
+        cod, out = correr(base, "flujo.py", "ramas", "--limpiar", "--descartadas")
+        quedan = git("branch", "--list", "tarea/*").stdout
+        assert cod == 0 and "Borradas 2" in out and ids[0] not in quedan and ids[2] not in quedan, (out, quedan)
+        assert all(x in quedan for x in (ids[1], ids[3], ids[4])) and os.path.exists(os.path.join(sucio, "a medias.txt"))
+        b.cerrar()
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def prueba_comando_hiveai_encuentra_el_proyecto():
+    """«hiveai» corre la copia del proyecto de la carpeta actual (o la que la contiene); instalar-cli deja su lanzador."""
+    destino = tempfile.mkdtemp(prefix="flujo-prueba-hiveai-")
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.comun import cli
+        proy = os.path.join(destino, "Juego", "flujo")
+        shutil.copytree(RAIZ, proy, ignore=NO_COPIAR)
+        json.dump({"proyecto": "Juego", "repo": os.path.dirname(proy)}, open(os.path.join(proy, "config.json"), "w"))
+        dentro = os.path.join(destino, "Juego", "src", "nivel")
+        os.makedirs(dentro)
+        ejecutar = lambda cwd, *a: subprocess.run([sys.executable, os.path.join(RAIZ, "flujo.py"), "hiveai", *a], cwd=cwd,  # noqa: E731
+                                                  capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV)
+        r = ejecutar(dentro, "version")
+        assert r.returncode == 0 and f"código {proy}" in r.stdout, r.stdout + r.stderr
+        r = ejecutar(destino, "version")
+        assert r.returncode == 2 and "No hay un proyecto HiveAI" in r.stderr, r.stderr
+        r = ejecutar(destino, "--proyecto", os.path.join(destino, "Juego"), "cola")
+        assert r.returncode == 0 and "Cola vacía" in r.stdout, r.stdout + r.stderr
+        bin_ = os.path.join(destino, "bin")
+        assert "listo" in cli.instalar(RAIZ, bin_, tocar_path=False)
+        r = subprocess.run(["cmd", "/c", os.path.join(bin_, "hiveai.cmd"), "version"], cwd=dentro, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=ENV)
+        assert r.returncode == 0 and f"código {proy}" in r.stdout, r.stdout + r.stderr
+        cli.instalar(RAIZ, bin_, quitar=True, tocar_path=False)
+        assert not os.path.exists(os.path.join(bin_, "hiveai.cmd"))
+    finally:
+        shutil.rmtree(destino, ignore_errors=True)
+
+
+def prueba_actualizar_desde_github_releases():
+    """Con «harness.releases», la copia portátil se pone al día con la última versión publicada: comprueba la huella, que el
+    ZIP sea el harness de esa versión y que arranque; no toca los datos y guarda la anterior para volver."""
+    import hashlib
+    import zipfile
+    base = copia()
+    destino = tempfile.mkdtemp(prefix="flujo-prueba-releases-")
+    s = None
+    try:
+        cod, out = correr(base, "flujo.py", "empaquetar", "--sin-pruebas", "--salida", destino)
+        assert cod == 0, out
+        sys.path.insert(0, RAIZ)
+        from harness.comun import ui
+        nuevo = os.path.join(destino, f"HiveAI-{ui.VERSION}.zip")
+        datos = open(nuevo, "rb").read()
+        proyecto = os.path.join(destino, "Proy")
+        os.makedirs(os.path.join(proyecto, ".git"))
+        with zipfile.ZipFile(nuevo) as z:
+            z.extractall(proyecto)
+        flujo_dir = os.path.join(proyecto, "flujo")
+        uip = os.path.join(flujo_dir, "harness", "comun", "ui.py")
+        texto = open(uip, encoding="utf-8").read()
+        open(uip, "w", encoding="utf-8").write(texto.replace(f'VERSION = "{ui.VERSION}"', 'VERSION = "4.0.9"'))
+        lanzador = os.path.join(flujo_dir, "flujo.cmd")
+        cmd = lambda *a: subprocess.run(["cmd", "/c", lanzador, *a], capture_output=True, text=True, encoding="utf-8",  # noqa: E731
+                                        errors="replace", env={**ENV, "FLUJO_GITHUB_API": s.url.removesuffix("/v1")}, timeout=300)
+        huella = {"v": hashlib.sha256(datos).hexdigest()}
+
+        def responde(_):
+            return {"tag_name": f"v{ui.VERSION}", "name": f"HiveAI {ui.VERSION}", "body": "- Lo nuevo", "html_url": "x",
+                    "assets": [{"name": f"HiveAI-{ui.VERSION}.zip", "size": len(datos), "digest": "sha256:" + huella["v"],
+                                "browser_download_url": s.url.removesuffix("/v1") + "/descarga.zip"}]}
+        s = ServidorFalso(responde)
+        import http.server
+        anterior_get = s.http.RequestHandlerClass.do_GET
+
+        def get(h):
+            if h.path.endswith("/descarga.zip"):
+                return h.contestar(200, datos, tipo="application/zip")
+            if "/releases/latest" in h.path:
+                return h.contestar(200, responde(None))
+            return anterior_get(h)
+        s.http.RequestHandlerClass.do_GET = get
+        r = cmd("actualizar")
+        assert "releases" in r.stdout + r.stderr and r.returncode != 0, r.stdout + r.stderr  # sin configurar
+        cfg_path = os.path.join(flujo_dir, "config.json")
+        c = json.load(open(cfg_path, encoding="utf-8"))
+        c["harness"] = {"releases": "https://github.com/dueno/HiveAI"}
+        json.dump(c, open(cfg_path, "w", encoding="utf-8"))
+        antes = open(cfg_path, "rb").read()
+        r = cmd("actualizar")
+        assert f"Hay una versión nueva: {ui.VERSION} (tienes 4.0.9)" in r.stdout and "Lo nuevo" in r.stdout, r.stdout + r.stderr
+        huella["v"] = "0" * 64
+        r = cmd("actualizar", "--instalar")
+        assert r.returncode != 0 and "huella" in r.stderr and 'VERSION = "4.0.9"' in open(uip, encoding="utf-8").read(), r.stderr
+        huella["v"] = hashlib.sha256(datos).hexdigest()
+        r = cmd("actualizar", "--instalar")
+        assert r.returncode == 0 and f"HiveAI {ui.VERSION} instalada" in r.stdout, r.stdout + r.stderr
+        assert f'VERSION = "{ui.VERSION}"' in open(uip, encoding="utf-8").read() and open(cfg_path, "rb").read() == antes
+        assert ui.VERSION in open(os.path.join(flujo_dir, ".portatil")).read()
+        assert "Tienes la última versión" in cmd("actualizar").stdout
+        r = cmd("actualizar", "--volver")
+        assert r.returncode == 0 and "De vuelta en HiveAI 4.0.9" in r.stdout, r.stdout + r.stderr
+        assert 'VERSION = "4.0.9"' in open(uip, encoding="utf-8").read()
+        # Una copia que es un clon de git se actualiza con git, no con esto.
+        sys.path.insert(0, RAIZ)
+        from harness.comun import releases
+        assert releases._permitido("https://objects.githubusercontent.com/x") and not releases._permitido("https://otro.com/x")
+        try:
+            releases._revisar_zip(open(nuevo, "rb").read(), "9.9.9")
+            raise AssertionError("tenía que rechazarlo")
+        except ValueError as e:
+            assert "no trae el harness 9.9.9" in str(e)
+    finally:
+        if s:
+            s.cerrar()
+        shutil.rmtree(base, ignore_errors=True)
+        shutil.rmtree(destino, ignore_errors=True)
+
+
+def prueba_alerta_si_el_ejecutor_abre_otros_programas():
+    """Un ejecutor que escribe un guion que lanza otro programa (así se rodea una negativa): queda en la auditoría, en el
+    aviso al orquestador y en los eventos. Solo avisa."""
+    base = copia()
+    try:
+        sys.path.insert(0, RAIZ)
+        from harness.nucleo import db as dbmod
+        from harness.nucleo import tanda
+        repo = proyecto_con_limites(base, ["Falso A"], {}, [("Uno", "FALSO: abre-otro", ["falso/"])])
+        cod, out = correr(base, "supervisor.py", "correr", timeout=120)
+        b = dbmod.abrir(base)
+        assert b.tarea("T001")["estado"] == "por_revisar", out[-1500:]
+        aud = open(os.path.join(repo, "Auditorias", os.listdir(os.path.join(repo, "Auditorias"))[0]), encoding="utf-8").read()
+        assert "Código que abre otros programas" in aud and "OS.execute" in aud, aud
+        assert any("ABRE OTROS PROGRAMAS" in x for x in tanda.resumen(b, json.load(open(os.path.join(base, "config.json"))), b.tarea("T001")))
+        assert any("abre otro programa" in e["texto"] for e in b.eventos())
+        b.cerrar()
+    finally:
+        subprocess.run(["git", "-C", os.path.join(base, "repo"), "worktree", "prune"], capture_output=True)
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def prueba_el_commit_lleva_todo_lo_de_la_tarea():
     """Una tarea que borra un archivo seguido y crea otro: los dos van en la rama (antes, los nuevos quedaban fuera sin
     aviso). Si algo no puede entrar, no pasa a «por revisar»: se dice qué falta y, al reintentar, no gasta IA."""

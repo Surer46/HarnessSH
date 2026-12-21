@@ -31,7 +31,7 @@ from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import (Button, ContentSwitcher, DataTable, Footer, Input, Label, Markdown, OptionList, Static,
+from textual.widgets import (Button, ContentSwitcher, DataTable, Input, Label, Markdown, OptionList, Static,
                              TabbedContent, TabPane)
 from textual.widgets.option_list import Option
 
@@ -375,6 +375,59 @@ def revivir_dibujo(driver):
             viejo._queue.get_nowait()
         time.sleep(0.02)
     return True
+
+
+class BarraTeclas(Static):
+    """Las teclas, abajo: primero las de la pestaña abierta y después las de siempre. Si no caben en un renglón, siguen en
+    otro (la barra de Textual cortaba las que no cabían: en una ventana angosta no aparecían). Un clic en una la usa."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.zonas = []  # (renglón, desde, hasta, acción)
+
+    def on_resize(self, ev):
+        self.poner()
+
+    def teclas(self):
+        app = self.app
+        propias, generales = [], []
+        for b in app.BINDINGS:
+            if not b.show or not b.description:
+                continue
+            nombre = b.action.split("(")[0]
+            if nombre in app.POR_PESTANA:
+                if app.check_action(nombre, ()):
+                    propias.append(b)
+            else:
+                generales.append(b)
+        return propias, generales
+
+    def poner(self):
+        ancho = max(10, (self.size.width or self.app.size.width) - 2)
+        propias, generales = self.teclas()
+        renglones, actual, x, self.zonas = [], Text(), 0, []
+        for i, b in enumerate(propias + generales):
+            tecla = b.key_display or b.key
+            pieza = len(tecla) + 1 + len(b.description)
+            sep = 4 if i == len(propias) and propias and x else 2 if x else 0
+            if x and x + sep + pieza > ancho:
+                renglones.append(actual)
+                actual, x, sep = Text(), 0, 0
+            actual.append(" " * sep)
+            x += sep
+            self.zonas.append((len(renglones), x, x + pieza, b.action))
+            actual.append(tecla, style="bold #FBBF24")
+            actual.append(" " + b.description, style="#94A3B8")
+            x += pieza
+        renglones.append(actual)
+        self.update(Text("\n").join(renglones))
+
+    async def on_click(self, ev):
+        x = ev.x - 1  # el relleno de la izquierda
+        for renglon, desde, hasta, accion in self.zonas:
+            if renglon == ev.y and desde <= x < hasta:
+                await self.app.run_action(accion)
+                return
 
 
 class ParaTi(Caja):
@@ -870,6 +923,7 @@ AYUDA = """\
 | `l` | responder las lecciones propuestas (o clic en «Para ti») |
 | `k` | MECAI: sumar un ejecutor por API (Anthropic, Gemini, LM Studio…), con su clave y modelo |
 | `c` | ajustes: modelo y tope de cada ejecutor, cuándo se llama al orquestador, topes, tiempos y horario |
+| `u` | actualizaciones: si hay una versión nueva de HiveAI en GitHub, qué trae, e instalarla |
 | `g` | publicar en GitHub: dirección del remoto, rama y si lo aceptado sube solo |
 | `p` | pausar o reanudar (lo que corre termina) |
 | `s` | detener todo |
@@ -900,6 +954,74 @@ AYUDA = """\
 
 `Esc` cierra esta ayuda.
 """
+
+
+class Actualizar(ModalScreen):
+    """Tecla u: la versión publicada en GitHub, lo que trae y un botón para instalarla."""
+    BINDINGS = [Binding("escape", "cerrar", "Cerrar")]
+
+    def __init__(self, cfg, datos):
+        super().__init__()
+        self.cfg, self.datos, self.nueva = cfg, datos, None
+
+    def compose(self):
+        with VerticalScroll(id="dialogo"):
+            yield Label("Actualizaciones", classes="titulo")
+            yield Label(f"Tienes HiveAI {ui.VERSION}. Buscando en GitHub…", id="estado", markup=False)
+            yield Markdown("", id="notas")
+            with Horizontal(classes="botones"):
+                yield Button("Instalar", variant="primary", id="instalar", disabled=True)
+                yield Button("Cerrar", id="cerrar")
+
+    def on_mount(self):
+        from harness.comun import releases
+        if not releases.repositorio(self.cfg):
+            self.query_one("#estado", Label).update("Falta el repositorio donde se publican las versiones: «Repositorio de "
+                                                    "versiones» en los ajustes (tecla c), como dueño/HiveAI.")
+            return
+
+        def trabajo():
+            try:
+                u, error = releases.ultima(self.cfg), ""
+            except ValueError as e:
+                u, error = None, str(e)
+            self.app.call_from_thread(self._listo, u, error)
+        threading.Thread(target=trabajo, daemon=True).start()
+
+    def _listo(self, u, error):
+        from harness.comun import releases
+        if not self.is_attached:
+            return
+        if error:
+            self.query_one("#estado", Label).update(f"No se pudo consultar: {error}")
+            return
+        if releases.version(u["version"]) <= releases.version(ui.VERSION):
+            self.query_one("#estado", Label).update(f"Tienes la última versión ({ui.VERSION}).")
+            return
+        self.nueva = u
+        self.query_one("#estado", Label).update(f"Hay una versión nueva: {u['version']}. Instalarla no toca tus datos ni detiene "
+                                                "lo que corre; la anterior queda guardada («flujo.cmd actualizar --volver»).")
+        self.query_one("#notas", Markdown).update(u["notas"] or "_Sin notas._")
+        self.query_one("#instalar", Button).disabled = False
+
+    def on_button_pressed(self, ev):
+        if ev.button.id == "cerrar":
+            self.dismiss(None)
+            return
+        from harness.comun import releases
+        ev.button.disabled = True
+        estado = self.query_one("#estado", Label)
+
+        def trabajo():
+            try:
+                texto = releases.instalar(self.cfg, self.datos, lambda t: self.app.call_from_thread(estado.update, t))
+            except (OSError, ValueError) as e:
+                texto = f"No se instaló: {e}"
+            self.app.call_from_thread(estado.update, texto)
+        threading.Thread(target=trabajo, daemon=True).start()
+
+    def action_cerrar(self):
+        self.dismiss(None)
 
 
 class Publicar(ModalScreen):
@@ -1004,13 +1126,11 @@ class FlujoApp(App):
     #parati { width: 1fr; margin: 0 0 0 1; border-left: tall #F59E0B; }
     #eventos { height: 9; margin: 1 0 1 0; border-left: tall $apagado; }
     DataTable { height: 1fr; margin: 1; background: $panel; }
-    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, PreguntaLeccion, NuevaApi, ModeloApi, Ayuda, Publicar, Ajustes, EditarAjuste { align: center middle;
+    NuevaTarea, Confirmar, Reasignar, Veredicto, NuevoEjecutor, PreguntaLeccion, NuevaApi, ModeloApi, Ayuda, Publicar, Ajustes, EditarAjuste, Actualizar { align: center middle;
         background: #0B1220 70%; }
     Ayuda #dialogo { max-height: 90%; }
     Ayuda Markdown { background: $panel; }
-    Footer { background: $panel; }
-    FooterKey .footer-key--key { color: #FBBF24; background: $panel; text-style: bold; }
-    FooterKey .footer-key--description { color: #94A3B8; }
+    BarraTeclas { height: auto; max-height: 4; background: $panel; padding: 0 1; }
     PanelEjecutores { height: 1fr; }
     #ej-lista { width: 36; height: 100%; margin: 1 0 1 1; padding: 1 1; background: $panel; border-left: tall $acento;
                 overflow-y: auto; }
@@ -1064,6 +1184,7 @@ class FlujoApp(App):
         Binding("l", "lecciones", "lecciones"),
         Binding("c", "ajustes", "ajustes"),
         Binding("g", "publicar", "publicar"),
+        Binding("u", "actualizar", "actualizar"),
         Binding("p", "pausa", "pausa"),
         Binding("s", "detener_todo", "detener todo", show=False),
         Binding("question_mark", "ayuda", "ayuda", key_display="?"),
@@ -1089,6 +1210,10 @@ class FlujoApp(App):
 
     def on_tabbed_content_tab_activated(self, ev):
         self.refresh_bindings()  # la barra de abajo cambia con la pestaña
+        try:
+            self.query_one(BarraTeclas).poner()
+        except NoMatches:
+            pass
 
     def action_ayuda(self):
         self.push_screen(Ayuda())
@@ -1131,7 +1256,7 @@ class FlujoApp(App):
                 yield DataTable(id="cola", cursor_type="row", zebra_stripes=True)
             with TabPane("4 Auditorías", id="p-aud"):
                 yield PanelAuditorias()
-        yield Footer()
+        yield BarraTeclas(id="teclas")
 
     def on_mount(self):
 
@@ -1146,6 +1271,8 @@ class FlujoApp(App):
             except Exception:
                 pass
         if self.vigilar_codigo:
+            self._buscar_version()
+            self.set_interval(3600, self._buscar_version)
             self.vig = recarga.Vigilante(self.sup.datos)
             self.set_interval(1.0, self._revisar_codigo)
         self.refrescar()
@@ -1405,7 +1532,9 @@ class FlujoApp(App):
             sube = estilo.pinta("tenue", f"   satélite «{sup.mi_nombre}» · revisa GitHub cada {sup.intervalo:.0f} s")
         izq = (f"{estilo.pinta('marca', '▌')} {estilo.pinta('texto', 'HiveAI')} "
                f"{estilo.pinta('tenue', '· ' + self.sup.cfg.get('proyecto', ''))}   {est}{sube}")
-        der = estilo.pinta("tenue", f"{tokens}   {time.strftime('%H:%M:%S')}")
+        nueva = self._cache.get("version_nueva")
+        der = (estilo.pinta("aviso", f"↑ {nueva} (u)   ") if nueva else "") + estilo.pinta(
+            "tenue", f"{tokens}   {time.strftime('%H:%M:%S')}")
         ancho = max(20, self.size.width - 2)
         hueco = max(2, ancho - estilo.visible(izq) - estilo.visible(der))
         self.query_one("#barra", Static).update(ansi(izq + " " * hueco + der))
@@ -1795,6 +1924,34 @@ class FlujoApp(App):
             self.notify(mal, severity="error", timeout=12, markup=False)
             return
         self.push_screen(Ajustes(self.sup.datos))
+
+    def action_actualizar(self):
+        if not isinstance(self.screen, ModalScreen):
+            self.push_screen(Actualizar(self.sup.cfg, self.sup.datos))
+
+    def _buscar_version(self):
+        """Una vez al día, si el proyecto lo pide: ¿hay una versión nueva? Solo avisa; instalar lo decide el usuario."""
+        from harness.comun import releases
+        h = self.sup.cfg.get("harness") or {}
+        if not releases.repositorio(self.sup.cfg) or not h.get("buscar", True):
+            return
+        if time.time() - float(self.sup.db.meta("version_buscada") or 0) < 86400:
+            nueva = self.sup.db.meta("version_nueva") or ""
+            self._cache["version_nueva"] = nueva if releases.version(nueva) > releases.version(ui.VERSION) else ""
+            return
+        self.sup.db.poner_meta("version_buscada", time.time())
+
+        def trabajo():
+            try:
+                u = releases.hay_nueva(self.sup.cfg)
+            except ValueError:
+                return
+            self.sup.db.poner_meta("version_nueva", u["version"] if u else "")
+            if u:
+                self._cache["version_nueva"] = u["version"]
+                self.call_from_thread(self.notify, f"Hay una versión nueva de HiveAI: {u['version']}. Tecla u para verla.",
+                                      timeout=12)
+        threading.Thread(target=trabajo, daemon=True).start()
 
     def action_publicar(self):
         p = publicar.config_publicar(self.sup.cfg)

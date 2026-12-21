@@ -203,6 +203,9 @@ def resumen(base, cfg, t):
            f"pruebas: {(verif.splitlines() or ['no se corrieron'])[0]}"
            + (f" ({_corto(' | '.join(partes), 200)})" if partes else ""),
            f"  cambio: {cambio or 'sin cambios'}"]
+    alertas = [x for i in intentos for x in i.get("alertas") or []]
+    if alertas:
+        out.append(f"  ⚑ ABRE OTROS PROGRAMAS ({len(alertas)}): {_corto(' · '.join(dict.fromkeys(alertas)), 400)}")
     if negados:
         out.append(f"  permisos negados ({len(negados)}): {_corto(' · '.join(dict.fromkeys(negados)), 300)}")
     entrega = next((i["entrega"] for i in reversed(intentos) if i.get("entrega")), {})

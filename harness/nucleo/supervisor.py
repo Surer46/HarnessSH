@@ -1286,6 +1286,10 @@ class Supervisor:
         tid = s.tarea["id"]
         for c in cortados:
             self._ev("limite", f"{tid}: {c['accion']}", tid, s.nombre)
+        if est.get("alertas"):
+            self.db.poner_meta(f"alertas:{s.intento}", json.dumps(est["alertas"], ensure_ascii=False))
+            for x in est["alertas"]:
+                self._ev("aviso", f"{tid}: {s.nombre} · {x}", tid, s.nombre)
         if s.tarea.get("tipo") == "comando" and not s.parada:
             self._fin_mecanico(s, est, status)
             return
